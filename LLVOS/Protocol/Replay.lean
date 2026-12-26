@@ -45,19 +45,26 @@ private def issue (inputs : Inputs) (step ticket src : Nat) (dir : Direction)
   let mut receipts := #[]
   let mut count := 0
   for c in rows do
-    if c.recvRank.isNone then
+    if c.source.isNone then
+      out := out.push ⟨"boundary", step, ticket, #[src, dir.code, c.pid, 0]⟩
+    else if c.recvRank.isNone then
+      let some fromPid := c.source | throw "missing copy source"
       out := out.push ⟨"copy", step, ticket,
-        #[src, dir.code, c.source, c.pid, ← value inputs src c.source]⟩
-  for c in (rows.filter (·.recvRank.isSome)).mergeSort (·.source ≤ ·.source) do
+        #[src, dir.code, fromPid, c.pid, ← value inputs src fromPid]⟩
+    if c.destination.isNone then
+      out := out.push ⟨"no-send", step, ticket, #[src, dir.code, c.pid]⟩
+  for c in (rows.filter (·.recvRank.isSome)).mergeSort (·.source.getD 0 ≤ ·.source.getD 0) do
     let some peer := c.recvRank | throw "missing receive peer"
-    let header := #[src, dir.code, c.source, c.pid, peer, 0, 1]
+    let some fromPid := c.source | throw "missing receive source"
+    let header := #[src, dir.code, fromPid, c.pid, peer, 0, 1]
     out := out.push ⟨"irecv", step, ticket, header⟩
     receipts := receipts.push (header ++ #[← value inputs ticket c.pid, step])
     count := count + 1
   for c in (rows.filter (·.sendRank.isSome)).mergeSort (·.pid ≤ ·.pid) do
     let some peer := c.sendRank | throw "missing send peer"
+    let some toPid := c.destination | throw "missing send destination"
     out := out.push ⟨"isend", step, ticket,
-      #[src, dir.code, c.pid, c.destination, peer, 0, 1, ← value inputs src c.pid]⟩
+      #[src, dir.code, c.pid, toPid, peer, 0, 1, ← value inputs src c.pid]⟩
     count := count + 1
   return (out, ⟨step, count, receipts⟩)
 

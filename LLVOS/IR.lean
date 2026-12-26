@@ -20,12 +20,14 @@ inductive Count where
 
 inductive Layout where
   | flat | ring (count : Count)
+  | grid (rows cols : Nat) (periodicRows periodicCols : Bool)
   deriving DecidableEq, Repr, FromJson, ToJson
 
 def Layout.size (layout : Layout) (world : Nat) : Nat :=
   match layout with
   | .flat | .ring .world => world
   | .ring (.fixed n) => n
+  | .grid rows cols .. => rows * cols
 
 inductive Target where
   | all | one (pid : Nat)
@@ -39,19 +41,33 @@ def Target.count (t : Target) (m : Nat) := if t = .all then m else 1
 
 inductive Direction where
   | prev | next
+  | north | south | west | east
   deriving DecidableEq, Repr, FromJson, ToJson
 
 def Direction.side : Direction → FinSystem.Side
-  | .prev => .prev
-  | .next => .next
+  | .prev | .north | .west => .prev
+  | .next | .south | .east => .next
 
 def Direction.reverse : Direction → Direction
   | .prev => .next
   | .next => .prev
+  | .north => .south
+  | .south => .north
+  | .west => .east
+  | .east => .west
 
 def Direction.code : Direction → Nat
   | .next => 0
   | .prev => 1
+  | .north => 2
+  | .south => 3
+  | .west => 4
+  | .east => 5
+
+def Layout.directions : Layout → List Direction
+  | .flat => []
+  | .ring .. => [.next, .prev]
+  | .grid .. => [.north, .south, .west, .east]
 
 inductive Binary where
   | add | sub | mul | and | or | xor

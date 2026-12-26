@@ -22,18 +22,32 @@ def Kind.suffix : Kind → String
   | .lifetime => ".llvlife"
   | .host => ".llvhost"
 
+/-- Keep incompatible adapter generations separate even when two trace
+    families carry the same numeric run identifier. -/
+structure LaunchId where
+  run : Nat
+  version : Nat
+  deriving DecidableEq
+
 structure Family (n : Nat) where
-  id : Nat
+  id : LaunchId
   domains : Array Nat
   events : Fin n → Trace
 
 private structure Capture where
   run : Nat
-  legacy : Bool
+  version : Nat
   domains : Array Nat
   events : Trace
 
-private def parseCapture (kind : Kind) (image : String) (old : Option String) (n rank : Nat)
+private def images (p : CheckedProgram) (legacyWindow : Bool) : List (Nat × String) :=
+  let current := [(CheckedProgram.imageVersion, p.encode)]
+  match p.program.layout with
+  | .grid .. => current
+  | _ => current ++ [(3, p.imageV3)] ++
+      (if legacyWindow && p.program.launch?.isNone then [(2, p.windowImageV2)] else [])
+
+private def parseCapture (kind : Kind) (accepted : List (Nat × String)) (n rank : Nat)
     (text : String) (veto := false) :
     Except String Capture := do
   let header :: topology :: embedded :: lines := text.splitOn "\n"
@@ -44,18 +58,17 @@ private def parseCapture (kind : Kind) (image : String) (old : Option String) (n
   unless size == toString n && r == toString rank do throw "wrong rank or world size"
   let some run := id.toNat? | throw "invalid run ID"
   if run == 0 || run ≥ 2^64 then throw "invalid run ID"
-  let legacy := embedded != image
-  if legacy && old != some embedded then throw "different program image"
+  let some (version, _) := accepted.find? (·.2 == embedded) | throw "different program image"
   let domains : Array Nat ← Lean.fromJson? (← Lean.Json.parse topology)
   if veto then
     unless lines == [""] do throw "unexpected protocol activity or completion after a veto"
-    return ⟨run, legacy, domains, #[]⟩
+    return ⟨run, version, domains, #[]⟩
   let "" :: "end" :: reversed := lines.reverse | throw "missing finalization marker"
   let mut events := #[]
   for line in reversed.reverse do
     let e ← (Event.parse line).mapError (fun why => s!"event {events.size} {why}")
     events := events.push e
-  return ⟨run, legacy, domains, events⟩
+  return ⟨run, version, domains, events⟩
 
 def checkDomains (shared : Bool) (n : Nat) (domains : Array Nat) : Except String Unit := do
   unless domains.size == (if shared then n else 0) do throw "invalid shared-domain map length"
@@ -68,8 +81,8 @@ private def assemble (n : Nat) (captures : Array Capture) : Except String (Famil
   for c in captures, i in [:n] do
     unless c.run == first.run do throw s!"rank {i} belongs to a different run"
     unless c.domains == first.domains do throw s!"rank {i} has a different domain map"
-    unless c.legacy == first.legacy do throw s!"rank {i} has a different image version"
-  return ⟨first.run, first.domains, fun r => (captures[r.val]'(by omega)).events⟩
+    unless c.version == first.version do throw s!"rank {i} has a different image version"
+  return ⟨⟨first.run, first.version⟩, first.domains, fun r => (captures[r.val]'(by omega)).events⟩
 
 /-- Require a complete family of rank traces for one image and one launch. -/
 def readFamily (p : CheckedProgram) (n : Nat) (kind : Kind) (directory : System.FilePath)
@@ -81,31 +94,30 @@ def readFamily (p : CheckedProgram) (n : Nat) (kind : Kind) (directory : System.
   let files := (← directory.readDir).filter (·.fileName.endsWith kind.suffix)
   unless files.size == n do
     throw (IO.userError s!"expected {n} rank traces, found {files.size}")
-  let image := p.encode
-  let old := if allowLegacy && kind == .window && p.program.launch?.isNone then
-      some p.windowImageV2 else none
+  let accepted := images p (allowLegacy && kind == .window)
   let mut captures := #[]
   for rank in [:n] do
     let text ← IO.FS.readFile (directory / s!"rank-{rank}{kind.suffix}")
-    let c ← IO.ofExcept ((parseCapture kind image old n rank text).mapError fun why => s!"rank {rank} {why}")
+    let c ← IO.ofExcept ((parseCapture kind accepted n rank text).mapError fun why => s!"rank {rank} {why}")
     captures := captures.push c
   IO.ofExcept (assemble n captures)
 
 /-- Optional data-plane recorders write just their headers when preparation
     fails. A partial family, another launch or any data event is inconsistent
     with the rejection. Binding the PID layout may itself have failed. -/
-def checkVetoHeaders (p : CheckedProgram) (n : Nat) (id : Nat) (domains : Array Nat)
+def checkVetoHeaders (p : CheckedProgram) (n : Nat) (id : LaunchId) (domains : Array Nat)
     (directory : System.FilePath) : IO Unit := do
   let files ← directory.readDir
+  let accepted := images p false
   for kind in [Kind.protocol, Kind.window] do
     let found := files.filter (·.fileName.endsWith kind.suffix)
     if found.isEmpty then continue
     unless found.size == n do throw (IO.userError s!"incomplete {kind.header} family after veto")
     for rank in [:n] do
       let text ← IO.FS.readFile (directory / s!"rank-{rank}{kind.suffix}")
-      let c ← IO.ofExcept ((parseCapture kind p.encode none n rank text true).mapError
+      let c ← IO.ofExcept ((parseCapture kind accepted n rank text true).mapError
         fun why => s!"{kind.header} rank {rank} {why}")
-      unless c.run == id && c.domains == domains do
+      unless c.run == id.run && c.version == id.version && c.domains == domains do
         throw (IO.userError s!"{kind.header} rank {rank} belongs to another launch or domain map")
 
 end LLVOS.RankTrace

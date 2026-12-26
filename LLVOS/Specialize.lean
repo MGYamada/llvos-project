@@ -28,10 +28,10 @@ private def kernel (id : Nat) (w : Worker) : String := Id.run do
   return text ++ s!"  ret i64 {operand w.result}\n" ++ "}\n\n"
 
 private def table (site : Nat) (rows : List Protocol.Channel) : String :=
-  let rank := fun r : Option Nat => r.elim "-1" toString
+  let slot := fun r : Option Nat => r.elim "-1" toString
   let data := rows.map fun row =>
-    s!"i64 {row.pid}, i64 {row.source}, i64 {row.destination}, " ++
-      s!"i64 {rank row.recvRank}, i64 {rank row.sendRank}"
+    s!"i64 {row.pid}, i64 {slot row.source}, i64 {slot row.destination}, " ++
+      s!"i64 {slot row.recvRank}, i64 {slot row.sendRank}"
   s!"@routes{site} = private constant [{5*rows.length} x i64] [{String.intercalate ", " data}]\n"
 
 /-- A logical mapping, the physical node and its fiber determine all local

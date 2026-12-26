@@ -41,7 +41,8 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
 * [CTest](../CMakeLists.txt) must run every required suite, including
-  [placement and resource admission](../tests/launch.py). The driver checks
+  [placement and resource admission](../tests/launch.py) and
+  [ordered Cartesian exchange](../tests/grid.py). The driver checks
   `build/ci/ctest.xml` for missing or skipped tests. The
   [lifetime probe](../tests/lifetime_probe.c) changes just rank 1's
   `MPI_Get_version` reply to 5.1 in a two-rank MPI 5.0 job.

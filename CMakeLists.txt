@@ -116,6 +116,9 @@ if(BUILD_TESTING)
   add_test(NAME launch COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/launch.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
   set_tests_properties(launch PROPERTIES TIMEOUT 180)
+  add_test(NAME grid COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/grid.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
+  set_tests_properties(grid PROPERTIES TIMEOUT 240)
   # Each PMPI probe is linked only into its own test executable.
   add_library(llvos_mpi_probe OBJECT tests/mpi_probe.c)
   target_link_libraries(llvos_mpi_probe PRIVATE MPI::MPI_C)

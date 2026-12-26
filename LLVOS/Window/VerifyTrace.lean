@@ -54,7 +54,7 @@ theorem CheckedTrace.refines {p n domains} {actual : Fin n → Trace}
     run.verified.coverage.source_delta size loc⟩
 
 structure Run (p : CheckedProgram) (n : Nat) where
-  id : Nat
+  id : RankTrace.LaunchId
   domains : Array Nat
   events : Fin n → Trace
   evidence : CheckedTrace p domains events

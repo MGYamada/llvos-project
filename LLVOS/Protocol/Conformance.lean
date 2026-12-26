@@ -48,6 +48,10 @@ structure Packet where
 def direction? : Nat → Option Direction
   | 0 => some .next
   | 1 => some .prev
+  | 2 => some .north
+  | 3 => some .south
+  | 4 => some .west
+  | 5 => some .east
   | _ => none
 
 /-- The source is logical. The physical peer comes from the MPI call. -/

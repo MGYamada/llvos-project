@@ -99,20 +99,28 @@ theorem CheckedTrace.reduce (run : CheckedTrace p actual) {step dest src : Nat}
       exact ⟨root, hx, zero, run.accounted.once hs, observed, reference⟩
   | _ => cases he
 
-/-- A checked reduction of an exchange result folds a permutation of
-    the original field and publishes its sum at the owner of PID zero. -/
+/-- A checked reduction of an exchange folds each real sender and one
+    zero for each missing input. Full ports recover the original sum. -/
 theorem CheckedTrace.exchange_reduce (run : CheckedTrace p actual)
     {issued reduced ticket src dest : Nat} {dir : Direction}
     (tx : p.program.ops[issued]? = some (.exchange ticket src dir))
     (sum : p.program.ops[reduced]? = some (.reduce dest ticket)) :
-    ((contributors actual dest).map Prod.snd).Perm ((ids run.plan).map (valueAt run.inputs src)) ∧
-    ∃ root, run.plan.transport.index root = 0 ∧
-      located actual "root" dest = [(run.plan.transport.rank root, 0, logicalSum run.plan run.inputs src)] := by
-  obtain ⟨_, posted, _⟩ := run.exchange tx
+    ∃ flow root, (ports n p.program.layout).map (· dir) = some flow ∧
+      run.plan.transport.index root = 0 ∧
+      ((contributors actual dest).map Prod.snd).Perm (exchangeValues run.plan run.inputs src flow) ∧
+      located actual "root" dest = [(run.plan.transport.rank root, 0,
+        CoTangent.pullbackCopy (exchangeValues run.plan run.inputs src flow))] ∧
+      ((∀ x, (flow.target x).isSome) →
+        located actual "root" dest = [(run.plan.transport.rank root, 0, logicalSum run.plan run.inputs src)]) := by
+  obtain ⟨flow, posted, port, _⟩ := run.exchange tx
   obtain ⟨root, folded, zero, _⟩ := run.reduce sum
   have ex := List.mem_of_getElem? posted
   have red := List.mem_of_getElem? folded
-  exact ⟨run.accounted.exchange_terms ex red, root, zero, run.accounted.exchange_reduce ex red⟩
+  have result := run.accounted.exchange_reduce ex red
+  refine ⟨flow, root, port, zero, run.accounted.exchange_terms ex red, result, ?_⟩
+  intro full
+  rw [exchangeValues_full _ _ _ _ full] at result
+  exact result
 
 structure Run (p : CheckedProgram) (n : Nat) extends RankTrace.Family n where
   evidence : CheckedTrace p events

@@ -9,8 +9,9 @@ still alive when the initializing thread entered `MPI_Finalize`.
 ## Capture a successful job
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and **relink the program** to include the recorder. The JIT callback ABI
-remains at version 3. Use a fresh private directory visible to the ranks.
+and **relink the program** for JIT callback ABI 4. Complete Flat and ring
+captures from version 3 can also be replayed. Use a fresh private directory
+visible to the ranks.
 The files contain the full checked image and the shared-domain map.
 
 ```sh

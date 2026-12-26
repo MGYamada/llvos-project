@@ -48,7 +48,19 @@ private def layout : List String → Except String Layout
     let m ← number count 2147483647
     if m == 0 then throw "ring size must be positive"
     return .ring (.fixed m)
-  | _ => .error "expected 'system @name = flat' or 'system @name = ring COUNT'"
+  | "system" :: id :: "=" :: "grid" :: rows :: cols :: options => do
+    name '@' id
+    let r ← number rows 2147483647
+    let c ← number cols 2147483647
+    unless 0 < r * c && r * c ≤ 2147483647 do throw "invalid grid size"
+    let (vertical, horizontal) ← match options with
+      | [] => pure (false, false)
+      | ["periodic", "rows"] => pure (true, false)
+      | ["periodic", "cols"] => pure (false, true)
+      | ["periodic", "both"] => pure (true, true)
+      | _ => throw "expected 'periodic rows', 'periodic cols' or 'periodic both'"
+    return .grid r c vertical horizontal
+  | _ => .error "expected a flat, ring COUNT or grid ROWS COLS system"
 
 private def binary (s : String) : Except String Binary :=
   match s with
@@ -91,6 +103,17 @@ structure Source where
   workers : Array (String × Worker)
   boot : List Line
 
+/-- The four tickets always occur in row-negative, row-positive,
+    column-negative, column-positive order. Keep the original line number
+    on every expansion, including a direction with no active neighbors. -/
+private def expand (line : Line) : List Line :=
+  match line.words with
+  | a :: "," :: b :: "," :: c :: "," :: d :: "=" :: "iexchange" :: "i64" :: src ::
+      "to" :: "neighbors" :: rest =>
+    [(a, "north"), (b, "south"), (c, "west"), (d, "east")].map fun (ticket, dir) =>
+      { line with words := [ticket, "=", "iexchange", "i64", src, "to", dir] ++ rest }
+  | _ => [line]
+
 /-- Parse pure workers first. Keep line numbers for the process verifier. -/
 def parse (text : String) : Except String Source := do
   let mut lines := tokenize text
@@ -112,7 +135,7 @@ def parse (text : String) : Except String Source := do
     if head.words == ["define", "llo", "@boot", "(", ")", "{"] then
       unless (body.getLast?.map (·.words)) == some ["ret", "void"] do
         throw s!"line {line.number}: expected 'ret void' before closing @boot"
-      boot := some body.dropLast
+      boot := some (body.dropLast.flatMap expand)
     else
       let (id, code) ← worker head body
       if workers.any (·.1 == id) then throw s!"line {head.number}: duplicate worker {id}"

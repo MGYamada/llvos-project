@@ -89,6 +89,8 @@ def target (layout : Layout) (s : String) : Except String Target := do
   let pid ← Parser.number s 2147483646
   if let .ring (.fixed m) := layout then
     if pid ≥ m then throw s!"logical process {pid} outside ring of size {m}"
+  if let .grid rows cols .. := layout then
+    if pid ≥ rows * cols then throw s!"logical process {pid} outside grid of size {rows * cols}"
   return .one pid
 
 def argument (c : Context) (t : Target) (s : String) : Except String Arg := do
@@ -251,13 +253,18 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
   | [v, "=", "wait", group] => return .wait group (some v)
   | ["wait", group] => return .wait group none
   | v :: "=" :: "iexchange" :: "i64" :: src :: "to" :: dir :: more =>
-    if let .flat := p.system then throw "ring exchange needs a ring topology"
+    if let .flat := p.system then throw "exchange needs a ring or grid topology"
     let (id, t, _) ← c.field src
     unless t == .all do throw "exchange requires one value per logical node"
     let dir ← match dir with
       | "next" => pure Direction.next
       | "prev" => pure Direction.prev
-      | _ => throw "expected 'next' or 'prev'"
+      | "north" => pure Direction.north
+      | "south" => pure Direction.south
+      | "west" => pure Direction.west
+      | "east" => pure Direction.east
+      | _ => throw "unknown exchange direction"
+    unless p.system.directions.contains dir do throw "direction outside system topology"
     unless more == [] || more == ["via", "host"] do throw "v0.1.0 supports CPU exchange only"
     return .exchange v src id dir
   | [v, "=", "reduce.add", "i64", src] =>

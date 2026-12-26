@@ -84,21 +84,29 @@ theorem Accounted.reduction (h : Accounted plan inputs actual)
   rw [← h.partials_sum hs]
   exact check.2
 
-/-- The input values folded by the reduction are the values published
-    by the preceding exchange, with one value per original sender. -/
+/-- Only real senders contribute their input. Zero padding preserves one
+    reduction term per PID even for shifts on a nonperiodic axis. -/
+def exchangeValues (plan : Plan S n) (inputs : Inputs) (src : Nat) (flow : FinSystem.Port S) :=
+  (S.nodes.list ()).map fun x =>
+    if (flow.target x).isSome then valueAt inputs src (plan.transport.index x) else 0
+
+theorem exchangeValues_full (plan : Plan S n) (inputs : Inputs) (src : Nat) (flow : FinSystem.Port S)
+    (full : ∀ x, (flow.target x).isSome) :
+    exchangeValues plan inputs src flow = (ids plan).map (valueAt inputs src) := by
+  simp [exchangeValues, ids, full, Function.comp]
+
+/-- A reduction following an exchange folds a permutation of the
+    contributing source values and the required boundary zeros. -/
 theorem Accounted.exchange_terms (h : Accounted plan inputs actual)
-    {ticket src dest : Nat} {dir : Direction} {flow : FinSystem.Exchange S} {root : S.Node}
+    {ticket src dest : Nat} {dir : Direction} {flow : FinSystem.Port S} {root : S.Node}
     (tx : Step.exchange ticket src dir flow ∈ plan.steps)
     (sum : Step.world (.sum dest ticket root) ∈ plan.steps) :
-    ((contributors actual dest).map Prod.snd).Perm ((ids plan).map (valueAt inputs src)) := by
+    ((contributors actual dest).map Prod.snd).Perm (exchangeValues plan inputs src flow) := by
   have ex : delivered plan inputs actual ticket src flow := h.steps _ tx
   have red : reduced plan inputs actual dest ticket root := h.steps _ sum
   have values := (ex.2.1.trans (ex.1.map Arrival.result)).map (fun x => x.2.2)
-  have sources := (sources_perm flow).map (fun x => valueAt inputs src (plan.transport.index x))
+  have sources := flow.filled 0 (fun x => valueAt inputs src (plan.transport.index x))
   rw [List.map_map, List.map_map] at values
-  rw [List.map_map] at sources
-  unfold ids
-  rw [List.map_map]
   refine List.Perm.trans ?_ (values.trans sources)
   apply List.Perm.of_eq
   rw [contributors, located, List.map_flatMap, List.map_flatMap, List.flatMap_def, List.flatMap_def]
@@ -108,20 +116,21 @@ theorem Accounted.exchange_terms (h : Accounted plan inputs actual)
   rw [(red.1 r hr).1, List.map_map]
   rfl
 
-/-- Even a reversed wait order or a placement with empty fibers cannot
-    change the sum of a logical field after a permutation exchange. -/
+/-- Reversed waits and idle ranks preserve the sum over active senders. -/
 theorem Accounted.exchange_reduce (h : Accounted plan inputs actual)
-    {ticket src dest : Nat} {dir : Direction} {flow : FinSystem.Exchange S} {root : S.Node}
+    {ticket src dest : Nat} {dir : Direction} {flow : FinSystem.Port S} {root : S.Node}
     (tx : Step.exchange ticket src dir flow ∈ plan.steps)
     (sum : Step.world (.sum dest ticket root) ∈ plan.steps) :
-    located actual "root" dest = [(plan.transport.rank root, 0, logicalSum plan inputs src)] := by
+    located actual "root" dest =
+      [(plan.transport.rank root, 0, CoTangent.pullbackCopy (exchangeValues plan inputs src flow))] := by
   have terms := (h.terms sum).map Prod.snd
   rw [List.map_map] at terms
-  have perm : ((ids plan).map (valueAt inputs ticket)).Perm ((ids plan).map (valueAt inputs src)) :=
+  have perm : ((ids plan).map (valueAt inputs ticket)).Perm (exchangeValues plan inputs src flow) :=
     terms.symm.trans (h.exchange_terms tx sum)
-  have same : logicalSum plan inputs ticket = logicalSum plan inputs src := by
+  have same : logicalSum plan inputs ticket =
+      CoTangent.pullbackCopy (exchangeValues plan inputs src flow) := by
     simpa [logicalSum] using CoTangent.i64_regroup [((ids plan).map (valueAt inputs ticket))]
-      ((ids plan).map (valueAt inputs src)) (by simpa using perm)
+      (exchangeValues plan inputs src flow) (by simpa using perm)
   rw [← same]
   exact (h.reduction sum).1
 

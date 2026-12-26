@@ -71,60 +71,88 @@ theorem Accounted.join_sum (h : Accounted plan inputs actual)
         List.nil_append, List.sum_cons, List.length_append, List.length_map, ih]
   rw [total, h.join hs]
 
-theorem sources_perm (flow : FinSystem.Exchange S) :
-    ((S.nodes.list ()).map flow.source).Perm (S.nodes.list ()) := by
-  have nd : ((S.nodes.list ()).map flow.source).Nodup := by
-    apply List.pairwise_map.mpr
-    exact S.nodes.nodup.imp fun {x y} ne eq =>
-      ne ((flow.send_receive x).symm.trans ((congrArg flow.target eq).trans (flow.send_receive y)))
-  apply (List.perm_ext_iff_of_nodup nd S.nodes.nodup).mpr
-  intro x
-  exact ⟨fun _ => S.nodes.complete x, fun _ =>
-    List.mem_map.mpr ⟨flow.target x, S.nodes.complete _, flow.receive_send x⟩⟩
+def activeIds (plan : Plan S n) (flow : FinSystem.Port S) :=
+  ((S.nodes.list ()).filter fun x => (flow.target x).isSome).map plan.transport.index
 
-/-- Local copies and actual completed remote receives jointly form a
-    permutation on logical PIDs at both ends. No payload comparison can
-    replace these identity checks when two values happen to be equal. -/
+theorem sources_perm (plan : Plan S n) (flow : FinSystem.Port S) (inputs : Inputs) (src : Nat) :
+    (((S.nodes.list ()).map (routed plan.transport flow inputs src)).filterMap Arrival.source).Perm
+      (activeIds plan flow) := by
+  rw [List.filterMap_map]
+  have h := flow.sources.map plan.transport.index
+  rw [List.map_filterMap] at h
+  have eq : Arrival.source ∘ routed plan.transport flow inputs src =
+      fun x => (flow.source x).map plan.transport.index := by
+    funext y
+    cases hy : flow.source y <;> simp [Function.comp, Arrival.source, routed, hy]
+  rw [eq]
+  exact h
+
+/-- Every destination is published once. Only actual senders appear
+    among the origins of received packets and local copies. -/
 theorem Accounted.exchange_partition (h : Accounted plan inputs actual)
-    {ticket src : Nat} {dir : Direction} {flow : FinSystem.Exchange S}
+    {ticket src : Nat} {dir : Direction} {flow : FinSystem.Port S}
     (hs : Step.exchange ticket src dir flow ∈ plan.steps) :
-    ((arrivals actual ticket).map Arrival.source).Perm (ids plan) ∧
+    ((arrivals actual ticket).filterMap Arrival.source).Perm (activeIds plan flow) ∧
     ((arrivals actual ticket).map fun x => x.result.2.1).Perm (ids plan) := by
   have check : delivered plan inputs actual ticket src flow := h.steps _ hs
   constructor
-  · refine (check.1.map _).trans ?_
-    rw [List.map_map]
-    have hp := (sources_perm flow).map plan.transport.index
-    rw [List.map_map] at hp
-    exact hp
+  · exact (check.1.filterMap _).trans (sources_perm plan flow inputs src)
   · refine (check.1.map _).trans ?_
     rw [List.map_map]
     exact .refl _
 
-/-- For every logical destination y, the unique observed delivery is
-    precisely from its FinSystem predecessor. Its value is present at
-    publication of the input on the sender and of the result on the owner. -/
+theorem active_count (plan : Plan S n) (flow : FinSystem.Port S) (x : S.Node) :
+    (activeIds plan flow).count (plan.transport.index x) =
+      if (flow.target x).isSome then 1 else 0 := by
+  have nd : (activeIds plan flow).Nodup := by
+    apply List.pairwise_map.mpr
+    exact (List.Pairwise.filter _ S.nodes.nodup).imp fun ne h => ne (plan.transport.injective h)
+  have member : plan.transport.index x ∈ activeIds plan flow ↔ (flow.target x).isSome := by
+    simp only [activeIds, List.mem_map, List.mem_filter]
+    constructor
+    · rintro ⟨y, ⟨_, hy⟩, eq⟩
+      exact plan.transport.injective eq ▸ hy
+    · intro h
+      exact ⟨x, ⟨S.nodes.complete x, h⟩, rfl⟩
+  rw [nd.count]
+  simp only [member]
+
+/-- The observed value comes from the unique predecessor or a zero
+    boundary. A boundary has no sender and issues no physical receive. -/
 def ExchangeAt (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
-    (ticket src : Nat) (flow : FinSystem.Exchange S) (y : S.Node) : Prop :=
-    let item := routed plan.transport flow inputs src y
+    (ticket src : Nat) (flow : FinSystem.Port S) (y : S.Node) : Prop :=
+    let d := plan.transport
+    let item := routed d flow inputs src y
     item ∈ arrivals actual ticket ∧
-    ((arrivals actual ticket).map Arrival.source).count (plan.transport.index (flow.source y)) = 1 ∧
-    ((arrivals actual ticket).map fun x => x.result.2.1).count (plan.transport.index y) = 1 ∧
-    (item.origin, item.source, item.result.2.2) ∈ located actual "published" src ∧
+    ((arrivals actual ticket).map fun x => x.result.2.1).count (d.index y) = 1 ∧
     item.result ∈ located actual "published" ticket ∧
-    inputs.lookup src item.source = some item.result.2.2 ∧
-    inputs.lookup ticket item.result.2.1 = some item.result.2.2
+    inputs.lookup ticket item.result.2.1 = some item.result.2.2 ∧
+    match flow.source y with
+    | none => item.sender = none ∧ item.result.2.2 = 0 ∧ (d.channel flow y).recvRank = none
+    | some x =>
+      ((arrivals actual ticket).filterMap Arrival.source).count (d.index x) = 1 ∧
+      (d.rank x, d.index x, item.result.2.2) ∈ located actual "published" src ∧
+      inputs.lookup src (d.index x) = some item.result.2.2
 
 theorem Accounted.exchange (h : Accounted plan inputs actual)
-    {ticket src : Nat} {dir : Direction} {flow : FinSystem.Exchange S}
+    {ticket src : Nat} {dir : Direction} {flow : FinSystem.Port S}
     (hs : Step.exchange ticket src dir flow ∈ plan.steps) (y : S.Node) :
     ExchangeAt plan inputs actual ticket src flow y := by
   have check : delivered plan inputs actual ticket src flow := h.steps _ hs
   have here := check.1.mem_iff.mpr (List.mem_map.mpr ⟨y, S.nodes.complete y, rfl⟩)
   obtain ⟨sources, destinations⟩ := h.exchange_partition hs
-  refine ⟨here, ?_, ?_, check.2.2.1.mem_iff.mpr (List.mem_map.mpr ⟨_, here, rfl⟩),
-    check.2.1.mem_iff.mpr (List.mem_map.mpr ⟨_, here, rfl⟩), check.2.2.2 _ here⟩
-  · rw [sources.count_eq, ids_count plan (flow.source y)]
+  refine ⟨here, ?_, check.2.1.mem_iff.mpr (List.mem_map.mpr ⟨_, here, rfl⟩),
+    (check.2.2.2 _ here).1, ?_⟩
   · rw [destinations.count_eq, ids_count plan y]
+  · cases source : flow.source y with
+    | none => simp [routed, source, (plan.transport.boundary flow y source).2]
+    | some x =>
+      refine ⟨?_, ?_, ?_⟩
+      · rw [sources.count_eq, active_count, (flow.matched x y).mpr source]
+        rfl
+      · apply check.2.2.1.mem_iff.mpr
+        exact List.mem_map.mpr ⟨x, S.nodes.complete x, by simp [routed, source]⟩
+      · exact (check.2.2.2 _ here).2 (plan.transport.rank x, plan.transport.index x)
+          (by simp [routed, source])
 
 end LLVOS.Protocol.Native

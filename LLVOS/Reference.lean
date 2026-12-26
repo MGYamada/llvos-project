@@ -158,6 +158,22 @@ private inductive Capture where
   | none | window | protocol
   deriving BEq
 
+/-- Independent row-major arithmetic. Sending north takes input from
+    the south. Absent incoming neighbors yield zero at the destination. -/
+private def predecessor (layout : Layout) (m pid : Nat) (dir : Direction) : Option Nat := do
+  match layout with
+  | .flat => none
+  | .ring _ => return if dir == .next then (pid + m - 1) % m else (pid + 1) % m
+  | .grid rows cols pr pc =>
+    let i := pid / cols
+    let j := pid % cols
+    match dir with
+    | .north => guard (pr || i+1 < rows); return ((i+1) % rows) * cols + j
+    | .south => guard (pr || i > 0); return ((i+rows-1) % rows) * cols + j
+    | .west => guard (pc || j+1 < cols); return i * cols + (j+1) % cols
+    | .east => guard (pc || j > 0); return i * cols + (j+cols-1) % cols
+    | _ => none
+
 private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
     Except String (Array Output × WindowInputs × ProtocolInputs) := do
   let p := checked.program
@@ -182,8 +198,8 @@ private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
       let f ← lookup env src
       let mut values := #[]
       for pid in [:m] do
-        let fromPid := if dir == .next then (pid + m - 1) % m else (pid + 1) % m
-        values := values.push f.values[fromPid]!
+        let value := (predecessor p.layout m pid dir).elim 0 (fun j => f.values[j]!)
+        values := values.push value
       env := (site, ⟨.all, values⟩) :: env
     | .wait site _ dest =>
       let f ← lookup env site

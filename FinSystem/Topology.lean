@@ -54,16 +54,18 @@ def roundRobin (m n : Nat) (hn : 0 < n) : Hom (ring m) (flat n) :=
 
 /-- A nonperiodic axis omits wraparound edges. The MPI adapter must keep
     an empty slot for the missing direction in neighborhood collectives. -/
-def line (n : Nat) : FinSystem where
+def axis (n : Nat) (periodic : Bool) : FinSystem where
   Node := Fin n
   Edge := { e : Fin n × Side //
-    if e.2 = .prev then 0 < e.1.val else e.1.val + 1 < n }
+    periodic = true ∨ (if e.2 = .prev then 0 < e.1.val else e.1.val + 1 < n) }
   nodes := .fin n
   edges := ((Enumeration.fin n).prod sides).restrict _
   src e := e.val.1
   dst e := neighbor e.val.1 e.val.2
 
-def grid (rows cols : Nat) := box (line rows) (line cols)
+def line (n : Nat) := axis n false
+def grid (rows cols : Nat) (periodicRows periodicCols : Bool := false) :=
+  box (axis rows periodicRows) (axis cols periodicCols)
 def torus (rows cols : Nat) := box (ring rows) (ring cols)
 
 def hypercube : Nat → FinSystem

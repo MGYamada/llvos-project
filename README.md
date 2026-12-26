@@ -119,13 +119,23 @@ llvos --check-window-trace examples/memory.llo 3 "$trace"
 For [exchange and reduction](docs/protocol-traces.md), capture two
 overlapping exchanges that share tag 0 and wait in reverse order. Lean
 checks all 14 deliveries and both sums, including intermediate values.
-Rebuild existing executables for adapter ABI 3.
+Rebuild existing executables for image and adapter ABI 4.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
 trace=$(mktemp -d)
 LLVOS_PROTOCOL_TRACE="$trace" mpirun -np 2 ./build/protocol
 llvos --check-protocol-trace examples/protocol.llo 2 "$trace"
+```
+
+The [2×3 grid](examples/grid.llo) issues four directional exchanges, waits
+in reverse order and checks the north shift by reduction and owner-side
+addition. Both sums are 15. [Missing neighbors](docs/llo.md#grid-neighbors)
+retain their slots and supply zero on input.
+
+```sh
+llvos examples/grid.llo -o build/grid
+mpirun -np 3 ./build/grid
 ```
 
 For [mixed programs](examples/mixed.llo), set both recording variables to
@@ -199,14 +209,15 @@ llvos examples/mixed.llo -o build/mixed
   per live word at every source cut, including erased splits and merges.
   It matches outstanding loan tickets across erasure and carries the
   exclusion rule through [CPU placement](LLVOS/Ownership/Placement.lean).
-* [FinSystem exchanges](FinSystem/Protocol.lean) and [protocol projections](LLVOS/Protocol.lean)
+* [FinSystem ports](FinSystem/Port.lean) and [protocol projections](LLVOS/Protocol.lean)
   establish matching peer queues, PID coverage, World operation order and
   recovery of the original instructions. Try [two overlapping exchanges](examples/protocol.llo)
   and inspect the [proof scope](docs/protocol.md#proof-scope).
 * [Native protocol replay](LLVOS/Protocol/VerifyTrace.lean) checks posting
   order, receive statuses and values, joins and the actual inputs to
   `MPI_Reduce`. For accepted runs, `CheckedTrace.exchange_reduce` proves
-  that reducing a permutation yields the original logical sum. A separate
+  that the sum includes each active source once with zeros at boundaries.
+  On a ring or a periodic axis this preserves the original sum. A separate
   [PMPI test](tests/protocol_profile.py) observes calls at the MPI boundary.
 * [Window schedules](docs/window-protocol.md) connect original add instructions
   and logical PIDs to the owner of each word. Lean proves exact delivery at
@@ -227,7 +238,7 @@ llvos examples/mixed.llo -o build/mixed
   programs sequential semantics. It materializes complete test regions.
 * [The native runtime](native/Runtime.cpp) executes pure workers on two CPU
   threads per rank. Only the initializing thread calls MPI. It supports
-  nonblocking ring exchange, reduction, [shared mappings and RMA](native/Memory.cpp),
+  nonblocking ring and grid shifts, reduction, [shared mappings and RMA](native/Memory.cpp),
   explicit messages and owner-side addition. The [integration suite](tests/native.py)
   runs binaries from an empty directory and checks the results against Lean.
 * [Two independent Linux kernels](docs/multihost.md) on **one physical Mac**

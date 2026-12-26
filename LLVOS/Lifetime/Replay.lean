@@ -47,7 +47,7 @@ private def requests (step ticket : Nat) (rows : List Protocol.Channel) (events 
     Id.run do
   let mut out := events
   let mut index := 0
-  for c in (rows.filter (·.recvRank.isSome)).mergeSort (·.source ≤ ·.source) do
+  for c in (rows.filter (·.recvRank.isSome)).mergeSort (·.source.getD 0 ≤ ·.source.getD 0) do
     if let some peer := c.recvRank then
       out := out.push ⟨"request", step, ticket, #[index, 0, peer]⟩
       index := index + 1

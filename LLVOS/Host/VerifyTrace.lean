@@ -118,23 +118,23 @@ theorem Run.exchange (run : Run p n) {step ticket src : Nat} {dir : Direction}
     let d := tr.evidence.plan.transport
     let place := run.topology.placement
     ∃ flow, tr.evidence.plan.steps[step]? = some (.exchange ticket src dir flow) ∧
-      ∀ x, place.locate d x ≠ place.locate d (flow.target x) →
-        (d.channel flow x).sendRank = some (d.rank (flow.target x)) ∧
-        (d.channel flow (flow.target x)).recvRank = some (d.rank x) ∧
-        (routed d flow tr.evidence.inputs src (flow.target x)).remote = true ∧
-        ExchangeAt tr.evidence.plan tr.evidence.inputs tr.events ticket src flow (flow.target x) := by
+      ∀ x y, flow.target x = some y → place.locate d x ≠ place.locate d y →
+        (d.channel flow x).sendRank = some (d.rank y) ∧
+        (d.channel flow y).recvRank = some (d.rank x) ∧
+        (routed d flow tr.evidence.inputs src y).remote = true ∧
+        ExchangeAt tr.evidence.plan tr.evidence.inputs tr.events ticket src flow y := by
   obtain ⟨flow, plan, _, arrived⟩ := run.full.protocol.evidence.exchange op
   refine ⟨flow, plan, ?_⟩
-  intro x ne
+  intro x y sent ne
   let d := run.full.protocol.evidence.plan.transport
-  have pair := run.topology.placement.remote d flow x ne
+  have pair := run.topology.placement.remote d flow x y sent ne
   refine ⟨pair.1, pair.2, ?_, arrived _⟩
-  have ranks : d.rank x ≠ d.rank (flow.target x) := by
+  have ranks : d.rank x ≠ d.rank y := by
     intro eq
     exact ne (congrArg (fun r => (run.topology.placement.hosts r).boot)
       ((d.rank_eq_iff _ _).mp eq))
-  have source : flow.source (flow.target x) = x := flow.receive_send x
-  simp only [routed, source, bne_iff_ne]
+  have source := (flow.matched x y).mp sent
+  simp [routed, source]
   exact ranks
 
 open Protocol.Native in
