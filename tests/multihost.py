@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import asdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -25,9 +26,24 @@ BUILD = PROJECT / "build/native"
 LAYOUTS = [(1,), (2,), (1, 1), (2, 1)]
 TRACES = ("WINDOW", "PROTOCOL", "LIFETIME", "HOST")
 PROBES = {"window": "mpi", "protocol": "protocol", "lifetime": "lifetime"}
+SUITE = 2
+POLICIES = {
+    "moved": {"LLVOS_PLACEMENT": "2,2,0,2,2", "LLVOS_HOST_LIMIT_BYTES": "40"},
+    "fallback": {"LLVOS_WINDOW_DISABLE": "rma"},
+    **{f"limit{n}": {"LLVOS_HOST_LIMIT_BYTES": str(n)} for n in (79, 80, 111, 112)},
+}
+BASE_ENV = {k: v for k, v in os.environ.items() if not k.startswith("LLVOS_")}
 
 
 def source(name):
+    if name == "grid-periodic":
+        return source("grid").replace("grid 2 3", "grid 2 3 periodic rows")
+    if name == "placed":
+        return source("mixed").replace(
+            "  ret void", "  %where = spawn @identity(i64 %rank) on all\n  wait %where\n  ret void")
+    if name == "split-reverse":
+        return source("split").replace("  close %updates\n  close %extra",
+                                       "  close %extra\n  close %updates")
     if name == "window-probe":
         return window_profile.SOURCE
     if name == "protocol-probe":
@@ -186,6 +202,7 @@ class Campaign:
             self.out = args.replay.resolve()
             self.report = json.loads((self.out / "report.json").read_text())
             check(self.report.get("complete"), "incomplete campaign")
+            check(self.report.get("suite", 1) in (1, SUITE), "unknown VM suite")
             self.guests = [Guest(**g) for g in self.report["guests"]]
             self.limit = self.report["timeout_seconds"]
             self.checked = 0
@@ -193,15 +210,17 @@ class Campaign:
         self.out = args.output.resolve() / args.name
         self.out.mkdir(mode=0o700, parents=True)
         self.work = Path("/tmp") / ("llvos-" + args.name)
+        self.empty = self.work / "empty"
         self.limit = args.timeout
         self.guests = [identify(name) for name in args.guests]
         for key in ("ip", "boot", "hostname"):
             check(len({getattr(g, key) for g in self.guests}) == 2, f"same {key}")
         self.leader = self.guests[0].name
-        self.report = dict(guests=list(map(asdict, self.guests)), environment=OFI,
+        self.report = dict(suite=SUITE, guests=list(map(asdict, self.guests)), environment=OFI,
                            timeout_seconds=self.limit, binaries={}, jobs=[])
         for guest in self.guests:
             execute(guest.name, "mkdir", "-m", "700", self.work)
+            execute(guest.name, "mkdir", "-m", "700", self.empty)
         for path in ("lib/libmpi.so.12", "bin/hydra_pmi_proxy"):
             hashes = {digest(g, MPI / path) for g in self.guests}
             check(len(hashes) == 1, (path, hashes))
@@ -210,6 +229,9 @@ class Campaign:
         self.report["kernel"] = [execute(g.name, "uname", "-rm") for g in self.guests]
         self.report["lean"] = execute(self.leader, "/opt/lean/bin/lean", "--version")
         self.report["llvm"] = execute(self.leader, "/opt/llvm/bin/llvm-config", "--version")
+        self.report["llvos"] = execute(self.leader, PROJECT / ".lake/build/bin/llvos", "--version")
+        version, _ = run([COMPILER, "--version"], env=BASE_ENV)
+        check(version.strip() == self.report["llvos"], "host and guest versions differ")
         self.save()
 
     def save(self):
@@ -244,12 +266,14 @@ class Campaign:
         self.report["binaries"][key] = dict(sha256=digests, source=hashlib.sha256(src.read_bytes()).hexdigest())
         return binary
 
-    def job(self, name, slots, probe=None, veto=None, fault=None, plain=False):
+    def job(self, name, slots, probe=None, veto=None, fault=None, plain=False, policy=None):
         key = name + (f"-{probe}-pmpi" if probe else "")
+        settings = POLICIES[policy] if policy else {}
         label = "-".join(filter(None, (key, "+".join(map(str, slots)), veto, fault,
-                                      "plain" if plain else None)))
+                                      "plain" if plain else None, policy)))
         if self.replaying:
             stored = self.report["jobs"][self.checked]
+            check(stored.get("policy", {}) == settings, f"wrong launch policy in {label}")
             check((stored["label"], stored["name"], stored["binary"], tuple(stored["slots"]),
                    stored["probe"], stored["veto"], stored["fault"], stored["plain"]) ==
                   (label, name, key, slots, probe, veto, fault, plain), label)
@@ -266,6 +290,7 @@ class Campaign:
         for guest in self.guests[:len(slots)]:
             execute(guest.name, "mkdir", "-m", "700", target)
         env = {} if plain else {f"LLVOS_{key}_TRACE": target for key in TRACES}
+        env.update(settings)
         if veto == "budget":
             env["LLVOS_ARENA_LIMIT_BYTES"] = 64
         if probe == "lifetime":
@@ -279,14 +304,15 @@ class Campaign:
         if fault == "partials":
             env["LLVOS_TEST_SWAP"] = 1
         start = time.monotonic()
-        codes, out, err = launch(self.guests, slots, exe, env, self.limit)
+        codes, out, err = launch(self.guests, slots, exe, env, self.empty, self.limit)
         job = dict(label=label, name=name, binary=exe.name, probe=probe, plain=plain,
-                   slots=slots, codes=codes, stdout=out, stderr=err,
+                   slots=slots, codes=codes, stdout=out, stderr=err, policy=settings,
                    seconds=round(time.monotonic() - start, 3), veto=veto, fault=fault)
         self.report["jobs"].append(job)
         self.save()
         check(codes == [2 if veto else 0] + [0] * len(slots), job)
         for guest in self.guests[:len(slots)]:
+            check(not execute(guest.name, "ls", "-A1", self.empty), "job wrote to its working directory")
             extensions = [] if plain else ["llvhost", "llvlife", "llvproto", "llvtrace"]
             if probe:
                 extensions.append("pmpi")
@@ -328,17 +354,19 @@ class Campaign:
             print(f"{label}  {job['verification']}", flush=True)
             return
         multi = [COMPILER, "--check-multihost-traces", src, n, capture]
+        env = dict(BASE_ENV, **job.get("policy", {}))
         if veto:
             reason = {"forced": "cannot reach all owners", "budget": "needs 80 arena bytes",
+                      "host": f"host led by rank 0 needs {80 if n == 2 else 112} arena bytes",
                       "late": "outside system of size 2"}[veto]
             check(out == "" and reason in err, job)
-            report, _ = run(multi + ["--rejected"])
+            report, _ = run(multi + ["--rejected"], env=env)
         else:
-            reference, _ = run([COMPILER, "--run-ref", src, n])
+            reference, _ = run([COMPILER, "--run-ref", src, n], env=env)
             check(rows(out) == rows(reference) and not err, (job, reference))
             job["reference"] = reference
             if fault:
-                _, report = run(multi, success=False)
+                _, report = run(multi, success=False, env=env)
                 reason = {"swap": "value expected 0, got 2", "sum": "value expected 721, got 722",
                           "put": "expected 5, got 4", "partials": "expected 1, got 2",
                           "peer-thread": "MPI main thread"}[fault]
@@ -348,19 +376,38 @@ class Campaign:
                     for r in range(n):
                         check(lines(capture, r, "pmpi")[-2:] == ["finalize", "finalized"], r)
             elif len(slots) == 1:
-                report, _ = run([COMPILER, "--check-traces", src, n, capture, "--lifetime"])
-                _, message = run(multi, success=False)
+                report, _ = run([COMPILER, "--check-traces", src, n, capture, "--lifetime"], env=env)
+                _, message = run(multi, success=False, env=env)
                 check("at least two distinct hosts" in message, message)
             else:
-                report, _ = run(multi, limit=self.limit)
+                report, _ = run(multi, limit=self.limit, env=env)
         job["verification"] = report.strip()
-        job.update(measure(capture, placement, "alloc.shared i64" in src.read_text(), veto))
+        domains = "alloc.shared i64" in src.read_text() or "LLVOS_HOST_LIMIT_BYTES" in env
+        job.update(measure(capture, placement, domains, veto))
         if probe and not fault:
             job["pmpi_records"] = probe_calls(probe, capture, n)
         if not (veto or fault):
             self.coverage(name, slots, Counter(job["counts"]))
             if name == "multihost":
                 check_mixed(capture, n)
+            if name == "placed":
+                expected = {(rank, pid): [(9, rank)] for pid, rank in enumerate([2, 2, 0, 2, 2])}
+                expected[2, 0].insert(0, (5, 10))
+                expected[2, 3].insert(0, (8, 60))
+                check(rows(out) == expected, out)
+                for r in range(n):
+                    records = lines(capture, r, "llvproto")[3:-1]
+                    roots = [int(s.split()[4]) for s in records if s.startswith("reduce ")]
+                    check(roots == [2, 2], roots)
+                _, mismatch = run(multi, success=False, env=BASE_ENV)
+                check("different program image" in mismatch, mismatch)
+            if name in ("split", "split-reverse"):
+                check(rows(out) == {(1, 1): [(4, 8), (6, 14)], (0, 0): [(11, 94)]}, out)
+                counts = Counter(job["counts"])
+                if "LLVOS_WINDOW_DISABLE" in env:
+                    check(counts["messages"] and not counts["get"] and not counts["put"], counts)
+                else:
+                    check(counts["get"] and counts["put"], counts)
         print(f"{label}  {report.strip()}", flush=True)
 
     @staticmethod
@@ -390,6 +437,15 @@ class Campaign:
                   c["reduce"] == sum(slots) * c["root"], c)
         if name == "chunked":
             check(c["put"] == 2 and c["messages"] == 2, c)
+        if name in ("grid", "grid-periodic"):
+            # PID mod 2 separates every adjacent pair. At 2+1 only the
+            # two open horizontal edges incident to column two cross hosts.
+            sends = 20 if name == "grid-periodic" else (14 if slots == (1, 1) else 4)
+            check(c["exchange"] == sends and c["root"] == 1 and c["reduce"] == sum(slots), c)
+        if name == "placed":
+            check(c["exchange"] == 4 and c["empty_arenas"] == 1 and c["root"] == 2, c)
+        if name in ("split", "split-reverse"):
+            check(c["partials"] and c["updates"], c)
         if name in ("multihost", "shared", "cotangent") and sum(slots) > 5:
             check(c["empty_arenas"] >= sum(slots) - 5, c)
 
@@ -420,9 +476,24 @@ class Campaign:
             self.job("window-probe", (1, 2), "window", fault=fault)
         for fault in (None, "swap", "sum"):
             self.job("protocol-probe", (1, 1), "protocol", fault=fault)
-        failures = damaged(COMPILER, self.out)
+        # A missing suite number identifies the original 62-job recordings.
+        if self.report.get("suite", 1) == SUITE:
+            for slots in ((1, 1), (2, 1)):
+                self.job("grid", slots)
+            self.job("grid-periodic", (1, 1))
+            self.job("placed", (2, 1), policy="moved")
+            self.job("split", (1, 1))
+            self.job("split", (1, 2), policy="fallback")
+            self.job("split-reverse", (1, 1))
+            # Both ranks on the first host can pass individual limits
+            # while their simultaneous allocations exceed the host limit.
+            for slots, peak in [((1, 1), 80), ((2, 1), 112)]:
+                self.job("shared", slots, policy=f"limit{peak}")
+                self.job("shared", slots, policy=f"limit{peak-1}", veto="host")
+        failures = damaged(COMPILER, self.out, BASE_ENV)
         if self.replaying:
             check(self.checked == len(self.report["jobs"]), "unexpected jobs")
+            check(failures.keys() == self.report["negative_controls"].keys(), "changed controls")
             print(f"Replayed {self.checked} MPI jobs from {self.out}")
             return
         self.report["negative_controls"] = failures

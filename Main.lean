@@ -2,7 +2,11 @@ import LLVOS
 
 open LLVOS System
 
-private def usage := "LLVOS 0.1.0\n\n" ++
+private def version := "LLVOS 0.1.0"
+
+private def usage := version ++ "\n\n" ++
+  "  llvos --version\n" ++
+  "  llvos --help\n" ++
   "  llvos FILE.llo [-o OUTPUT]\n" ++
   "  llvos --check FILE.llo\n" ++
   "  llvos --run-ref FILE.llo SIZE\n" ++
@@ -13,7 +17,10 @@ private def usage := "LLVOS 0.1.0\n\n" ++
   "  llvos --check-traces FILE.llo SIZE DIRECTORY [--lifetime]\n" ++
   "  llvos --check-lifetime-trace FILE.llo SIZE DIRECTORY [--rejected]\n" ++
   "  llvos --check-multihost-traces FILE.llo SIZE DIRECTORY [--rejected]\n" ++
-  "  llvos --emit-llvm FILE.llo SIZE RANK"
+  "  llvos --emit-llvm FILE.llo SIZE RANK\n\n" ++
+  "CPU target, MPI standard 5.0. Run the linked executable with mpirun -np SIZE.\n" ++
+  "Use the same LLVOS_PLACEMENT, LLVOS_HOST_LIMIT_BYTES and LLVOS_WINDOW_DISABLE\n" ++
+  "for launch, reference execution, inspection and replay."
 
 private def number (s : String) : IO Nat :=
   IO.ofExcept (Parser.number s 2147483647)
@@ -62,7 +69,7 @@ private def link (src output : String) : IO Unit := do
 private def run (args : List String) : IO Unit := do
   match args with
   | ["--help"] | ["-h"] => IO.println usage
-  | ["--version"] => IO.println "LLVOS 0.1.0-dev"
+  | ["--version"] => IO.println version
   | ["--check", file] =>
     let _ ← compileFile file
     IO.println s!"{file}: OK"

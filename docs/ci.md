@@ -40,10 +40,13 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
 * The positive build uses `mpicc`, `mpicxx` and `mpiexec` from `MPI_ROOT`,
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
-* [CTest](../CMakeLists.txt) must run every required suite, including
+* [CTest](../CMakeLists.txt) must run all nine required suites, including
+  [Lake, CMake and CLI version agreement](../tests/version.py),
   [placement and resource admission](../tests/launch.py) and
-  [ordered Cartesian exchange](../tests/grid.py). The driver checks
-  `build/ci/ctest.xml` for missing or skipped tests. The
+  [ordered Cartesian exchange](../tests/grid.py). The [same check](../scripts/check_ctest.py)
+  reads host and guest CTest XML and rejects missing, duplicate, failed
+  or skipped tests. [Synthetic tests](../scripts/test_qualification.py)
+  exercise this check, private archive comparison and binary identity. The
   [lifetime probe](../tests/lifetime_probe.c) changes just rank 1's
   `MPI_Get_version` reply to 5.1 in a two-rank MPI 5.0 job.
   The [test](../tests/lifetime_profile.py) requires a collective veto,
@@ -94,6 +97,17 @@ of each rank file after copying it from a guest, before archiving the run.
 Failed attempts retain their diagnostic logs. No raw capture or
 guest log is uploaded. Recheck a retained run with `lake build llvos` and
 `python3 -B tests/multihost.py --replay "$LLVOS_VM_ROOT/runs/NAME"`.
+
+After offline replay, [verify_vm.py](../scripts/verify_vm.py) checks
+the builder's source archive against the tracked inputs, compares the
+worker's MPI library and proxy to the observed hashes on both guests and
+compares every private capture byte with the archive. It also checks
+permissions and rejects missing or repeated archive files. Its private
+`records/NAME/summary.json` includes the exact revision, test and outcome
+counts, kernel and toolchain versions, provider settings and hashes.
+An exit status of zero from `scripts/ci.sh vm` is required. From the same
+clean revision, recheck the retained evidence with
+`python3 -B scripts/verify_vm.py "$LLVOS_VM_ROOT" NAME`.
 
 The separate [manual workflow](../.github/workflows/qualify-vm.yml) is for
 a trusted **private** mirror on `main`. Use a dedicated `llvos-vm` runner and
