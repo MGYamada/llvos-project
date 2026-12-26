@@ -1,1 +1,228 @@
-# llvos-project
+# LLVOS
+
+LLVOS is an experimental Lean, LLVM and MPI runtime for distributed memory.
+The long-term goal is to pool the memory of many GPUs. **v0.1.0 starts on
+CPUs.** A program owns logical regions and lends ranges to tasks and windows.
+FinSystem places the logical processes and shards on the MPI ranks available
+at launch.
+
+The current prototype compiles one `.llo` file into one native executable.
+The launcher reads the world size and rank from MPI, calls the embedded Lean
+specializer and JITs one local module with LLVM ORC. Compute nodes need
+compatible MPI and system libraries, plus LLVM for shared builds.
+They do not need the Lean compiler,
+the source file or a directory of generated modules.
+
+Start with the [v0.1.0 design](docs/v0.1.0.md), the
+[release review and remaining work](docs/v0.1.0-release-review.md), the
+[implemented LLO language](docs/llo.md), the
+[checked communication protocol](docs/protocol.md), the
+[exchange and reduction trace guide](docs/protocol-traces.md), the
+[MPI lifetime guide](docs/lifetime-traces.md), the
+[two-host verification guide](docs/multihost.md), the
+[window protocol and owner proofs](docs/window-protocol.md) and the
+[distributed GPU memory goal](docs/distributed-gpu-memory.md).
+
+## Try the Lean implementation
+
+With [elan](https://github.com/leanprover/elan) installed, the repository
+selects Lean 4.36.0. The root project has no external Lean packages.
+
+```sh
+lake build
+lake test
+export PATH="$PWD/.lake/build/bin:$PATH"
+llvos --check examples/memory.llo
+llvos --run-ref examples/memory.llo 2
+llvos --emit-protocol examples/protocol.llo 2 0
+llvos --emit-windows examples/epochs.llo 3 1
+llvos --emit-llvm examples/memory.llo 2 1
+```
+
+The [memory example](examples/memory.llo) fills two disjoint slices, borrows
+one while the other task remains outstanding, reads across their boundary and
+commits two contributions at the owners. The three sums are 8, 14 and 72.
+Try `llvos --check tests/invalid/window-before-wait.llo` to see why waiting
+for the other task cannot release the requested slice.
+
+## Build the native compiler and runtime
+
+Use CMake 3.24 or later, C++17, LLVM 23.1.7 with
+`llvm-config`, and an implementation of **MPI standard 5.0**. CTest also uses
+Python 3.9 or later. The reference build uses MPICH 5.0.3. A product version
+such as Open MPI 5.0.11 does not establish support for MPI standard 5.0.
+
+The optional [bootstrap script](scripts/build-mpich.sh) downloads a pinned
+MPICH archive, verifies its SHA-256 and builds a CPU installation under
+`build/deps/mpi`. It needs the normal MPICH build tools, curl, make and tar.
+Skip it if MPI 5.0 is already available. Keep the launcher, compiler wrapper,
+headers and libraries from one installation.
+
+```sh
+bash scripts/build-mpich.sh
+export PATH="$PWD/build/deps/mpi/bin:$PWD/.lake/build/bin:$PATH"
+cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release \
+  -DMPI_C_COMPILER="$(command -v mpicc)" \
+  -DMPIEXEC_EXECUTABLE="$(command -v mpiexec)"
+cmake --build build/native -j 4
+```
+
+If CMake is missing, a local build tool installation is sufficient. Run
+`python3 -m venv build/deps/venv`, then
+`build/deps/venv/bin/pip install cmake==3.31.6` and
+`export PATH="$PWD/build/deps/venv/bin:$PATH"` before configuring.
+
+If CMake cannot find the LLVM installation, add
+`-DLLVM_CONFIG=/absolute/path/to/llvm-config` to the configure command.
+Shared LLVM is the default. The [Linux ARM64 build](docs/multihost.md#build-and-replay)
+uses `-DLLVOS_STATIC_LLVM=ON` with the LLVM component archives and system
+libraries. GNU/Linux builds with GCC also need a shared `libc++abi.so.1`.
+For a different build directory, set `LLVOS_LINK_CONFIG` to the absolute path
+of its generated `llvos.link`. Rebuild with CMake after changing the Lean or
+native sources to keep the compiler and the embedded runtime in sync.
+
+On the tested Apple Silicon host the embedded libfabric sockets provider
+occasionally blocked during MPICH finalization. Select its TCP provider for
+this configuration with `export FI_PROVIDER=tcp` before launching or testing.
+Use the site's provider configuration on a cluster.
+
+```sh
+llvos examples/memory.llo -o a.out
+mpirun -np 1 ./a.out
+LLVOS_TRACE=1 mpirun -np 2 ./a.out
+mpirun -np 3 ./a.out
+ctest --test-dir build/native --output-on-failure
+```
+
+At one rank every window is local. At two ranks each owns four elements.
+The crossing read uses local access and MPI Get. Contributions go back to the
+owner for addition. At three ranks the last rank participates with zero
+elements. Output line order across ranks is unspecified.
+
+To [check the actual Window protocol](docs/window-traces.md), capture a
+small job in a new private directory. The files contain the checked program
+and complete Window data. Use a matching version of the compiler and binary.
+
+```sh
+trace=$(mktemp -d)
+LLVOS_WINDOW_TRACE="$trace" mpirun -np 3 ./a.out
+llvos --check-window-trace examples/memory.llo 3 "$trace"
+```
+
+For [exchange and reduction](docs/protocol-traces.md), capture two
+overlapping exchanges that share tag 0 and wait in reverse order. Lean
+checks all 14 deliveries and both sums, including intermediate values.
+Rebuild existing executables for adapter ABI 3.
+
+```sh
+llvos examples/protocol.llo -o build/protocol
+trace=$(mktemp -d)
+LLVOS_PROTOCOL_TRACE="$trace" mpirun -np 2 ./build/protocol
+llvos --check-protocol-trace examples/protocol.llo 2 "$trace"
+```
+
+For [mixed programs](examples/mixed.llo), set both recording variables to
+the same fresh directory and use `llvos --check-traces FILE N DIRECTORY`.
+Lean also matches values published by a process to the contributions
+actually read by `window.add`.
+
+To [check resource lifetimes](docs/lifetime-traces.md) from `MPI_Init_thread`
+through `MPI_Finalize` and JIT disposal, relink the program and capture
+one file per rank. The example shares a field between two exchanges.
+
+```sh
+llvos examples/lifetime.llo -o build/lifetime
+trace=$(mktemp -d)
+LLVOS_LIFETIME_TRACE="$trace" mpirun -np 3 ./build/lifetime
+llvos --check-lifetime-trace examples/lifetime.llo 3 "$trace"
+```
+
+Use `--rejected` on the lifetime check for a coordinated preparation
+failure. With process, Window and lifetime recording enabled together,
+`llvos --check-traces FILE N DIRECTORY --lifetime` also checks request
+retirement and Window control events across streams.
+
+For [multi-host verification](docs/multihost.md), enable `LLVOS_HOST_TRACE`
+as well. Gather each rank's four files in one directory and run
+`llvos --check-multihost-traces FILE N DIRECTORY`. The checker requires
+two or more kernel boot IDs. The [mixed example](examples/multihost.llo)
+exercises mapped memory, messages, RMA, two exchanges, additive Windows
+and a reduction in one job. The [opt-in test](scripts/test-apple-mpi.sh)
+builds two Linux VMs on one Apple Silicon Mac and compares the observed
+MPI calls with the Lean model and independent PMPI probes.
+
+To exercise capacity checks, run the same binary with a 32-byte limit for
+each rank's live arena storage. The first command must reject the placement
+before entering user code. The second fits.
+
+```sh
+LLVOS_ARENA_LIMIT_BYTES=32 mpirun -np 1 ./a.out
+LLVOS_ARENA_LIMIT_BYTES=32 mpirun -np 2 ./a.out
+```
+
+## Verification and scope
+
+* [FinSystem](FinSystem.lean) implements finite quivers, paths, morphisms,
+  coproducts, topologies and placements with exact, duplicate-free fibers.
+  [Mathlib proofs](proofs/FinSystemProofs.lean) register the category,
+  the path-functor correspondence and the discrete/forgetful adjunction.
+* [CoTangent](CoTangent/Borrow.lean) defines read, write and accumulation
+  loans in one dependency-free Lean library. [The laws](CoTangent/Laws.lean)
+  prove the transpose of copy and the validity of partial sums. Try
+  [five logical writers with overlapping ranges](examples/cotangent.llo).
+* [The source verifier](LLVOS/Verify.lean) and [numeric checker](LLVOS/Checked.lean)
+  produce a `CheckedProgram` with evidence of IR validation and a closed
+  abstract lifecycle. The launcher checks global image equality before
+  discovering shared domains and rechecks the IR before specialization.
+* [FinSystem exchanges](FinSystem/Protocol.lean) and [protocol projections](LLVOS/Protocol.lean)
+  establish matching peer queues, PID coverage, World operation order and
+  recovery of the original instructions. Try [two overlapping exchanges](examples/protocol.llo)
+  and inspect the [proof scope](docs/protocol.md#proof-scope).
+* [Native protocol replay](LLVOS/Protocol/VerifyTrace.lean) checks posting
+  order, receive statuses and values, joins and the actual inputs to
+  `MPI_Reduce`. For accepted runs, `CheckedTrace.exchange_reduce` proves
+  that reducing a permutation yields the original logical sum. A separate
+  [PMPI test](tests/protocol_profile.py) observes calls at the MPI boundary.
+* [Window schedules](docs/window-protocol.md) connect original add instructions
+  and logical PIDs to the owner of each word. Lean proves exact delivery at
+  the final close and equality of the grouped i64 sum with the source sum.
+  [Overlapping epochs](examples/epochs.llo) exercise repeated values, an
+  unused handle and independent commits on two allocations.
+* [Native Window replay](docs/window-traces.md) checks ordered rank events,
+  MPI payloads, synchronization and owner updates. For accepted observations,
+  [`CheckedTrace.refines`](LLVOS/Window/VerifyTrace.lean) connects the received
+  keys and actual additive effect to the checked program. A separate
+  [PMPI test](tests/window_profile.py) checks the runtime hooks.
+* [Lifetime replay](LLVOS/Lifetime/Refinement.lean) checks the World
+  lifecycle, field reader counts and resource dependencies at each rank.
+  `CheckedTrace.quiescent` establishes that only the JIT remains live
+  at finalization on a successful run. [PMPI tests](tests/lifetime_profile.py)
+  track real request slots, windows and communicators through shutdown.
+* [The reference interpreter](LLVOS/Reference.lean) gives small
+  programs sequential semantics. It materializes complete test regions.
+* [The native runtime](native/Runtime.cpp) executes pure workers on two CPU
+  threads per rank. Only the initializing thread calls MPI. It supports
+  nonblocking ring exchange, reduction, [shared mappings and RMA](native/Memory.cpp),
+  explicit messages and owner-side addition. The [integration suite](tests/native.py)
+  runs binaries from an empty directory and checks the results against Lean.
+* [Two independent Linux kernels](docs/multihost.md) on **one physical Mac**
+  exercised MPI across virtual hosts. Physical cluster performance and
+  hardware fabric behavior remain untested.
+  Native code, the FFI, LLVM, MPI, progress and the generated code remain
+  trusted. CUDA execution, arbitrary LLVM input, dynamic process creation
+  and the full [MPI inventory](docs/mpi-5.0-procedures.csv) are outside this
+  prototype. Use trusted input and native dependencies only.
+
+Mathlib is separate from the executable. Build the pinned proofs and review
+the axioms of the main theorems with
+
+```sh
+cd proofs
+lake exe cache get
+lake build
+lake env lean Audit.lean
+```
+
+The [original concept](concept/) remains available as a historical comparison.
+Its offline compiler emits a directory of modules. The new compiler also
+accepts [its input](concept/squares.llo) directly.

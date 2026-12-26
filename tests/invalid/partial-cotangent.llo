@@ -1,0 +1,15 @@
+system @uses = ring 3
+
+define llo @boot() {
+  %dx = alloc i64 6 across all
+  %first = borrow.window add %dx from 0 count 4 on 0
+  %second = borrow.window add %dx from 2 count 4 on 1
+  window.add i64 1 to %first
+  close %first
+  ; This range no longer has an open handle, but its epoch is still active.
+  %early = borrow.window read %dx from 0 count 2 on 2
+  close %early
+  close %second
+  release %dx
+  ret void
+}

@@ -1,0 +1,220 @@
+module
+
+public import LLVOS.Checked
+public import Std.Data.HashMap.Basic
+
+public section
+
+/-! Sequential semantics of a global program. Fields are indexed by logical
+    PID. This model neither projects the program nor calls MPI or LLVM. -/
+
+namespace LLVOS
+
+private def expect (value : Option α) (message : String) : Except String α :=
+  value.elim (.error message) .ok
+
+private def Operand.read (env : Array UInt64) : Operand → Except String UInt64
+  | .lit v => .ok v
+  | .reg i => expect env[i]? s!"unknown worker register {i}"
+
+def Worker.eval (worker : Worker) (x : UInt64) : Except String UInt64 := do
+  let mut env := #[x]
+  for step in worker.body do
+    let a ← step.lhs.read env
+    let b ← step.rhs.read env
+    env := env.push (step.op.eval a b)
+  worker.result.read env
+
+structure Output where
+  rank : Nat
+  pid : Nat
+  site : Nat
+  result : UInt64
+  deriving DecidableEq, Repr
+
+instance : ToString Output where
+  toString x := s!"rank={x.rank} pid={x.pid} site={x.site} result={x.result}"
+
+namespace Reference
+
+private structure Field where
+  target : Target
+  values : Array UInt64
+
+private abbrev Store := List (Nat × Field)
+
+private def lookup (env : Store) (site : Nat) : Except String Field :=
+  expect (env.lookup site) s!"missing field at site {site}"
+
+private def argument (env : Store) (n m pid : Nat) : Arg → Except String UInt64
+  | .pid => .ok pid.toUInt64
+  | .rank => .ok (pid % n).toUInt64
+  | .size => .ok n.toUInt64
+  | .nodes => .ok m.toUInt64
+  | .lit x => .ok x
+  | .field site => do
+    let field ← lookup env site
+    unless field.target.includes pid do throw s!"no value for PID {pid}"
+    expect field.values[pid]? s!"missing PID {pid}"
+
+private def outputs (n site : Nat) (f : Field) : Array Output := Id.run do
+  let mut out := #[]
+  for i in [:f.values.size] do
+    if f.target.includes i then out := out.push ⟨i % n, i, site, f.values[i]!⟩
+  return out
+
+private structure Heap where
+  regions : List (Nat × Array UInt64) := []
+  windows : List (Nat × (Window × UInt64)) := []
+
+private def Heap.region (h : Heap) (id : Nat) : Except String (Array UInt64) :=
+  expect (h.regions.lookup id) s!"missing allocation {id}"
+
+private def Heap.window (h : Heap) (id : Nat) : Except String (Window × UInt64) :=
+  expect (h.windows.lookup id) s!"missing window {id}"
+
+private def Heap.update (h : Heap) (v : Slice) (f : Nat → UInt64 → Except String UInt64) :
+    Except String Heap := do
+  let mut xs ← h.region v.region
+  let others := h.regions.eraseP (·.1 == v.region)
+  for i in [v.first:v.stop] do xs := xs.set! i (← f i xs[i]!)
+  return { h with regions := (v.region, xs) :: others }
+
+private def Heap.execute (h : Heap) (p : Program) (n : Nat) (env : Store) (op : MemoryOp) :
+    Except String (Heap × Store) := do
+  match op with
+  | .alloc v =>
+    return ({ h with regions := (v.region, Array.replicate v.total 0) :: h.regions }, env)
+  | .launch _ v k value =>
+    let some w := p.workers[k]? | throw s!"unknown worker {k}"
+    return (← h.update v fun i _ => w.eval (value.getD i.toUInt64), env)
+  | .awaitTask _ => return (h, env)
+  | .borrow id w => return ({ h with windows := (id, w, 0) :: h.windows }, env)
+  | .sum id dest =>
+    let (w, _) ← h.window id
+    let xs ← h.region w.view.region
+    let mut total := 0
+    for i in [w.view.first:w.view.stop] do total := total + xs[i]!
+    let .one user := w.user | throw "invalid reader"
+    let values := (Array.replicate (user+1) 0).set! user total
+    return (h, (dest, ⟨w.user, values⟩) :: env)
+  | .put id x =>
+    let (w, _) ← h.window id
+    return (← h.update w.view fun _ _ => pure x, env)
+  | .add id contributors value =>
+    let (w, delta) ← h.window id
+    let m := p.layout.size n
+    let mut contributions := #[]
+    for pid in [:m] do
+      if contributors.includes pid then
+        contributions := contributions.push (← argument env n m pid value)
+    let sum := CoTangent.pullbackCopy contributions.toList
+    return ({ h with windows := (id, w, delta + sum) :: h.windows.eraseP (·.1 == id) }, env)
+  | .close id commit =>
+    let (w, _) ← h.window id
+    if !commit then return (h, env)
+    let some group := w.right.group?
+      | return ({ h with windows := h.windows.eraseP (·.1 == id) }, env)
+    let mut heap := h
+    for (other, prior, delta) in h.windows do
+      if prior.right.group? == some group then
+        heap ← heap.update prior.view fun _ x => pure (x + delta)
+        heap := { heap with windows := heap.windows.eraseP (·.1 == other) }
+    return (heap, env)
+  | .free id => return ({ h with regions := h.regions.eraseP (·.1 == id) }, env)
+
+/-- Inputs for offline replay, before rank placement. Capture an immutable
+    region at reads, write closes and additive commits, even for unprinted results. -/
+structure WindowInputs where
+  snapshots : Std.HashMap (Nat × Nat) UInt64 := {}
+  before : Std.HashMap Nat (Array UInt64) := {}
+
+private def observe (inputs : WindowInputs) (op : MemoryOp) (i n m : Nat)
+    (env : Store) (h : Heap) : Except String WindowInputs := do
+  match op with
+  | .add _ users value =>
+    let mut snapshots := inputs.snapshots
+    for pid in [:m] do
+      if users.includes pid then
+        snapshots := snapshots.insert (i, pid) (← argument env n m pid value)
+    return { inputs with snapshots }
+  | .sum id _ | .close id true =>
+    let (w, _) ← h.window id
+    if let .close .. := op then
+      if w.right == .read then return inputs
+    let words ← h.region w.view.region
+    return { inputs with before := inputs.before.insert i words }
+  | _ => return inputs
+
+/-- Logical values at publication, including discarded waits and unprinted
+    reduction results. The sequential interpreter never sees transport rows. -/
+structure ProtocolInputs where
+  fields : Std.HashMap Nat (Array UInt64) := {}
+
+def ProtocolInputs.lookup (inputs : ProtocolInputs) (site pid : Nat) : Option UInt64 := do
+  (← inputs.fields[site]?)[pid]?
+
+private inductive Capture where
+  | none | window | protocol
+  deriving BEq
+
+private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
+    Except String (Array Output × WindowInputs × ProtocolInputs) := do
+  let p := checked.program
+  p.checkLaunch n
+  let m := p.layout.size n
+  let mut env : Store := []
+  let mut heap : Heap := {}
+  let mut out := #[]
+  let mut inputs : WindowInputs := {}
+  let mut fields : Std.HashMap Nat (Array UInt64) := {}
+  for op in p.ops, i in [:p.ops.size] do
+    match op with
+    | .spawn site k a t =>
+      let some w := p.workers[k]? | throw s!"unknown worker {k}"
+      let mut values := #[]
+      for pid in [:m] do
+        if t.includes pid then
+          values := values.push (← w.eval (← argument env n m pid a))
+        else values := values.push 0
+      env := (site, ⟨t, values⟩) :: env
+    | .exchange site src dir =>
+      let f ← lookup env src
+      let mut values := #[]
+      for pid in [:m] do
+        let fromPid := if dir == .next then (pid + m - 1) % m else (pid + 1) % m
+        values := values.push f.values[fromPid]!
+      env := (site, ⟨.all, values⟩) :: env
+    | .wait site _ dest =>
+      let f ← lookup env site
+      if capture == .protocol then fields := fields.insert site f.values
+      env := env.eraseP (·.1 == site)
+      if let some id := dest then env := (id, f) :: env
+      else out := out ++ outputs n site f
+    | .reduce site src =>
+      let f ← lookup env src
+      let value := #[f.values.foldl (· + ·) 0]
+      if capture == .protocol then fields := fields.insert site value
+      env := (site, ⟨.one 0, value⟩) :: env
+    | .print site => out := out ++ outputs n site (← lookup env site)
+    | .release site => env := env.eraseP (·.1 == site)
+    | .memory action =>
+      if capture == .window then inputs ← observe inputs action i n m env heap
+      let (h, e) ← heap.execute p n env action
+      heap := h
+      env := e
+  return (out, inputs, ⟨fields⟩)
+
+/-- Eager evaluation is observable only at wait. Source data is immutable
+    and the verifier enforces completion before each use of a result. -/
+def run (checked : CheckedProgram) (n : Nat) : Except String (Array Output) := do
+  return (← interpret checked n .none).1
+
+def windowInputs (checked : CheckedProgram) (n : Nat) : Except String WindowInputs := do
+  return (← interpret checked n .window).2.1
+
+def protocolInputs (checked : CheckedProgram) (n : Nat) : Except String ProtocolInputs := do
+  return (← interpret checked n .protocol).2.2
+
+end Reference
+end LLVOS

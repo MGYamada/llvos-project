@@ -1,0 +1,153 @@
+# Checked programs and communication on FinSystem
+
+The CPU compiler checks a symbolic program once before linking and repeats
+the numeric checks when reading the embedded image. MPI supplies the world
+size at launch. Only then can LLVOS bind a concrete logical system and
+project the program to each physical rank.
+
+## Inspect a projection
+
+[protocol.llo](../examples/protocol.llo) places seven logical processes on a
+ring. Each sends two fields in the same direction, waits for the second
+exchange first and reduces both fields. The sums are 21 and 721.
+
+```sh
+lake build
+export PATH="$PWD/.lake/build/bin:$PATH"
+llvos --check examples/protocol.llo
+llvos --emit-protocol examples/protocol.llo 2 0
+llvos --emit-protocol examples/protocol.llo 8 7
+llvos --run-ref examples/protocol.llo 2
+```
+
+The JSON describes one rank. The ordered `steps` include the global spawn
+and completion instructions. Only PIDs in the local fiber execute a spawn,
+subject to its target. Each exchange lists local endpoints. A null peer
+means local delivery. The source and destination PIDs remain meaningful.
+
+| World size | Rank | Local PIDs | Obligations |
+| --- | --- | --- | --- |
+| 2 | 0 | 0, 2, 4, 6 | Deliver 6 → 0 locally and send from 0, 2, 4 to rank 1 at both exchange sites. |
+| 2 | 1 | 1, 3, 5 | Receive from 0, 2, 4 and send from 1, 3, 5 to rank 0 at both sites. |
+| 8 | 7 | None | Enter the same four completion checks and two reductions with zero local contributions. |
+
+## Three boundaries
+
+### Static admission
+
+[Program](../LLVOS/IR.lean) is serializable, structurally typed data.
+[CheckedProgram](../LLVOS/Checked.lean) holds the numeric program, evidence
+that `Check.validate` succeeded and a proof that its abstract lifecycle
+ends in `World.closed`. The checker enforces fresh consecutive sites,
+defined worker registers, field membership, matching tickets, live storage,
+range loans, accumulation epoch identities, last-close commit and teardown.
+The source [verifier](../LLVOS/Verify.lean) additionally handles names,
+lexical SSA and the split and merge operations erased from the image.
+
+Use `LLVOS.compile` for LLO, `Program.check` for constructed IR and
+`CheckedProgram.decode` for an embedded image. All three paths check the
+numeric IR. The interpreter, specializer and LLVM emitter require a
+`CheckedProgram`. The raw `Program.decode` function is for data inspection.
+The versioned image stores the numeric IR without Lean proof terms.
+
+### Logical protocol and physical placement
+
+`Protocol.bind p n` checks launch bounds and returns a plan indexed by
+`Protocol.system n p.program.layout`. A [FinSystem exchange](../FinSystem/Protocol.lean)
+chooses a labeled outgoing edge for every source. Its destination function
+and incoming-source function are inverses. This models a permutation
+exchange, including self-loops and parallel ports. The ring constructors
+provide the proofs for either direction.
+
+[LLVOS.Protocol](../LLVOS/Protocol.lean) interprets this global sequence
+through a placement into `flat n`. A `Direct` placement carries an injective
+PID numbering and evidence that each path has at most one edge. Built-in
+placements supply these proofs without enumerating Flat edges. The optional
+`Direct.check` tests supplied placements and rejects relay routes.
+
+`Plan.project` creates a rank's local PIDs, exchange channels, completion
+sites, reduction roots and logical memory commands. [LLVM lowering](../LLVOS/Specialize.lean)
+consumes this projection. [Storage planning](../LLVOS/Storage.lean) resolves
+the [window protocol](window-protocol.md), checks a compact schedule and
+emits the physical descriptors. Inspect that stage separately with
+`llvos --emit-windows examples/epochs.llo 3 1`.
+
+The following Lean example checks the whole family offline. It deliberately
+removes all instructions from rank 7. The executable only materializes its
+own rank's projection.
+
+```lean
+import LLVOS
+open LLVOS
+
+def compareFamilies (source : String) : Except String (Bool × Bool) := do
+  let p ← compile source
+  let plan ← Protocol.bind p 8
+  let missing := fun r : Fin 8 =>
+    if r.val == 7 then Protocol.Projection.mk [] [] else plan.project r
+  return (plan.accepts plan.project, plan.accepts missing)
+```
+
+For `protocol.llo` the result is `(true, false)`. Rank 7 has an empty fiber
+and must still join the World calls. The candidate family has type
+`Fin n → Protocol.Projection`. Acceptance requires
+exact equality at every rank. This detects swapped inputs, repeated PIDs,
+dropped operations and even a common deviation on all ranks. It deliberately
+fixes the canonical scheduling order.
+
+### Native agreement
+
+Every rank using this [launcher](../native/Launch.cpp) first agrees on MPI
+5.0 and the required thread support. Before any image-dependent communicator
+split, rank 0 broadcasts an adapter revision, shared-storage and capture
+flags, the image length and the global image in bounded chunks. Each rank compares all
+bytes against its own embedded image. A mismatch causes coordinated exit
+with status 2 before user code. Ranks still check readiness after local ORC
+preparation. All participants must speak the same startup protocol.
+Image and adapter revision 3 carry the absolute numeric instruction
+position into JIT callbacks for exchange, wait, reduction and memory.
+Each exchange descriptor also carries the direction and destination PID.
+When [process](protocol-traces.md), [Window](window-traces.md),
+[lifetime](lifetime-traces.md) or [host](multihost.md) recording is enabled,
+ranks agree on a common run identifier before user code.
+
+The [adapter](../native/Runtime.cpp) uses World tag 0 and one unsigned
+64-bit element per ring message. Both ends post in increasing logical source
+order within an exchange. The global issue order distinguishes exchanges
+sharing a tag. A join and a reduction each contribute one unsigned 64-bit
+value per physical rank. The projection supplies the owner rank of PID 0
+for reduction.
+
+## Proof scope
+
+| Lean theorem | Property |
+| --- | --- |
+| `CheckedProgram.recheck` | Rechecking the contained program returns the same checked value. |
+| `FinSystem.Exchange.unique_source`, `peer_fifo` | Every receiver has one source. Ordered peer queues agree for arbitrary placements. |
+| `Direct.route_eq`, `endpoints`, `channel_fifo` | Endpoint-based delivery respects the selected short path. Projected rows agree on peers and logical sources. |
+| `Plan.partition`, `unique_pids` | All fibers together contain every logical PID exactly once. |
+| `Plan.fifo`, `accepted_fifo` | The full ordered sequences of exchange ticket, input, direction and source match between distinct ranks, including overlapping exchanges. |
+| `Plan.agreement`, `accepted_agreement` | World joins, reduction inputs and roots, and logical memory operations occur in the same order on every rank. |
+| `erase_project`, `accepted_shutdown` | Erasing routing metadata recovers the original numeric instructions. Accepted projections retain the closed abstract lifecycle. |
+| `exchange_bind`, `CheckedTrace.exchange` | The requested port determines the logical permutation. Local copies and completed receives together deliver one value to each PID. |
+| `Aligned.fifo`, `Aligned.delivery`, `Aligned.agreement` | Observed requests agree with the projected queues and World order. All completed packets, including their payloads, match the sends. |
+| `CheckedTrace.wait`, `CheckedTrace.reduce` | Recorded memberships and partials cover the intended PIDs. Only the owner of PID zero publishes the logical sum. |
+| `CheckedTrace.exchange_reduce` | The terms in a reduction of an exchanged field preserve the entire input multiset and its modular sum. |
+
+See the [axiom audit](../proofs/Audit.lean), [Lean tests](../Tests.lean) and
+[MPI tests](../tests/native.py). The latter compare JSON projections and LLVM
+tables with independent expected endpoints and launch deliberately mismatched
+images. [Replay a captured execution](protocol-traces.md) to obtain these
+statements for a particular family of rank streams. The
+[PMPI fixture](../tests/protocol_profile.py) compares the runtime records
+with the MPI call arguments and completed data at the profiling interface.
+
+The [window proofs](window-protocol.md#what-the-proof-counts) extend this
+model to physical intervals, ordered fragment transfers, window-wide
+obligations and exact owner application of additive contributions. The
+[native checker](window-traces.md#lean-evidence) connects accepted rank
+observations to these projections and to the original program. The
+parser, serialization, LLVM emitter, JIT, native adapter and MPI progress
+remain trusted. Refinement of native memory visibility and full program
+behavior, general communicator subgroups, relay execution and deadlock
+freedom remain open.

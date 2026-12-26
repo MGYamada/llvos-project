@@ -1,0 +1,23 @@
+; Both directions borrow the same immutable input until their own wait.
+system @cells = ring 7
+
+define i64 @scale(i64 %v) {
+  %twice = add i64 %v, %v
+  ret i64 %twice
+}
+
+define llo @boot() {
+  %init = spawn @identity(i64 %pid) on all
+  %data = wait %init
+  %forward = iexchange i64 %data to next
+  %backward = iexchange i64 %data to prev
+  %right = wait %backward
+  %left = wait %forward
+  release %data
+  %jobs = spawn @scale(i64 %left) on all
+  wait %jobs
+  print i64 %right
+  release %left
+  release %right
+  ret void
+}

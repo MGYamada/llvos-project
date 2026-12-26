@@ -1,0 +1,147 @@
+module
+
+public import LLVOS.Protocol.Reduction
+
+public section
+
+namespace LLVOS.Protocol.Native
+
+variable {p : CheckedProgram} {n : Nat} {actual : Fin n → Trace}
+
+/-- The evidence is indexed by the original program and the observed
+    rank streams. Its placement and reference fields cannot be supplied
+    independently by the caller. -/
+structure CheckedTrace (p : CheckedProgram) {n : Nat} (actual : Fin n → Trace) where
+  plan : Plan (system n p.program.layout) n
+  inputs : Inputs
+  bound : bind p n = .ok plan
+  interpreted : Reference.protocolInputs p n = .ok inputs
+  matchesPlan : Matches plan inputs actual
+  aligned : Aligned plan actual
+  accounted : Accounted plan inputs actual
+
+def certify (p : CheckedProgram) {n : Nat} (actual : Fin n → Trace) :
+    Except String (CheckedTrace p actual) := do
+  match bound : bind p n with
+  | .error reason => throw reason
+  | .ok plan =>
+    match interpreted : Reference.protocolInputs p n with
+    | .error reason => throw reason
+    | .ok inputs =>
+      let replay ← compareRun plan inputs actual
+      let links ← checkAlignment plan actual
+      let fields ← checkFields plan inputs actual
+      return ⟨plan, inputs, bound, interpreted, replay.down, links.down, fields.down⟩
+
+private theorem CheckedTrace.atStep (run : CheckedTrace p actual) {step : Nat} {op : Op}
+    (src : p.program.ops[step]? = some op) :
+    ∃ x, run.plan.steps[step]? = some x ∧ x.erase = op := by
+  have h := congrArg (fun xs => xs[step]?) (erase_bind p run.plan run.bound)
+  rw [List.getElem?_map, Array.getElem?_toList, src] at h
+  exact Option.map_eq_some_iff.mp h
+
+/-- From a source exchange to the original FinSystem predecessor and the
+    observed publication of exactly one value per destination. -/
+theorem CheckedTrace.exchange (run : CheckedTrace p actual)
+    {step ticket src : Nat} {dir : Direction}
+    (op : p.program.ops[step]? = some (.exchange ticket src dir)) :
+    ∃ flow, run.plan.steps[step]? = some (.exchange ticket src dir flow) ∧
+      (ports n p.program.layout).map (· dir) = some flow ∧
+      ∀ y, ExchangeAt run.plan run.inputs actual ticket src flow y := by
+  obtain ⟨x, hx, he⟩ := run.atStep op
+  cases x with
+  | exchange _ _ _ flow =>
+    cases he
+    have ex := List.mem_of_getElem? hx
+    exact ⟨flow, hx, exchange_bind p run.plan run.bound ex, run.accounted.exchange ex⟩
+  | world c => cases c <;> cases he
+  | _ => cases he
+
+/-- Every wait publishes exactly the requested logical members. Each
+    rank contributes its actual local size and observes the global size. -/
+theorem CheckedTrace.wait (run : CheckedTrace p actual)
+    {step ticket : Nat} {members : Target} {dest : Option Nat}
+    (op : p.program.ops[step]? = some (.wait ticket members dest)) :
+    ((located actual "published" ticket).map fun x => x.2.1).Perm
+      ((ids run.plan).filter members.includes) ∧
+    ∀ r, joins (actual r) ticket =
+      [((entries (actual r) "published" ticket).length, (joinCounts actual ticket).sum)] := by
+  obtain ⟨x, hx, he⟩ := run.atStep op
+  cases x with
+  | world c =>
+    cases c with
+    | join =>
+      cases he
+      have hs := List.mem_of_getElem? hx
+      exact ⟨run.accounted.members hs, run.accounted.join_sum hs⟩
+    | sum => cases he
+  | _ => cases he
+
+/-- Every PID contributes once at the checked input site. Only the rank
+    owning logical zero publishes the modular sum of the logical field. -/
+theorem CheckedTrace.reduce (run : CheckedTrace p actual) {step dest src : Nat}
+    (op : p.program.ops[step]? = some (.reduce dest src)) :
+    ∃ root, run.plan.steps[step]? = some (.world (.sum dest src root)) ∧
+      run.plan.transport.index root = 0 ∧
+      (∀ x, ((contributors actual dest).map Prod.fst).count (run.plan.transport.index x) = 1) ∧
+      located actual "root" dest =
+        [(run.plan.transport.rank root, 0, logicalSum run.plan run.inputs src)] ∧
+      run.inputs.lookup dest 0 = some (logicalSum run.plan run.inputs src) := by
+  obtain ⟨x, hx, he⟩ := run.atStep op
+  cases x with
+  | world c =>
+    cases c with
+    | join => cases he
+    | sum _ _ root =>
+      cases he
+      have hs := List.mem_of_getElem? hx
+      obtain ⟨observed, reference, zero⟩ := run.accounted.reduction hs
+      exact ⟨root, hx, zero, run.accounted.once hs, observed, reference⟩
+  | _ => cases he
+
+/-- A checked reduction of an exchange result folds a permutation of
+    the original field and publishes its sum at the owner of PID zero. -/
+theorem CheckedTrace.exchange_reduce (run : CheckedTrace p actual)
+    {issued reduced ticket src dest : Nat} {dir : Direction}
+    (tx : p.program.ops[issued]? = some (.exchange ticket src dir))
+    (sum : p.program.ops[reduced]? = some (.reduce dest ticket)) :
+    ((contributors actual dest).map Prod.snd).Perm ((ids run.plan).map (valueAt run.inputs src)) ∧
+    ∃ root, run.plan.transport.index root = 0 ∧
+      located actual "root" dest = [(run.plan.transport.rank root, 0, logicalSum run.plan run.inputs src)] := by
+  obtain ⟨_, posted, _⟩ := run.exchange tx
+  obtain ⟨root, folded, zero, _⟩ := run.reduce sum
+  have ex := List.mem_of_getElem? posted
+  have red := List.mem_of_getElem? folded
+  exact ⟨run.accounted.exchange_terms ex red, root, zero, run.accounted.exchange_reduce ex red⟩
+
+structure Run (p : CheckedProgram) (n : Nat) extends RankTrace.Family n where
+  evidence : CheckedTrace p events
+
+def readRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO (Run p n) := do
+  let family ← RankTrace.readFamily p n .protocol directory
+  IO.ofExcept (RankTrace.checkDomains p.program.usesShared n family.domains)
+  return ⟨family, ← IO.ofExcept (certify p family.events)⟩
+
+def verifyDirectory (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO String := do
+  let run ← readRun p n directory
+  let mut total := 0
+  let mut copies := 0
+  let mut messages := 0
+  let mut joins := 0
+  let mut reductions := 0
+  let mut terms := 0
+  for r in List.finRange n do
+    let t := run.events r
+    total := total + t.size
+    for e in t do
+      match e.kind with
+      | "copy" => copies := copies + 1
+      | "received" => messages := messages + 1
+      | "join" => joins := joins + 1
+      | "reduce" => reductions := reductions + 1
+      | "term" => terms := terms + 1
+      | _ => pure ()
+  return s!"verified {n} ranks, {total} events, {copies} local copies, {messages} messages, " ++
+    s!"{joins} joins, {reductions} MPI_Reduce calls, {terms} terms"
+
+end LLVOS.Protocol.Native

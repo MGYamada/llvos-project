@@ -1,0 +1,37 @@
+; The same program runs locally at -np 1 and across two owners at -np 2.
+system @clients = ring 2
+
+define llo @boot() {
+  %data = alloc i64 8 across all
+  %left, %right = split %data at 4
+  %a = launch @fill(i64 2) write %left
+  %b = launch @fill(i64 5) write %right
+
+  ; Waiting for %a permits a window on %left while %b still owns %right.
+  wait %a
+  %first = borrow.window read %left on 1
+  %subtotal = window.sum i64 %first
+  print i64 %subtotal
+  close %first
+  wait %b
+  %whole = merge %left, %right
+
+  ; This window intersects both logical owners.
+  %crossing = borrow.window read %whole from 2 count 4 on 1
+  %before = window.sum i64 %crossing
+  close %crossing
+  print i64 %before
+
+  ; Accumulation is committed at the owners when the epoch closes.
+  %updates = borrow.window add %whole from 2 count 4 on 1
+  window.add i64 10 to %updates
+  window.add i64 1 to %updates
+  close %updates
+
+  %view = borrow.window read %whole on 0
+  %total = window.sum i64 %view
+  print i64 %total
+  close %view
+  release %whole
+  ret void
+}

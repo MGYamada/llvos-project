@@ -1,0 +1,250 @@
+# LLO 1 • implemented CPU fragment
+
+This is the language accepted by the current compiler. The
+[release plan](v0.1.0.md) and [GPU memory design](distributed-gpu-memory.md)
+describe the wider project.
+
+## A first program
+
+```llvm
+system @clients = ring 2
+
+define llo @boot() {
+  %data = alloc i64 8 across all
+  %left, %right = split %data at 4
+  %a = launch @fill(i64 2) write %left
+  %b = launch @fill(i64 5) write %right
+  wait %a
+  %w = borrow.window read %left on 1
+  %subtotal = window.sum i64 %w
+  close %w
+  print i64 %subtotal
+  wait %b
+  %whole = merge %left, %right
+  release %whole
+  ret void
+}
+```
+
+This prints 8 on the rank that hosts logical process 1. Moving the first
+`wait %a` below the borrow is a type error. The two tasks may finish in
+either order. Their loans end only at the corresponding waits. A read
+window over the right slice here would require `wait %b`.
+
+## Syntax and identity
+
+One instruction or brace-delimited definition header per line. A semicolon
+starts a comment. Identifiers use a leading `@` for definitions and `%` for
+values, then a letter or underscore, followed by letters, digits, underscores
+or dots. Identifiers are case-sensitive. Numeric operands are unsigned decimal
+integers. Values of type i64 wrap modulo 2^64. The program is a global,
+straight-line sequence. No jumps or per-rank control flow are accepted.
+
+The optional system declaration comes first. Its name labels the single
+logical system. Zero or more worker definitions precede the required
+`define llo @boot() { ... ret void }` block.
+
+| Declaration | Logical nodes and placement |
+| --- | --- |
+| Omitted or `system @s = flat` | One logical process per MPI rank, with the identity placement. |
+| `system @s = ring %size` | A periodic ring with one node per MPI rank. |
+| `system @s = ring M` | M positive logical nodes. PID i lives on rank i mod N for an MPI world of size N. |
+
+A PID is a logical process ID. A site is a compiler-allocated operation ID.
+The output format is `rank=R pid=P site=S result=V`. Sites are stable across
+placements of the same program. Process counts, ranks and PIDs fit the
+positive-size MPI C world model. Concretely, counts are at most 2^31−1
+and valid indices start at zero. Rank-dependent bounds are checked at launch.
+
+## Pure workers and fields
+
+```llvm
+define i64 @seed(i64 %x) {
+  %square = mul i64 %x, %x
+  %result = add i64 %square, 1
+  ret i64 %result
+}
+```
+
+Workers accept and return one i64. Each instruction binds a fresh register
+to `add`, `sub`, `mul`, `and`, `or` or `xor` on two prior values or literals.
+The predefined workers are `@identity`, `@square` and `@fill`. The last
+returns its argument for use in a bulk write. User identifiers do not enter
+the generated LLVM module. The compiler assigns numeric register names.
+
+| Form | Effect |
+| --- | --- |
+| `%g = spawn @f(i64 ARG) on all` | Schedule one worker per logical node. A numeric PID in place of `all` selects a single instance. |
+| `%v = wait %g` | Consume the token, verify distributed membership and return the field of results. |
+| `wait %g` | Consume a group or exchange token, print its results and discard them. For bulk writes this only returns the loan. |
+| `%msg = iexchange i64 %v to next` | Send each value to its successor. The resulting field receives the previous neighbor's value. `prev` reverses the direction. |
+| `%s = reduce.add i64 %v` | Sum a full field modulo 2^64. PID 0 receives the result. |
+| `print i64 %v` | Print one record per participating PID. |
+| `release %v` | Retire a field that has no active loans. Owned fields also expire at return. |
+
+ARG can be a literal, a covering field, `%pid`, `%nodes`, `%rank` or `%size`.
+The last two refer to physical MPI coordinates. Worker arguments are copied
+by value. Names are single-assignment even after release. Exchange requires
+a ring and a full field. Its optional `via host` qualifier is the only
+supported transport qualifier. Multiple exchanges can read the same field.
+All read loans must end before release.
+
+At launch, local ring edges become logical copies. Remote endpoints use
+MPI_Irecv and MPI_Isend. Each peer pair posts in increasing logical source
+order on one thread. The global instruction order and distinct protocol tags
+separate traffic even at ring size two. Short jobs may complete before a
+wait. Completion is observed explicitly. Group wait also checks that local
+completion counts sum to the declared number of participants. Idle ranks
+participate with a count of zero.
+
+## Distributed regions and windows
+
+LLO uses **element units** for the i64 slice operations below. Lean converts
+them to byte ranges for placement. A count is positive and at most 2^60−1.
+Each allocation starts at zero and is initialized with zeros. Its logical
+order follows the system's node enumeration. Distribute L elements over M
+nodes with floor(L/M) elements per node and give the first L mod M owners
+one extra element each. Shards owned by one physical rank are packed into
+one arena in logical order. Some ranks can own zero elements.
+
+| Form | Effect |
+| --- | --- |
+| `%x = alloc i64 L across all` | Create a distributed region with ordinary host storage. |
+| `%x = alloc.shared i64 L across all` | Allocate in each MPI shared-memory domain. |
+| `%a, %b = split %x at K` | Consume the owner and create nonempty adjacent owners for [0,K) and [K,L), relative to x. |
+| `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
+| `%job = launch @f(i64 ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
+| `wait %job` | Complete all task spans, check coverage and return the exclusive loan. |
+| `%w = borrow.window RIGHT %x on PID` | Lend the range to the indicated logical process. RIGHT is `read`, `write` or `add`. |
+| `%s = window.sum i64 %w` | Sum a read window into a field belonging to its borrower. |
+| `window.put i64 K to %w` | Fill a write window with the literal K. |
+| `window.add i64 ARG to %w` | Snapshot one scalar per contributor and queue it for each element of the additive window. |
+| `close %w` | Consume this handle. The last additive handle on the allocation commits the group and returns all its loans. |
+| `release %x` | Consume a complete, unloaned allocation. All allocations must be released before return. |
+
+A borrow can narrow the interval with `from OFFSET count LENGTH` before
+`on PID`. The offset is relative to the given slice. A conflicting
+intersection anywhere rejects the entire borrow.
+
+### Cotangent accumulation
+
+The three modes come from [one Lean definition](../CoTangent/Borrow.lean).
+The overlap rule is independent of which rank or backend owns the data.
+
+| Active loan | New read | New write | New contribution |
+| --- | --- | --- | --- |
+| Read | Allowed | Rejected | Rejected |
+| Write | Rejected | Rejected | Rejected |
+| Accumulate in group g | Rejected | Rejected | Allowed only in g |
+
+For `borrow.window add`, use `on PID` or `on all`. Each participating PID
+may contribute through `window.add` using a literal, a built-in coordinate
+or a field that covers the participants. Values are copied at that instruction.
+The borrower cannot read or overwrite the running total through an additive
+handle. Multiple calls from the same writer count separately.
+
+The first additive borrow opens an epoch on its allocation. Subsequent
+additive windows there join it, including on overlapping subranges. Closing
+one window relinquishes its handle. All affected ranges remain reserved until
+the last handle in the epoch closes. Unrelated allocations and disjoint
+ordinary ranges may progress independently. LLO fixes the reduction law to
+i64 addition modulo 2^64. A new epoch gets a fresh identity.
+
+In [cotangent.llo](../examples/cotangent.llo) the first four elements each
+receive 0 + 1 + 2 + 3 + 4. The last four also receive 2. The final array is
+[10,10,12,12,2,2]. Its central pair sums to 24 and its full sum is 48.
+[Reading a returned window's range before commit](../tests/invalid/partial-cotangent.llo)
+is rejected.
+
+The transpose of copying a value to several uses sums their cotangents.
+The [Lean laws](../CoTangent/Laws.lean) derive this equation for pairings
+additive in their second argument. A [placement theorem](../LLVOS/Borrow.lean)
+proves that grouping i64 contributions by fiber preserves the global sum.
+The [window protocol](window-protocol.md) proves that the receiving owner
+gets each add position and PID exactly once per affected word. Try
+[epochs.llo](../examples/epochs.llo) for repeated values, a second epoch
+and two allocations with independent commit points.
+The native implementation sends rank-local partials to owners, which alone
+write the destination. At commit, a distributed group checks the number of
+fragments applied by all owners before returning its loans. Reordering
+floating-point sums would need a separate
+numerical contract.
+
+### Window routes
+
+A qualifier after the borrower selects a route. Every same-rank fragment
+uses direct access. The remaining fragments follow these rules.
+
+| Qualifier | Remote behavior |
+| --- | --- |
+| Omitted, ordinary storage | Read and write use MPI windows. Add uses owner messages. |
+| Omitted, shared storage | Read and write use shared mappings in the same domain and messages across domains. Add uses owner messages. |
+| `via local` | Reject any remote fragment during preparation. |
+| `via shared` | Require shared storage and one shared-memory domain for the access. |
+| `via rma` | Require ordinary storage and a read or write operation. |
+| `via messages` | Use explicit host transfers. |
+
+RMA exposes only the borrowed portion of each rank's storage with
+[MPI_Win_create](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node311.htm).
+All ranks enter matching fence epochs, including zero-byte participants.
+Reads and writes transfer at most 65,536 elements per chunk. The borrower
+sums received chunks incrementally. A shared allocation uses
+[MPI_Win_allocate_shared](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node313.htm),
+requires the unified memory model and uses [MPI_Win_sync](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node333.htm)
+around domain rendezvous. The protocol separates visibility, operation
+completion and the lifetime of the underlying allocation.
+
+## Stages and diagnostics
+
+* `llvos --check FILE` checks source names, resource use and the numeric
+  program. Unsupported operations and malformed uses are errors. This step
+  has no MPI environment. Lean callers use [CheckedProgram](protocol.md).
+* `llvos --run-ref FILE N` interprets values in logical order. It checks
+  indices and treats transport qualifiers as abstract requests. Use small
+  examples since the reference process holds every element.
+* `llvos --emit-protocol FILE N RANK` prints the [local projection](protocol.md#inspect-a-projection)
+  as JSON, including PID membership, exchange endpoints, collective sites and
+  logical memory commands. Physical memory routes are selected later.
+* `llvos --emit-windows FILE N RANK` prints the [window projection](window-protocol.md)
+  as JSON. It shows the handles, instruction indices, participants, fragment
+  transfers and control obligations for that rank. The offline command
+  assumes a single shared-memory domain.
+* `LLVOS_PROTOCOL_TRACE=DIRECTORY` records [exchanges, waits and reductions](protocol-traces.md)
+  on each rank, including receive statuses, unprinted results and PID-level
+  inputs. Use a fresh private directory and check the completed run with
+  `llvos --check-protocol-trace FILE N DIRECTORY`.
+* `LLVOS_WINDOW_TRACE=DIRECTORY` enables [rank-local Window recording](window-traces.md).
+  Use a fresh private directory. `llvos --check-window-trace FILE N DIRECTORY`
+  checks the complete run using its actual domain map and the original
+  program. The files include application data and are intended for small jobs.
+* When both variables point to one fresh directory,
+  `llvos --check-traces FILE N DIRECTORY` checks both families, common
+  launch metadata and process fields used by `window.add`.
+* `LLVOS_LIFETIME_TRACE=DIRECTORY` records [resource lifetimes](lifetime-traces.md)
+  on each rank. Use `llvos --check-lifetime-trace FILE N DIRECTORY` for
+  success. Append `--rejected` to check a coordinated preparation veto
+  and cleanup. With process, Window and lifetime files in one directory,
+  `llvos --check-traces FILE N DIRECTORY --lifetime` also matches the
+  MPI resources against process and Window observations.
+* `LLVOS_HOST_TRACE=DIRECTORY` records [host placement](multihost.md)
+  after launch agreement. Gather all four families and use
+  `llvos --check-multihost-traces FILE N DIRECTORY`. It requires at least
+  two distinct kernel boots. Append `--rejected` to check a preparation veto.
+  Host and lifetime files must be complete on every rank. Any enabled
+  process and Window families must contain just their matching headers.
+* `llvos --emit-llvm FILE N RANK` inspects one projection. The offline
+  inspector assumes a single shared-memory domain. The executable discovers
+  real domains with MPI_Comm_split_type when shared storage is requested.
+* `llvos FILE -o OUTPUT` embeds the checked image and links the launcher.
+  The default output is `a.out`. Ranks compare the versioned global image
+  and adapter revision before shared domain discovery, then agree on
+  preparation before user code. Runtime MPI failures use the fatal abort path.
+* `LLVOS_TRACE=1` writes version, allocation and fragment decisions to
+  standard error. `LLVOS_ARENA_LIMIT_BYTES` optionally bounds the peak sum
+  of locally owned arena bytes per rank. This is a logical storage budget.
+  It excludes executable code, MPI overhead, mapped peers, fields, temporary
+  buffers and allocator metadata. It cannot guarantee physical allocation.
+
+See [the reference interpreter](../LLVOS/Reference.lean),
+[storage projection](../LLVOS/Storage.lean), [LLVM generation](../LLVOS/Specialize.lean)
+and the [native window implementation](../native/Memory.cpp).

@@ -1,0 +1,146 @@
+cmake_minimum_required(VERSION 3.24)
+project(LLVOS VERSION 0.1.0 LANGUAGES C CXX)
+
+find_package(MPI REQUIRED COMPONENTS C)
+if(NOT MPI_C_VERSION STREQUAL "5.0")
+  message(FATAL_ERROR "LLVOS requires exactly MPI standard 5.0. Found ${MPI_C_VERSION} in ${MPI_C_COMPILER}")
+endif()
+
+find_program(LLVM_CONFIG NAMES llvm-config-23 llvm-config HINTS /opt/homebrew/opt/llvm/bin REQUIRED)
+function(llvm_config out)
+  execute_process(COMMAND "${LLVM_CONFIG}" ${ARGN} OUTPUT_VARIABLE value
+    OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  set(${out} "${value}" PARENT_SCOPE)
+endfunction()
+llvm_config(LLVM_VERSION --version)
+if(NOT LLVM_VERSION STREQUAL "23.1.7")
+  message(FATAL_ERROR "LLVOS currently targets LLVM 23.1.7. Found ${LLVM_VERSION}")
+endif()
+llvm_config(LLVM_INCLUDES --includedir)
+option(LLVOS_STATIC_LLVM "Use LLVM component archives in the generated executable" OFF)
+if(LLVOS_STATIC_LLVM)
+  llvm_config(archives --link-static --libfiles orcjit native irreader)
+  llvm_config(system_libs --link-static --system-libs orcjit native irreader)
+  separate_arguments(llvm_libraries UNIX_COMMAND "${archives}")
+  separate_arguments(system_libs UNIX_COMMAND "${system_libs}")
+  # leanc has its own sysroot. Resolve LLVM's external dependencies on the
+  # build host, keeping the standard C runtime flags for the Lean toolchain.
+  foreach(lib IN LISTS system_libs)
+    if(lib MATCHES "^-l(.+)$" AND NOT lib MATCHES "^-l(rt|dl|m|pthread)$")
+      string(SUBSTRING "${lib}" 2 -1 name)
+      unset(dependency)
+      find_library(dependency NAMES "${name}" NO_CACHE REQUIRED)
+      list(APPEND llvm_libraries "${dependency}")
+    else()
+      list(APPEND llvm_libraries "${lib}")
+    endif()
+  endforeach()
+else()
+  llvm_config(llvm_libraries --link-shared --libfiles orcjit native irreader)
+  if(NOT EXISTS "${llvm_libraries}")
+    message(FATAL_ERROR "Expected a shared LLVM library. Found '${llvm_libraries}'")
+  endif()
+endif()
+
+find_program(LAKE lake REQUIRED)
+find_program(LEAN lean REQUIRED)
+execute_process(COMMAND "${LEAN}" --print-prefix WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  OUTPUT_VARIABLE LEAN_PREFIX OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+set(LEAN_BUILD "${CMAKE_SOURCE_DIR}/.lake/build/lib")
+add_custom_target(llvos ALL
+  COMMAND "${LAKE}" build llvos LLVOS:static FinSystem:static CoTangent:static
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" VERBATIM)
+
+add_library(llvos_runtime STATIC
+  native/Launch.cpp native/Jit.cpp native/Runtime.cpp native/Memory.cpp native/Mpi.cpp native/RankTrace.cpp)
+target_compile_features(llvos_runtime PRIVATE cxx_std_17)
+target_compile_options(llvos_runtime PRIVATE -Wall -Wextra)
+target_include_directories(llvos_runtime SYSTEM PRIVATE "${LLVM_INCLUDES}" "${LEAN_PREFIX}/include")
+target_link_libraries(llvos_runtime PRIVATE MPI::MPI_C)
+set(native_libs ${llvm_libraries} ${MPI_C_LIBRARIES})
+
+# Pass arguments directly to leanc. Keep absolute library paths so an
+# unrelated library on the launcher's build host cannot win a -l lookup.
+separate_arguments(mpi_link_flags UNIX_COMMAND "${MPI_C_LINK_FLAGS}")
+set(flags "${LEAN_PREFIX}/bin/leanc" "$<TARGET_FILE:llvos_runtime>"
+  "${LEAN_BUILD}/libllvos_LLVOS.a" "${LEAN_BUILD}/libllvos_FinSystem.a"
+  "${LEAN_BUILD}/libllvos_CoTangent.a" "-linitialize_minimal" ${native_libs} ${mpi_link_flags})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  # Use one glibc for the startup objects and the MPI dependencies. ORC's
+  # ELF registration also needs the GCC unwinder for whole .eh_frame sections.
+  function(gcc_file out file)
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" "-print-file-name=${file}"
+      OUTPUT_VARIABLE path OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT IS_ABSOLUTE "${path}" OR NOT EXISTS "${path}")
+      message(FATAL_ERROR "Cannot locate ${file} for leanc")
+    endif()
+    file(REAL_PATH "${path}" path)
+    set(${out} "${path}" PARENT_SCOPE)
+  endfunction()
+  gcc_file(startup Scrt1.o)
+  gcc_file(stdcxx libstdc++.so)
+  gcc_file(unwinder libgcc_s.so.1)
+  get_filename_component(crt_dir "${startup}" DIRECTORY)
+  # Keep GCC's exception runtime first. Satisfy Lean's additional ABI
+  # symbols dynamically so leanc cannot pull in a second static __cxa_throw.
+  find_library(CXX_ABI NAMES libc++abi.so.1 REQUIRED)
+  list(APPEND flags "-B${crt_dir}/" "-L${crt_dir}"
+    "${stdcxx}" "${unwinder}" "${CXX_ABI}")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND flags "-lstdc++")
+endif()
+foreach(lib IN LISTS native_libs)
+  if(NOT IS_ABSOLUTE "${lib}" OR lib MATCHES "[.]a$")
+    continue()
+  endif()
+  get_filename_component(dir "${lib}" DIRECTORY)
+  if(dir AND NOT dir IN_LIST CMAKE_C_IMPLICIT_LINK_DIRECTORIES)
+    list(APPEND rpaths "-Wl,-rpath,${dir}")
+  endif()
+endforeach()
+list(REMOVE_DUPLICATES rpaths)
+list(APPEND flags ${rpaths})
+list(JOIN flags "\n" link_file)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/llvos.link" CONTENT "${link_file}\n")
+message(STATUS "LLVM ${LLVM_VERSION}, MPI ${MPI_C_VERSION}, CPU memory")
+
+include(CTest)
+if(BUILD_TESTING)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  llvm_config(LLVM_BINDIR --bindir)
+  add_test(NAME lean COMMAND "${LAKE}" test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+  add_test(NAME native COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/native.py"
+    --mpiexec "${MPIEXEC_EXECUTABLE}" --llvm-as "${LLVM_BINDIR}/llvm-as"
+    --config "${CMAKE_BINARY_DIR}/llvos.link")
+  set_tests_properties(native PROPERTIES TIMEOUT 600)
+  # Each PMPI probe is linked only into its own test executable.
+  add_library(llvos_mpi_probe OBJECT tests/mpi_probe.c)
+  target_link_libraries(llvos_mpi_probe PRIVATE MPI::MPI_C)
+  target_compile_options(llvos_mpi_probe PRIVATE -Wall -Wextra)
+  add_test(NAME window_profile COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/window_profile.py" "${MPIEXEC_EXECUTABLE}"
+    "${CMAKE_BINARY_DIR}/llvos.link" "$<TARGET_OBJECTS:llvos_mpi_probe>")
+  set_tests_properties(window_profile PROPERTIES TIMEOUT 120)
+  add_library(llvos_protocol_probe OBJECT tests/protocol_probe.c)
+  target_link_libraries(llvos_protocol_probe PRIVATE MPI::MPI_C)
+  target_compile_options(llvos_protocol_probe PRIVATE -Wall -Wextra)
+  add_test(NAME protocol_profile COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/protocol_profile.py" "${MPIEXEC_EXECUTABLE}"
+    "${CMAKE_BINARY_DIR}/llvos.link" "$<TARGET_OBJECTS:llvos_protocol_probe>")
+  set_tests_properties(protocol_profile PROPERTIES TIMEOUT 120)
+  add_library(llvos_lifetime_probe OBJECT tests/lifetime_probe.c)
+  target_link_libraries(llvos_lifetime_probe PRIVATE MPI::MPI_C)
+  target_compile_options(llvos_lifetime_probe PRIVATE -Wall -Wextra)
+  add_test(NAME lifetime_profile COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/lifetime_profile.py" "${MPIEXEC_EXECUTABLE}"
+    "${CMAKE_BINARY_DIR}/llvos.link" "$<TARGET_OBJECTS:llvos_lifetime_probe>")
+  set_tests_properties(lifetime_profile PROPERTIES TIMEOUT 120)
+  add_executable(llvos_progress tests/progress.cpp)
+  target_compile_features(llvos_progress PRIVATE cxx_std_17)
+  target_compile_options(llvos_progress PRIVATE -Wall -Wextra)
+  target_include_directories(llvos_progress PRIVATE native)
+  target_link_libraries(llvos_progress PRIVATE llvos_runtime MPI::MPI_C)
+  add_test(NAME protocol_progress COMMAND "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} 2
+    ${MPIEXEC_PREFLAGS} "$<TARGET_FILE:llvos_progress>" ${MPIEXEC_POSTFLAGS})
+  set_tests_properties(protocol_progress PROPERTIES TIMEOUT 45)
+endif()

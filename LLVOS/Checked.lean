@@ -1,0 +1,235 @@
+module
+
+public import LLVOS.Borrow
+
+public section
+
+/-! Validate the numeric IR independently of source names. A decoded image
+    and a program constructed in Lean have exactly the same obligations as
+    compiler output. Split and merge are erased, so a slice is checked
+    against its live allocation and all outstanding range loans. -/
+
+namespace LLVOS
+namespace Check
+
+private inductive Slot where
+  | field (members : Target) (access : Access)
+  | group (members : Target)
+  | exchange (src : Nat)
+  | region (total : Nat) (shared : Bool)
+  | task (view : Slice)
+  | window (w : Window)
+  | returned (w : Window)
+  | consumed
+  deriving Inhabited
+
+private def Slot.loan : Slot → Option Loan
+  | .task v => some ⟨v, .write⟩
+  | .window w | .returned w => some ⟨w.view, w.right⟩
+  | _ => none
+
+private abbrev Env := Array Slot
+
+/-- Site numbers are fresh, consecutive and never reused, even after free.
+    A wait changes the state of its own ticket in place. -/
+private def fresh (env : Env) (id : Nat) (s : Slot) : Except String Env := do
+  unless id == env.size do throw s!"expected fresh site {env.size}, got {id}"
+  return env.push s
+
+private def target (p : Program) (t : Target) : Except String Unit := do
+  if let .one i := t then
+    if i ≥ p.layout.size 2147483647 then throw s!"invalid logical process {i}"
+
+private def field (env : Env) (id : Nat) : Except String (Target × Access) := do
+  let some (.field t a) := env[id]? | throw s!"expected live field at site {id}"
+  if a == .released || a == .writer then throw s!"unavailable field at site {id}"
+  return (t, a)
+
+private def access (env : Env) (id : Nat) (step : Action) : Except String Env := do
+  let (t, a) ← field env id
+  let some a' := a.step step | throw s!"invalid field transition at site {id}"
+  return env.set! id (.field t a')
+
+private def argument (env : Env) (t : Target) (a : Arg) : Except String Unit := do
+  if let .field id := a then
+    let (domain, _) ← field env id
+    unless domain == .all || domain == t do throw s!"field {id} does not cover participants"
+
+private def reserve (env : Env) (v : Slice) (right : Right) : Except String Unit := do
+  let some (.region total shared) := env[v.region]? | throw s!"invalid allocation {v.region}"
+  unless v.total == total && v.shared == shared && v.count > 0 && v.stop ≤ total do
+    throw s!"invalid slice of allocation {v.region}"
+  for s in env do
+    if let some held := s.loan then
+      unless (Loan.mk v right).compatible held do throw s!"conflicting loan on allocation {v.region}"
+
+private def window (env : Env) (id : Nat) : Except String Window := do
+  let some (.window w) := env[id]? | throw s!"expected open window at site {id}"
+  return w
+
+private def activeEpoch (env : Env) (region : Nat) : Option Nat :=
+  env.findSome? fun s => match s with
+    | .window w => if w.view.region == region then w.right.group? else none
+    | _ => none
+
+private def close (env : Env) (id : Nat) (commit : Bool) : Except String Env := do
+  let w ← window env id
+  let env := env.set! id .consumed
+  let some group := w.right.group? | do
+    unless commit do throw "ordinary window must close immediately"
+    return env
+  let last := (activeEpoch env w.view.region).isNone
+  unless commit == last do throw "incorrect accumulation commit boundary"
+  if !last then return env.set! id (.returned w)
+  return env.map fun s => match s with
+    | .returned prior => if prior.right.group? == some group then .consumed else s
+    | _ => s
+
+private def memory (p : Program) (env : Env) (op : MemoryOp) : Except String Env := do
+  match op with
+  | .alloc v =>
+    unless v.first == 0 && v.total == v.count && v.count > 0 && v.count < 2^60 do
+      throw "invalid allocation extent"
+    fresh env v.region (.region v.total v.shared)
+  | .launch ticket v k _ =>
+    unless k < p.workers.size do throw s!"unknown worker {k}"
+    reserve env v .write
+    fresh env ticket (.task v)
+  | .awaitTask ticket =>
+    let some (.task _) := env[ticket]? | throw s!"expected pending task {ticket}"
+    return env.set! ticket .consumed
+  | .borrow id w =>
+    target p w.user
+    w.checkMode
+    reserve env w.view w.right
+    if let .accumulate group := w.right then
+      unless group == (activeEpoch env w.view.region).getD id do
+        throw "invalid accumulation group"
+    fresh env id (.window w)
+  | .sum id dest =>
+    let w ← window env id
+    unless w.right == .read do throw "sum requires read access"
+    fresh env dest (.field w.user .owned)
+  | .put id _ =>
+    unless (← window env id).right == .write do throw "put requires write access"
+    return env
+  | .add id users value =>
+    let w ← window env id
+    unless w.right.group?.isSome && w.user == users do throw "incorrect accumulation participants"
+    argument env users value
+    return env
+  | .close id commit => close env id commit
+  | .free id =>
+    let some (.region total shared) := env[id]? | throw s!"invalid allocation {id}"
+    reserve env ⟨id, total, 0, total, shared⟩ .write
+    return env.set! id .consumed
+
+private def step (p : Program) (env : Env) (op : Op) : Except String Env := do
+  match op with
+  | .spawn ticket k arg members =>
+    unless k < p.workers.size do throw s!"unknown worker {k}"
+    target p members
+    argument env members arg
+    fresh env ticket (.group members)
+  | .exchange ticket src _ =>
+    if let .flat := p.layout then throw "ring exchange needs a ring topology"
+    unless (← field env src).1 == .all do throw "exchange needs a full field"
+    fresh (← access env src .borrowRead) ticket (.exchange src)
+  | .wait ticket members dest =>
+    let env ← match env[ticket]? with
+      | some (.group t) => do
+        unless members == t do throw "group wait membership mismatch"
+        pure env
+      | some (.exchange src) => do
+        unless members == .all do throw "exchange wait membership mismatch"
+        access env src .endRead
+      | _ => throw s!"expected pending group or exchange {ticket}"
+    if let some id := dest then
+      unless id == ticket do throw "wait result must use its own ticket"
+      return env.set! ticket (.field members .owned)
+    return env.set! ticket .consumed
+  | .reduce dest src =>
+    unless (← field env src).1 == .all do throw "reduction needs a full field"
+    fresh env dest (.field (.one 0) .owned)
+  | .print id =>
+    let _ ← field env id
+    return env
+  | .release id => access env id .release
+  | .memory op => memory p env op
+
+private def operand (limit : Nat) (x : Operand) : Except String Unit := do
+  if let .reg i := x then
+    unless i < limit do throw s!"undefined worker register {i}"
+
+def validate (p : Program) : Except String Unit := do
+  if let .ring (.fixed m) := p.layout then
+    unless m > 0 && m ≤ 2147483647 do throw "invalid ring size"
+  for worker in p.workers do
+    for binding in worker.body, i in [:worker.body.size] do
+      operand (i+1) binding.lhs
+      operand (i+1) binding.rhs
+    operand (worker.body.size+1) worker.result
+  let mut env := #[]
+  for op in p.ops, i in [:p.ops.size] do
+    env ← (step p env op).mapError fun e => s!"operation {i}: {e}"
+  for s in env, i in [:env.size] do
+    match s with
+    | .field _ .owned | .field _ .released | .consumed => pure ()
+    | _ => throw s!"live resource at site {i} at shutdown"
+
+end Check
+
+@[expose] def Op.event? : Op → Option Event
+  | .spawn .. | .exchange .. | .memory (.launch ..) | .memory (.borrow ..) => some .start
+  | .wait .. | .memory (.awaitTask ..) | .memory (.close ..) => some .complete
+  | _ => none
+
+@[expose] def Program.lifecycle (p : Program) : List Event :=
+  .init :: (p.ops.toList.filterMap Op.event? ++ [.drain, .finalize, .close])
+
+/-- Static admission before the MPI world size is known. These proofs are
+    erased by Lean. The wire format carries only the versioned numeric IR. -/
+structure CheckedProgram where
+  program : Program
+  verified : Check.validate program = .ok ()
+  shutdown : World.trace .cold program.lifecycle = some .closed
+
+def Program.check (p : Program) : Except String CheckedProgram :=
+  match h : Check.validate p with
+  | .error reason => .error reason
+  | .ok () =>
+    if done : World.trace .cold p.lifecycle = some .closed then
+      .ok ⟨p, h, done⟩
+    else .error "invalid program lifecycle"
+
+theorem CheckedProgram.recheck (p : CheckedProgram) : p.program.check = .ok p := by
+  cases p with
+  | mk raw ok done =>
+    unfold Program.check
+    split <;> simp_all
+
+namespace CheckedProgram
+
+open Lean
+
+/-- Bump on changes to the embedded program or native adapter ABI. -/
+def imageVersion : Nat := 3
+
+private def encodeAt (p : CheckedProgram) (version : Nat) : String :=
+  (Json.mkObj [("version", toJson version), ("program", toJson p.program)]).compress
+
+def encode (p : CheckedProgram) : String := p.encodeAt imageVersion
+
+/-- The Window records and numeric program schema of adapter 2 are
+    unchanged. Old images are supported only for offline Window replay. -/
+def windowImageV2 (p : CheckedProgram) : String := p.encodeAt 2
+
+def decode (text : String) : Except String CheckedProgram := do
+  let json ← Json.parse text
+  let version ← (json.getObjValAs? Nat "version").mapError fun _ => "missing or invalid LLVOS image version"
+  unless version == imageVersion do throw s!"unsupported LLVOS image version {version}"
+  let p ← json.getObjValAs? Program "program"
+  p.check
+
+end CheckedProgram
+end LLVOS

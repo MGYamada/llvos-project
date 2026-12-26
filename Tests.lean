@@ -1,0 +1,782 @@
+import LLVOS
+
+open LLVOS FinSystem
+
+private def ensure (ok : Bool) (description : String) : IO Unit := do
+  unless ok do throw (IO.userError s!"test failed: {description}")
+
+private def rejects (res : Except String α) (reason : String) : IO Unit := do
+  match res with
+  | .ok _ => throw (IO.userError s!"expected rejection: {reason}")
+  | .error msg => ensure (msg.contains reason) s!"expected '{reason}' in '{msg}'"
+
+private def testSystems : IO Unit := do
+  ensure ((empty.nodes.list ()).isEmpty && (point.edges.list ()).isEmpty) "initial and terminal"
+  ensure (((flat 4).edges.list ()).length == 12) "flat edges"
+  ensure (((ring 2).edges.list ()).length == 4) "parallel ring ports"
+  ensure (((grid 2 3).edges.list ()).length == 14) "grid"
+  ensure (((torus 2 3).edges.list ()).length == 24) "torus"
+  ensure (((hypercube 3).edges.list ()).length == 24) "hypercube"
+  ensure (((tree 7).edges.list ()).length == 6) "tree"
+  ensure (((FinSystem.sum (ring 2) point).nodes.list ()).length == 3) "coproduct"
+  let e : (ring 2).Edge := ((0 : Fin 2), Side.next)
+  let h : Hom (ring 2) (ring 1) :=
+    ⟨fun _ => (0 : Fin 1), fun _ =>
+      Path.cons (S := ring 1) ((0 : Fin 1), .prev)
+        (.single (S := ring 1) ((0 : Fin 1), .next))⟩
+  ensure ((h.route e).edges.length == 2) "multihop edge"
+  let double : Hom (ring 1) (ring 1) := ⟨fun _ => (0 : Fin 1), fun _ => h.route e⟩
+  ensure (((h.comp double).route e).edges.length == 4) "path substitution"
+  ensure (((h.comp (toPoint _)).route e).edges.isEmpty) "zero-hop composition"
+  let collapsed := Placement.roundRobin 2 1 (by decide)
+  ensure ((collapsed.route e).edges.isEmpty) "colocated"
+  let distant := Placement.roundRobin 2 2 (by decide)
+  ensure ((distant.route e).edges.length == 1) "one hop"
+  for m in [:20] do
+    for n in [1:10] do
+      if hn : 0 < n then
+        let f := Placement.roundRobin m n hn
+        for r in List.finRange n do
+          let nodes := f.fiber r
+          let expected := (List.finRange m).filter (fun x => x.val % n == r.val)
+          ensure (nodes.map (·.val) == expected.map (·.val)) s!"fiber {m}/{n}/{r.val}"
+          for i in nodes do
+            for d in [Direction.prev, Direction.next] do
+              let route := Protocol.Direct.ring m n hn
+              let flow := FinSystem.ringExchange m d.side
+              let a := route.channel flow i
+              let b := route.channel flow (neighbor i d.side)
+              ensure (b.source == a.pid && b.recvRank.isSome == a.sendRank.isSome) "matched route"
+  IO.println "FinSystem and placement passed"
+
+open LLVOS.Memory in
+private def testMemory : IO Unit := do
+  let gib := 1024^3
+  let entries : List (Shard (ring 2)) :=
+    [⟨(0 : Fin 2), 0, ⟨0, 8*gib⟩⟩, ⟨(1 : Fin 2), 1, ⟨0, 8*gib⟩⟩]
+  let arena : Region (ring 2) :=
+    ⟨23, 2, entries, fun _ => 8*gib, by decide +revert⟩
+  let pieces ← IO.ofExcept (arena.resolve ⟨23, 2, ⟨6*gib, 4*gib⟩⟩)
+  ensure (pieces.map (·.bytes) == [⟨6*gib, 2*gib⟩, ⟨0, 2*gib⟩]) "16 GiB logical region"
+  rejects (arena.resolve ⟨23, 1, ⟨0, 1⟩⟩) "stale"
+  rejects (arena.resolve ⟨23, 2, ⟨16*gib, 1⟩⟩) "exceeds"
+  ensure (← IO.ofExcept (arena.resolve ⟨23, 2, ⟨16*gib, 0⟩⟩)).isEmpty "empty end slice"
+  ensure (!valid (fun _ => 4*gib) entries) "insufficient capacity"
+  ensure (!valid (fun _ => 8*gib) (entries ++ entries)) "aliased physical storage"
+  for m in [1:9] do
+    for n in [1:6] do
+      if hn : 0 < n then
+        let f := FinSystem.roundRobin m n hn
+        for total in [1:17] do
+          let ss := Storage.shards f total
+          ensure (capacity ss == total * 8 && valid (fun _ => total * 8) ss) "arena packing"
+          for i in [:total+1] do
+            for k in [:total-i+1] do
+              let span := fragments ss (8*i) (8*k)
+              ensure (capacity span == 8*k) "fragment extent"
+  ensure ((World.trace .cold [.init, .start, .drain, .complete, .finalize, .close]) == some .closed)
+    "drain completes a live operation"
+  ensure ((World.trace .cold [.init, .start, .drain, .finalize]).isNone) "unfinished operation"
+  ensure ((World.trace .cold [.init, .drain, .finalize, .close, .finalize]).isNone) "one-shot shutdown"
+  IO.println "Distributed ranges and lifetimes passed"
+
+private def parseFile (path : String) : IO CheckedProgram := do
+  IO.ofExcept (compile (← IO.FS.readFile path))
+
+private def testCompiler : IO Unit := do
+  for file in ["concept/squares.llo", "examples/hello.llo", "examples/reduce.llo",
+               "examples/ring.llo", "examples/stencil.llo", "examples/memory.llo",
+               "examples/shared.llo", "examples/multihost.llo"] do
+    let p ← parseFile file
+    let q ← IO.ofExcept (CheckedProgram.decode p.encode)
+    ensure (q.encode == p.encode) s!"image roundtrip for {file}"
+    rejects (specialize p 0) "MPI world size"
+    rejects (emit p 4 4) "outside MPI world"
+    for n in [1, 2, 3, 4, 8] do
+      let family ← IO.ofExcept (specialize p n)
+      for rank in List.finRange n do
+        let moduleText := (family rank).ir
+        ensure (moduleText.startsWith s!"; LLVOS world={n} rank={rank.val}") "rank specialization"
+        ensure (moduleText.contains "define void @llvos_entry") "JIT entry"
+      let output ← IO.ofExcept (Reference.run q n)
+      let values := output.map (·.result)
+      if file == "examples/memory.llo" then ensure (values == #[8,14,72]) "memory checksums"
+      if file == "examples/shared.llo" then ensure (values == #[154]) "shared writes"
+      if file == "examples/multihost.llo" then
+        ensure (values == #[154,132]) "mixed mapping, exchanges and additive commit"
+      if file == "examples/reduce.llo" then ensure (values == #[385]) "sum of squares"
+      if file == "examples/ring.llo" then
+        ensure (values == #[37,1,2,5,10,17,26,98]) "logical ring"
+      if file == "examples/hello.llo" then ensure (values.size == n) "flat spawn count"
+
+  let memory ← IO.FS.readFile "examples/memory.llo"
+  let mem ← IO.ofExcept (compile memory)
+  rejects (emit mem 1 0 #[] (some 32)) "needs 64 arena bytes"
+  let _ ← IO.ofExcept (emit mem 2 0 #[] (some 32))
+  let large ← IO.ofExcept (compile "system @x = ring 2\ndefine llo @boot() {\n%a = alloc i64 2147483648 across all\nrelease %a\nret void\n}")
+  let bigPlan ← IO.ofExcept (specialize large 2)
+  ensure ((bigPlan (0 : Fin 2)).peakArenaBytes == 8589934592) "64-bit arena planning"
+  let bad ← IO.FS.readFile "tests/invalid/window-before-wait.llo"
+  rejects (compile bad) "Use 'wait %a' first"
+  rejects (compile (memory.replace "wait %a" "")) "conflicts with %a"
+  rejects (compile (memory.replace "close %first" "")) "close %first"
+  rejects (compile (memory.replace "wait %a" "wait %a\n  wait %a")) "no pending operation"
+  rejects (compile (memory.replace "release %whole" "")) "unreleased"
+  rejects (compile (memory.replace "from 2 count 4" "from 5 count 4")) "outside"
+  rejects (compile (memory.replace "split %data at 4" "split %data at 8")) "nonempty"
+  rejects (compile (memory.replace "add %whole from 2 count 4 on 1"
+                   "add %whole from 2 count 4 on 1 via rma")) "owner-side"
+  let forced ← IO.ofExcept (compile (memory.replace "read %left on 1" "read %left on 1 via local"))
+  let _ ← IO.ofExcept (specialize forced 1)
+  rejects (specialize forced 2) "cannot reach"
+  let shared ← IO.FS.readFile "examples/shared.llo"
+  let sameHost ← IO.ofExcept (compile (shared.replace "read %buffer on 4"
+                                              "read %buffer on 4 via shared"))
+  let _ ← IO.ofExcept (specialize sameHost 2 #[0,0])
+  rejects (specialize sameHost 2 #[0,1]) "cannot reach"
+  let ordinary ← IO.ofExcept (compile shared)
+  let external ← IO.ofExcept (emit ordinary 2 0 #[0,1])
+  let internal ← IO.ofExcept (emit ordinary 2 0 #[0,0])
+  ensure (external != internal) "cross-host fallback"
+  IO.println "Language, reference execution and specialization passed"
+
+private def testDiagnostics : IO Unit := do
+  let boot := fun body : String => "define llo @boot() {\n" ++ body ++ "\nret void\n}"
+  let launch := "%a = spawn @square(i64 %pid) on all\n"
+  let field := launch ++ "%v = wait %a\n"
+  for (body, reason) in [
+      ("wait %a", "no pending"),
+      (launch, "unjoined"),
+      (launch ++ launch, "duplicate"),
+      (launch ++ "wait %a\nwait %a", "no pending"),
+      ("%size = spawn @identity(i64 0) on all", "reserved"),
+      ("%a = spawn @bad(i64 9) on 0", "unknown worker"),
+      ("%a = spawn @identity(i64 18446744073709551616) on all", "exceeds"),
+      (field ++ "release %v\nprint i64 %v", "released"),
+      (field ++ "%x = iexchange i64 %v to next", "needs a ring"),
+      ("%x = alloc i64 4 across all\n%w = borrow.window read %x on 0\nrelease %x", "close"),
+      ("%x = alloc i64 4 across all\n%w = borrow.window read %x on 0\nwindow.put i64 3 to %w", "right"),
+      ("%x = alloc i64 4 across all\n%l, %r = split %x at 1\nrelease %l", "merge"),
+      ("call void @MPI_Finalize()", "unsupported")] do
+    rejects (compile (boot body)) reason
+  let both := "system @x = ring 2\n" ++ boot (field ++
+      "%r = iexchange i64 %v to next\n%s = iexchange i64 %v to prev\nwait %s\nrelease %v\nwait %r")
+  rejects (compile both) "still borrowed"
+  let overflow ← IO.ofExcept (compile (boot "%a = spawn @square(i64 18446744073709551615) on 0\nwait %a"))
+  ensure ((← IO.ofExcept (Reference.run overflow 1)).map (·.result) == #[1]) "wrapping i64"
+  let badRank ← IO.ofExcept (compile (boot "%a = spawn @identity(i64 %rank) on 2\nwait %a"))
+  rejects (specialize badRank 2) "outside system"
+  IO.println "Negative cases and arithmetic passed"
+
+private def testCoTangent : IO Unit := do
+  let readMode : Right := .read
+  let writeMode : Right := .write
+  let first : Right := .accumulate 0
+  let other : Right := .accumulate 1
+  ensure (readMode.compatible readMode && first.compatible first) "shared modes"
+  ensure (!(first.compatible other || first.compatible readMode || first.compatible writeMode ||
+    writeMode.compatible writeMode)) "no mixed-mode loans or incompatible epochs"
+  ensure (CoTangent.pullbackCopy ([1,2,2,3] : List UInt64) == 8) "multiplicity"
+  ensure (CoTangent.pullbackCopy ([] : List UInt64) == 0) "no writers"
+
+  let source ← IO.FS.readFile "examples/cotangent.llo"
+  let p ← IO.ofExcept (compile source)
+  let q ← IO.ofExcept (CheckedProgram.decode p.encode)
+  for n in [1,2,3,5,6] do
+    let values ← IO.ofExcept (Reference.run q n)
+    ensure (values.map (·.result) == #[24,48]) "cotangent sums"
+    let _ ← IO.ofExcept (specialize q n)
+  let early ← IO.FS.readFile "tests/invalid/partial-cotangent.llo"
+  rejects (compile early) "uncommitted accumulation epoch"
+  rejects (compile (source.replace "window.add i64 %deltas to %many"
+                   "%read = borrow.window read %dx on 0")) "conflicts"
+  rejects (compile (source.replace "close %many" "close %many\n  window.add i64 1 to %many")) "open window"
+  rejects (compile (source.replace "on all\n  %deltas" "on 0\n  %deltas")) "does not cover"
+  rejects (compile (source.replace "read %dx on 0" "read %dx on all")) "only additive"
+  rejects (compile (source.replace "add %dx from 2" "write %dx from 2")) "conflicts"
+  let cancel := source.replace "window.add i64 %deltas to %many" <|
+    "window.add i64 18446744073709551615 to %many\n  window.add i64 1 to %many"
+  let overflow ← IO.ofExcept (compile cancel)
+  let result ← IO.ofExcept (Reference.run overflow 3)
+  ensure (result.map (·.result) == #[4,8]) "wrapped partial sums"
+  IO.println "Cotangent accumulation and epoch isolation passed"
+
+-- Structural decoding must never suffice to obtain an executable program.
+private def unchecked : Program := ⟨.flat, #[], #[.print 7]⟩
+
+#guard_msgs (drop info) in
+#check_failure specialize unchecked 1
+#guard_msgs (drop info) in
+#check_failure emit unchecked 1 0
+#guard_msgs (drop info) in
+#check_failure Reference.run unchecked 1
+
+private def wireImage (raw : Program) (version := CheckedProgram.imageVersion) : String :=
+  (Lean.Json.mkObj [("version", Lean.toJson version), ("program", Lean.toJson raw)]).compress
+
+private def testCheckedProgram : IO Unit := do
+  let checkBad := fun (raw : Program) (reason : String) => do
+    rejects raw.check reason
+    rejects (CheckedProgram.decode (wireImage raw)) reason
+    let response := specializeImage (wireImage raw) "[]" 2 0 1024
+    ensure (response.startsWith "error: " && response.contains reason) "FFI admission"
+  let mk := fun (ops : Array Op) => Program.mk (.ring (.fixed 2)) #[.identity] ops
+  let start := Op.spawn 0 0 .pid .all
+  let finish := Op.wait 0 .all (some 0)
+  checkBad unchecked "live field"
+  checkBad ⟨.flat, #[⟨#[], .reg 1⟩], #[]⟩ "worker register"
+  checkBad ⟨.ring (.fixed 0), #[], #[]⟩ "ring size"
+  checkBad (mk #[.spawn 0 1 .pid .all]) "unknown worker"
+  checkBad (mk #[.spawn 0 0 .pid (.one 2)]) "logical process"
+  checkBad (mk #[start, finish, start]) "fresh site"
+  checkBad (mk #[start, .wait 0 (.one 1) none]) "membership"
+  checkBad (mk #[start, .wait 0 .all (some 3)]) "own ticket"
+  checkBad (mk #[start, finish, finish]) "pending group"
+  checkBad (mk #[start, finish, .exchange 1 0 .next]) "live resource"
+  checkBad (mk #[start, finish, .exchange 1 0 .next, .release 0]) "field transition"
+  checkBad (mk #[start, finish, .release 0, .print 0]) "unavailable field"
+  checkBad (mk #[start, finish, .reduce 1 0, .reduce 2 1]) "full field"
+  let data := Slice.mk 0 8 0 8 false
+  let alloc := Op.memory (.alloc data)
+  let read := Window.mk data (.one 0) .read .auto
+  let add := Window.mk data .all (.accumulate 1) .auto
+  let many := #[alloc, .memory (.borrow 1 add), .memory (.borrow 2 add)]
+  checkBad (mk #[alloc, .memory (.borrow 1 { read with view.first := 8 })]) "invalid slice"
+  checkBad (mk #[alloc, .memory (.borrow 1 { read with view.shared := true })]) "invalid slice"
+  checkBad (mk #[alloc, .memory (.borrow 1 { read with route := .shared })]) "alloc.shared"
+  checkBad (mk #[alloc, .memory (.free 0), .memory (.borrow 1 read)]) "invalid allocation"
+  checkBad (mk #[alloc, .memory (.launch 1 data 0 none), .memory (.borrow 2 read)]) "conflicting loan"
+  checkBad (mk #[alloc, .memory (.borrow 1 read), .memory (.put 1 0)]) "write access"
+  checkBad (mk #[alloc, .memory (.borrow 1 { add with right := .accumulate 9 })]) "group"
+  checkBad (mk (many.push (.memory (.close 1 true)))) "commit boundary"
+  checkBad (mk (many.push (.memory (.add 1 (.one 0) .pid)))) "participants"
+  checkBad (mk (many ++ #[.memory (.close 1 false), .memory (.borrow 3 read)])) "conflicting loan"
+  let good := mk (many ++ #[.memory (.close 1 false), .memory (.close 2 true), .memory (.free 0)])
+  let checked ← IO.ofExcept good.check
+  ensure ((← IO.ofExcept (CheckedProgram.decode checked.encode)).program == good) "verified image"
+  rejects (CheckedProgram.decode checked.windowImageV2) "unsupported LLVOS image version 2"
+  rejects (CheckedProgram.decode (wireImage good 99)) "unsupported LLVOS image version"
+  rejects (CheckedProgram.decode good.encode) "version"
+  let shared ← parseFile "examples/shared.llo"
+  ensure ((specializeImage shared.encode "[]" 2 0 1024).contains "inconsistent shared-memory flag")
+    "missing domain discovery"
+  IO.println "Checked numeric IR, lifecycle and versioned images passed"
+
+open LLVOS.Protocol in
+private def testProtocol : IO Unit := do
+  -- Same collective signatures, distinct inputs. The global order must
+  -- survive projection, even on ranks with no logical work.
+  let p ← IO.ofExcept (compile "system @s = ring 5
+define llo @boot() {
+  %a = spawn @identity(i64 %pid) on all
+  %b = spawn @square(i64 %pid) on all
+  %x = wait %a
+  %y = wait %b
+  %left = reduce.add i64 %x
+  %right = reduce.add i64 %y
+  print i64 %left
+  print i64 %right
+  ret void
+}")
+  let plan ← IO.ofExcept (Protocol.bind p 2)
+  let q := plan.project 1
+  ensure (plan.accepts plan.project && q.pids == [1,3]) "round-robin plan"
+  let mutate := fun (candidate : Projection) =>
+    plan.accepts (fun r => if r.val == 1 then candidate else plan.project r)
+  ensure (!mutate { q with pids := [1,1] }) "duplicate logical member with same count"
+  ensure (!mutate { q with pids := [1,4] }) "wrong logical member with same count"
+  let first : LocalStep := .world (.sum 2 0 0)
+  let second : LocalStep := .world (.sum 3 1 0)
+  let change := fun (a b : LocalStep) => { q with steps := q.steps.set 4 a |>.set 5 b }
+  ensure (mutate (change first second)) "expected reductions"
+  ensure (!mutate (change second first)) "permuted collective order"
+  ensure (!mutate (change (.world (.sum 2 1 0)) second)) "swapped reduction input"
+  ensure (!mutate (change (.world (.sum 2 0 1)) second)) "wrong collective root"
+  ensure (!mutate (change first first)) "duplicate collective"
+  let sparse ← IO.ofExcept (Protocol.bind p 6)
+  ensure ((sparse.project 5).pids.isEmpty &&
+    (sparse.project 0).obligations == (sparse.project 5).obligations) "idle rank obligations"
+  ensure (!sparse.accepts (fun r => if r.val == 5 then ⟨[], []⟩ else sparse.project r))
+    "idle participant dropped"
+  let stencil ← parseFile "examples/stencil.llo"
+  let ringPlan ← IO.ofExcept (Protocol.bind stencil 2)
+  let left := ringPlan.project 0
+  let some (Step.exchange id src dir rows) := left.steps[2]? | throw (IO.userError "missing exchange")
+  ensure (rows.map (·.pid) == [0,2,4,6] && rows.map (·.source) == [6,1,3,5] &&
+    rows.map (·.destination) == [1,3,5,0]) "ring PID projection"
+  let replace := fun (links : List Channel) =>
+    let steps := left.steps.set 2 (.exchange id src dir links)
+    ringPlan.accepts (fun r => if r.val == 0 then { left with steps } else ringPlan.project r)
+  ensure (replace rows && !replace rows.reverse && !replace (rows.drop 1)) "exchange sequence"
+  let row :: rest := rows | throw (IO.userError "missing local row")
+  ensure (!replace ({ row with sendRank := none } :: rest)) "lost remote send"
+  ensure (!replace ({ row with source := 1 } :: rest)) "wrong logical receive"
+  let dual := fun n => ringExchange n Side.next
+  let reverse := fun n => ringExchange n Side.prev
+  for m in [1,2] do
+    if hm : 0 < m then
+      let x : Fin m := ⟨0, hm⟩
+      let prev : Fin m × Side := (reverse m).edge x
+      let next : Fin m × Side := (dual m).edge x
+      ensure (prev != next && ((dual m).target x).val == ((reverse m).target x).val)
+        "retain parallel edge identity"
+  let mapNode : Fin 2 → Fin 3 := fun x => ⟨x.val, by omega⟩
+  let hops : Hom (.ring 2) (.flat 3) :=
+    ⟨mapNode, fun e =>
+      (direct (mapNode ((ring 2).src e)) (2 : Fin 3)).append
+        (direct (2 : Fin 3) (mapNode ((ring 2).dst e)))⟩
+  let _ : DecidableEq (flat 3).Node := inferInstanceAs (DecidableEq (Fin 3))
+  rejects (Direct.check (Placement.ofHom hops) (·.val) Fin.ext) "one-hop"
+  let _ ← IO.ofExcept (Direct.check (Placement.roundRobin 2 3 (by decide)) (·.val) Fin.ext)
+  let sameTag ← parseFile "examples/protocol.llo"
+  let repeated ← IO.ofExcept (Protocol.bind sameTag 2)
+  let expected := [2,3].flatMap fun id =>
+    [0,2,4].map fun pid => Message.mk id (id-2) .next pid
+  ensure ((repeated.project 0).queue .sends 1 == expected &&
+    (repeated.project 1).queue .receives 0 == expected) "overlapping FIFO by ticket and source"
+  let json ← IO.ofExcept (Lean.Json.parse (← IO.ofExcept (Protocol.inspect sameTag 2 0)))
+  let observed ← IO.ofExcept (json.getObjValAs? Projection "projection")
+  ensure (observed == repeated.project 0) "projection JSON round trip"
+  rejects (Protocol.inspect sameTag 2 2) "outside MPI world"
+  let mem ← parseFile "examples/cotangent.llo"
+  let epochs ← IO.ofExcept (Protocol.bind mem 3)
+  let premature : LocalStep → LocalStep := fun step => match step with
+    | .memory (.close id false) => .memory (.close id true)
+    | other => other
+  ensure (!epochs.accepts (fun r =>
+    let localPlan := epochs.project r
+    { localPlan with steps := localPlan.steps.map premature })) "unanimous incorrect commit"
+  IO.println "FinSystem protocol, collective order and projection agreement passed"
+
+private def epochValue (k : Window.Key) : UInt64 :=
+  match k.1 with
+  | 6 | 7 => 7
+  | 8 => 11
+  | 10 => 97
+  | 15 => 18446744073709551615
+  | _ => 0
+
+-- Derive the expected keys from the example, independently of packing,
+-- window descriptors and the schedule builder.
+private def epochKeys (i through : Nat) : List Window.Key := Id.run do
+  let mut ks := []
+  if through ≥ 13 then
+    if 1 ≤ i && i < 6 then
+      for pid in [:5] do ks := (6, pid) :: (7, pid) :: ks
+    if 3 ≤ i then ks := (8, 4) :: ks
+  if through ≥ 16 && 2 ≤ i && i < 5 then ks := (15, 0) :: ks
+  return ks
+
+private def corruptSchedule {S : FinSystem} {n : Nat} {d : Protocol.Direct S n} {ops : Array Op}
+    (s : Window.Schedule d ops) : IO Unit := do
+  let check := Window.Schedule.check (d := d) ops
+  let change := fun (f : Window.Handle d → Window.Handle d) =>
+    s.epochs.map fun e => { e with loans := e.loans.map f }
+  -- Both issues have identical values. Replacing one by the other preserves
+  -- all numeric results, the site count and every fragment acknowledgement.
+  rejects (check (change fun h => if h.id == 2 then { h with sites := [6,6] } else h))
+    "window accesses"
+  rejects (check (change fun h => if h.id == 2 then { h with sites := [7] } else h))
+    "window accesses"
+  rejects (check (change fun h => if h.id == 2 then { h with sites := [7,6] } else h))
+    "does not match"
+  rejects (check (change fun h => if h.id == 3 then { h with closed := 13 } else h))
+    "does not match"
+  rejects (check (s.epochs.map fun e => if e.group == 2 then { e with commit := 9 } else e))
+    "does not match"
+  rejects (check (s.epochs.map fun e => { e with loans := e.loans.filter (·.id != 5) }))
+    "window opens"
+  rejects (check (s.epochs ++ s.epochs)) "duplicate window epoch"
+  rejects (Window.Schedule.check (ops.set! 0 (.memory (.alloc ⟨0, 8, 0, 8, false⟩))) s.epochs)
+    "allocation mismatch"
+  for invalid in [MemoryOp.add 2 (.one 0) (.lit 7), .add 3 .all (.lit 7), .put 2 7] do
+    rejects (Window.Schedule.check (ops.set! 6 (.memory invalid)) s.epochs) "does not match"
+  ensure (s.accepts s.project) "canonical window family"
+  ensure (!s.accepts fun r =>
+    let q := s.project r
+    match q.transfers with
+    | x :: _ :: xs => { q with transfers := x :: x :: xs }
+    | _ => q) "same-length duplicate transfer"
+  ensure (!s.accepts fun r =>
+    let q := s.project r
+    { q with transfers := q.transfers.map fun x =>
+        if x.handle == 2 then { x with sites := [6,6] } else x })
+    "rank agreement cannot hide changed contribution identities"
+  ensure (!s.accepts fun r =>
+    let q := s.project r
+    { q with controls := q.controls.filter fun c => match c.call.phase with
+      | .fenced .. => false | _ => true }) "missing RMA fence"
+
+private def testRepackedWindow : IO Unit := do
+  -- Move PID 0 to rank 2, leave rank 1 empty and colocate four writers.
+  let p ← parseFile "examples/cotangent.llo"
+  let host : (ring 5).Node → Fin 3 := fun pid => if pid.val == 2 then 0 else 2
+  let _ : DecidableEq (flat 3).Node := inferInstanceAs (DecidableEq (Fin 3))
+  let d ← IO.ofExcept (Protocol.Direct.check (Placement.ofHom (toFlat host)) (·.val) Fin.ext)
+  let (_, s) ← IO.ofExcept (Storage.commands p d)
+  let snapshot := fun k : Window.Key => if k.1 == 5 then k.2.toUInt64 else 2
+  let words := Storage.cells (Storage.shards d.placement.toHom 6)
+  ensure (words == [(2,0),(2,1),(2,2),(0,0),(2,3),(2,4)]) "uneven alternate packing"
+  ensure ((s.project 1).transfers.isEmpty && !(s.project 1).controls.isEmpty)
+    "unused interior rank"
+  ensure (words.all fun a => (s.received 1 8 a).isEmpty) "no premature snapshots"
+  ensure (words.map (fun a => s.applyTo (Window.visible 1 9) a snapshot 0) ==
+    [10,10,12,12,2,2]) "field captured before release on non-cyclic placement"
+
+private def testWindowProtocol : IO Unit := do
+  testRepackedWindow
+  let p ← parseFile "examples/epochs.llo"
+  for n in [1,2,3,5,7] do
+    let plan ← IO.ofExcept (Protocol.bind p n)
+    let d := plan.transport
+    let (_, s) ← IO.ofExcept (Storage.commands p d)
+    ensure (s.epochs.map (·.commit) == [11,13,16,19,23]) "independent commit boundaries"
+    ensure (s.batches.map (·.id) == [4,2,3,5,6,7,9]) "handle order at last close"
+    let words := Storage.cells (Storage.shards d.placement.toHom 7)
+    ensure (words.length == 7 && decide words.Nodup) "seven distinct owner addresses"
+    let mut values := #[]
+    for a in words, i in [:words.length] do
+      for through in [9,11,12,13,15,16,25] do
+        let actual := s.received 0 through a
+        let expected := epochKeys i through
+        ensure (actual.length == expected.length && expected.all (fun k => actual.count k == 1))
+          s!"lost or duplicated contribution at size {n}, index {i}, step {through}"
+        let value := s.applyTo (Window.visible 0 through) a epochValue 6
+        ensure (value == 6 + Window.sumKeys epochValue actual) "initial value and modular regrouping"
+      let logical := Window.logicalKeys p.program.ops (List.range 5) 0 i
+      let le := fun x y : Window.Key => x.1 < y.1 || (x.1 == y.1 && x.2 ≤ y.2)
+      ensure (logical.mergeSort le == (s.received 0 p.program.ops.size a).mergeSort le)
+        "source multiset and completed trace"
+      values := values.push (s.applyTo (Window.visible 0 16) a epochValue 0)
+    ensure (values == #[0,70,69,80,80,81,11]) "overlap, equal sites and a new epoch"
+    for a in Storage.cells (Storage.shards d.placement.toHom 2) do
+      ensure ((s.received 1 10 a).isEmpty && s.received 1 11 a == [(10,1)] &&
+        s.received 1 25 a == [(10,1)]) "region isolation at the same physical offset"
+    ensure ((s.received 0 25 (n,0)).isEmpty && (s.received 0 25 (0,7)).isEmpty)
+      "no out-of-allocation deliveries"
+    for r in List.finRange n do
+      let localMoves := (s.project r).transfers
+      let controls := s.controls r
+      ensure (controls.map (·.call) == s.rounds.map (·.call)) "window collective order"
+      if r.val ≥ 5 then
+        ensure (localMoves.isEmpty && !controls.isEmpty && controls.all (·.amount == 0))
+          "idle rank has no payload and still participates in rendezvous"
+      for peer in List.finRange n do
+        if r != peer then
+          ensure (Window.Transfer.outgoing localMoves peer ==
+            Window.Transfer.incoming (s.project peer).transfers r) "peer FIFO through repeated uses"
+      for x in localMoves do
+        ensure (x.path.edges.length == (if x.source == x.target then 0 else 1)) "direct path"
+        if x.right.group?.isSome then
+          ensure (x.target == x.owner && x.owner.val == x.ownerPid % n &&
+            x.route == (if x.source == x.target then .localView else .messages))
+            "partials flow to the owner"
+        else ensure (x.source == x.owner) "read flows from the owner"
+    let baseline ← IO.ofExcept (Reference.run p n)
+    ensure (baseline.map (·.result) == #[391,194]) "independent epoch interpreter"
+    if n == 3 then corruptSchedule s
+    if n == 1 then ensure s.rounds.isEmpty "fully local ordinary storage"
+    if n == 7 then
+      ensure (!s.accepts fun r => if r.val == 6 then ⟨[], []⟩ else s.project r)
+        "empty fiber cannot skip collective participation"
+    for round in s.rounds do
+      if let .acknowledge k := round.call.phase then
+        ensure (((List.finRange n).map round.amount).sum == k) "owner fragment acknowledgement"
+  let shared ← parseFile "examples/shared.llo"
+  let layout ← IO.ofExcept (Protocol.bind shared 3)
+  let (_, mapped) ← IO.ofExcept (Storage.commands shared layout.transport #[0,0,0])
+  ensure ((mapped.controls 0).map (·.call.step) == [3,4,5,6,7,9] &&
+    (mapped.controls 0).all (·.call.phase == .syncDomain)) "shared window synchronization"
+  let (_, messages) ← IO.ofExcept (Storage.commands shared layout.transport #[0,1,2])
+  ensure ((messages.controls 1).map (·.call.step) == [5,9]) "remote fallback keeps arena sync"
+  for x in messages.transfers do
+    if x.right == .write then ensure (x.target == x.owner) "put targets the owner"
+    if x.source != x.target then ensure (x.route == .messages) "cross-domain messages"
+  rejects (Window.inspect p 2 2) "outside MPI world"
+  -- A very large logical allocation must never be expanded by the checker.
+  let huge ← IO.ofExcept (compile "define llo @boot() {
+%x = alloc i64 1099511627776 across all
+%w = borrow.window add %x on all
+window.add i64 1 to %w
+close %w
+release %x
+ret void
+}")
+  let _ ← IO.ofExcept (emit huge 2 0)
+  IO.println "Window routes, exact owner delivery and epoch certificates passed"
+
+open Window.Native in
+private def testNativeTrace : IO Unit := do
+  let p ← parseFile "examples/epochs.llo"
+  let plan ← IO.ofExcept (Protocol.bind p 3)
+  let (_, s) ← IO.ofExcept (Storage.commands p plan.transport)
+  let inputs ← IO.ofExcept (Reference.windowInputs p 3)
+  let prediction ← IO.ofExcept (expected s inputs #[])
+  let streams ← (List.finRange 3).mapM fun r => IO.ofExcept (prediction r)
+  let actual := fun r : Fin 3 => streams[r.val]?.getD #[]
+  let _ ← IO.ofExcept (Window.Native.verify s inputs #[] actual)
+  let o := decode actual
+  ensure (o.issues.length == 13 && o.updates.length == 21) "snapshot and update count"
+  ensure ((o.keysAt 0 12 (1,1)).isEmpty && (o.keysAt 0 13 (1,1)).length == 11)
+    "owner update waits for the last close"
+  ensure (o.deltasAt 0 16 (1,1) == [70,11,0,18446744073709551615])
+    "overlap, unused window and next epoch"
+  ensure (chunks 3 0 == [] && chunks 7 65536 == [(7,65536)] &&
+    chunks 9 131073 == [(9,65536),(65545,65536),(131081,1)]) "MPI chunk boundaries"
+  -- Test the certificates independently of the first, exact comparison.
+  let replace := fun (f : Issue → Issue) => checkCoverage s inputs { o with issues := o.issues.map f }
+  rejects (replace fun x => if x.key == (7,1) then { x with key := (6,1) } else x)
+    "missing or extra snapshots"
+  rejects (replace fun x => { x with value := x.value + 1 }) "wrong handle or value"
+  let update := fun (f : Update → Update) =>
+    checkCoverage s inputs { o with updates := o.updates.map f }
+  rejects (update fun u => { u with stamp := { u.stamp with address := (0,0) } }) "multiset"
+  rejects (update fun u => { u with stamp := { u.stamp with step := u.stamp.step-1 } }) "multiset"
+  rejects (update fun u => { u with result := u.result + 1 }) "wrong owner sum"
+  rejects (update fun u => { u with delta := u.delta + 1, result := u.result + 1 }) "wrong owner sum"
+  let remove := fun (kind : String) (r : Fin 3) => (actual r).filter (·.kind != kind)
+  rejects (checkAlignment s (remove "fence-open")) "collective"
+  let wrongCount := fun (r : Fin 3) => (actual r).map fun e =>
+    if r.val == 0 && e.kind == "ack" then { e with args := e.args.set! 0 99 } else e
+  rejects (checkAlignment s wrongCount) "collective"
+  rejects (checkAlignment s (remove "get")) "active accesses"
+  rejects (checkAlignment s (remove "send")) "packet headers"
+  let altered := fun (r : Fin 3) => (actual r).map fun e =>
+    if r.val == 1 && e.kind == "data" then { e with args := #[99] } else e
+  rejects (checkAlignment s altered) "message payloads"
+  rejects (compareRun s inputs #[] altered) "rank 1 event"
+  rejects (checkDelivery s inputs altered) "projected source fiber"
+  rejects (checkDelivery s inputs (remove "local-add")) "projected source fiber"
+  -- Preserve global snapshot identity and multiplicity, but exchange the
+  -- recorded source ranks of two equal-valued contributions.
+  let misplaced := fun (r : Fin 3) => (actual r).map fun e =>
+    if e.kind == "snapshot" && e.step == 6 && e.args[0]?.getD 5 < 2 then
+      { e with args := e.args.set! 0 (1 - r.val) } else e
+  let _ ← IO.ofExcept (checkCoverage s inputs (decode misplaced))
+  rejects (checkDelivery s inputs misplaced) "projected source fiber"
+  let checked ← IO.ofExcept (certify p #[] actual)
+  ensure (checked.schedule.batches.length == 7) "checked run retains its own schedule"
+  rejects (certify p #[0,0,0] actual) "domain map length"
+  -- Also exercise the offline domain map for two noncontiguous shared domains.
+  let shared ← parseFile "examples/shared.llo"
+  let sys ← IO.ofExcept (Protocol.bind shared 3)
+  let domains := #[0,1,0]
+  let (_, mixed) ← IO.ofExcept (Storage.commands shared sys.transport domains)
+  let refs ← IO.ofExcept (Reference.windowInputs shared 3)
+  let preds ← IO.ofExcept (expected mixed refs domains)
+  let runs ← (List.finRange 3).mapM fun r => IO.ofExcept (preds r)
+  let family := fun r : Fin 3 => runs[r.val]?.getD #[]
+  let _ ← IO.ofExcept (certify shared domains family)
+  rejects (certify shared #[0,2,0] family) "invalid domain leader"
+  rejects (certify shared #[0,0,1] family) "invalid domain leader"
+  IO.println "Window replay, projected MPI channels and owner evidence passed"
+
+open Protocol.Native in
+private def testNativeProtocol : IO Unit := do
+  let p ← parseFile "examples/protocol.llo"
+  let plan ← IO.ofExcept (Protocol.bind p 2)
+  let inputs ← IO.ofExcept (Reference.protocolInputs p 2)
+  let streams ← (List.finRange 2).mapM fun r => IO.ofExcept (expected plan inputs r)
+  let actual := fun r : Fin 2 => streams[r.val]?.getD #[]
+  let run ← IO.ofExcept (certify p actual)
+  ensure (ids run.plan == List.range 7) "logical PIDs independent of rank count"
+  ensure ((recvQueue (actual 0) 1).map (·.ticket) == [2,2,2,3,3,3]) "post order"
+  ensure ((completed (actual 0) 1).map (·.header.message.ticket) == [3,3,3,2,2,2])
+    "consumption order is independent of same-tag post order"
+  ensure ((arrivals actual 2).length == 7 && (arrivals actual 2).countP (·.remote) == 6)
+    "local wraparound and remote hops"
+  ensure (joins (actual 0) 2 == [(4,7)] && joins (actual 1) 3 == [(3,7)]) "wait membership"
+  ensure (partialValues actual 4 == [15,6] && partialValues actual 5 == [415,306] &&
+    located actual "root" 5 == [(0,0,721)]) "partial sums and owner"
+  -- Exercise the independent proof-producing checks even when exact replay
+  -- would reject the stream before reaching them.
+  let remove := fun (kind : String) (r : Fin 2) => (actual r).filter (·.kind != kind)
+  rejects (checkAlignment plan (remove "isend")) "exchange posts"
+  rejects (checkAlignment plan (remove "irecv")) "exchange posts"
+  rejects (checkAlignment plan (remove "join")) "World calls"
+  rejects (checkAlignment plan (remove "reduce")) "World calls"
+  for kind in ["copy", "received", "join", "published", "term", "reduce", "root"] do
+    rejects (checkFields plan inputs (remove kind)) "logical fields"
+  let change := fun (kind : String) (index v : Nat) (r : Fin 2) => (actual r).map fun e =>
+    if r.val == 1 && e.kind == kind then { e with args := e.args.set! index v } else e
+  let changed := change "received" 7 99
+  rejects (compareRun plan inputs changed) "rank 1 event"
+  rejects (checkAlignment plan changed) "exchange posts"
+  rejects (checkFields plan inputs changed) "logical fields"
+  rejects (checkFields plan inputs (change "term" 1 1)) "logical fields"
+  rejects (checkFields plan inputs (change "reduce" 3 0)) "logical fields"
+  rejects (checkFields plan inputs (change "join" 2 1)) "logical fields"
+  let extra := fun (r : Fin 2) =>
+    if r.val == 0 then actual r else (actual r).push ⟨"root", 11, 5, #[0,721]⟩
+  rejects (checkFields plan inputs extra) "logical fields"
+  -- Per-rank attribution is required even when the modular total is unchanged.
+  let swapped := fun (r : Fin 2) => (actual r).map fun e =>
+    if e.kind == "reduce" && e.handle == 4 then
+      { e with args := e.args.set! 3 (if r.val == 0 then 6 else 15) } else e
+  let _ ← IO.ofExcept (checkAlignment plan swapped)
+  rejects (checkFields plan inputs swapped) "logical fields"
+  IO.println "Exchange post order, delivery, wait membership and reduction evidence passed"
+
+private def testCombinedTrace : IO Unit := do
+  let p ← parseFile "examples/mixed.llo"
+  let plan ← IO.ofExcept (Protocol.bind p 3)
+  let (_, schedule) ← IO.ofExcept (Storage.commands p plan.transport)
+  let values ← IO.ofExcept (Reference.protocolInputs p 3)
+  let memory ← IO.ofExcept (Reference.windowInputs p 3)
+  let predicted ← IO.ofExcept (Window.Native.expected schedule memory #[])
+  let ps ← (List.finRange 3).mapM fun r => IO.ofExcept (Protocol.Native.expected plan values r)
+  let ws ← (List.finRange 3).mapM fun r => IO.ofExcept (predicted r)
+  let protocol := fun r : Fin 3 => ps[r.val]?.getD #[]
+  let windows := fun r : Fin 3 => ws[r.val]?.getD #[]
+  let _ ← IO.ofExcept (CombinedTrace.checkLinks p protocol windows)
+  ensure ((CombinedTrace.snapshots windows 7 4).length == 5) "one window contribution per PID"
+  -- Preserve the PID/value pairs and totals while misattributing the rank.
+  let shifted := fun r : Fin 3 => windows (r + 1)
+  rejects (CombinedTrace.checkLinks p protocol shifted) "published process fields"
+  let missing := fun r : Fin 3 => (protocol r).filter fun e => e.kind != "published"
+  rejects (CombinedTrace.checkLinks p missing windows) "published process fields"
+  IO.println "Exchange publications agree with Window snapshots"
+
+open Lifetime in
+private def testLifetime : IO Unit := do
+  -- Check each physical dependency even when the abstract World observes
+  -- no new start or completion at this point.
+  let field : List Change := [.take .jit [], .take .workers [.jit],
+    .take (.field 0) [.workers], .take (.group 1) [.workers],
+    .take (.reader 1) [.field 0, .group 1], .take (.request 1 0) [.reader 1]]
+  ensure (replay [] field).isSome "live exchange"
+  for x in [Change.give (.reader 1), .give (.field 0), .give (.group 1), .give .workers,
+            .give .jit, .take (.group 1) [], .use (.field 2), .drain, .finalize true] do
+    ensure (replay [] (field ++ [x])).isNone "invalid release, alias or shutdown"
+  let done := field ++ [.give (.request 1 0)]
+  ensure (replay [] (done ++ [.give (.field 0)])).isNone "Testall does not return the read loan"
+  ensure (replay [] (done ++ [.give (.reader 1), .give (.group 1), .drain, .give (.field 0),
+    .give .workers, .finalize true, .give .jit]) == some []) "field sweep and finalization"
+  ensure (replay [] [.take (.lock 0) [.mapping 0]]).isNone "lock without a mapping"
+  ensure (replay [] [.finalize true]).isNone "missing ORC engine"
+  let p ← parseFile "examples/protocol.llo"
+  let program ← IO.ofExcept (scenario p 2 #[] .success)
+  let prep : Preparation := ⟨1, true, true⟩
+  let streams ← (List.finRange 2).mapM fun r => IO.ofExcept (expected program r prep)
+  let frames := fun r : Fin 2 => streams[r.val]?.getD #[]
+  -- Each ticket has three sends and three receives on each rank.
+  let retire := fun (e : Lifetime.Record) => RankTrace.Event.mk "retired" e.step e.handle #[6,1,6]
+  let actual := fun r : Fin 2 => ((frames r).toList.flatMap fun e =>
+    if e.kind == "waiting" && e.handle ≥ 2 then [e, retire e] else [e]).toArray
+  let run ← IO.ofExcept (certify p .success #[] actual)
+  ensure (unanimous run.prep && observed (actual 1) == p.program.lifecycle) "World projection"
+  rejects (certify p .success #[] frames) "unbalanced"
+  rejects (certify p .rejected #[] actual) "local votes"
+  let mutate := fun (kind : String) (index value : Nat) => (actual 0).map fun e =>
+    if e.kind == kind then { e with args := e.args.set! index value } else e
+  rejects (check p .success (mutate "init" 2 0)) "thread mismatch"
+  rejects (check p .success (mutate "finalize" 1 0)) "thread mismatch"
+  rejects (check p .success (mutate "retired" 1 0)) "retirement"
+  rejects (check p .success (mutate "retired" 2 5)) "retirement"
+  rejects (check p .success (mutate "read-loan" 1 2)) "Access"
+  rejects (check p .success (mutate "read-return" 1 1)) "Access"
+  let wrongId := (actual 0).map fun e =>
+    if e.kind == "waited" && e.handle == 3 then {e with handle := 2} else e
+  ensure (observed wrongId == observed (actual 0)) "counts cannot identify a duplicate wait"
+  rejects (check p .success wrongId) "logical ticket"
+  let outstanding := tickets [] ((actual 0).toList.takeWhile (·.kind != "read-return"))
+  ensure (outstanding == some [.group 3, .group 2]) "MPI retirement preserves both logical loans"
+  rejects (check p .success ((actual 0).filter (·.kind != "finalized"))) "World lifecycle"
+  let plan ← IO.ofExcept (Protocol.bind p 2)
+  let inputs ← IO.ofExcept (Reference.protocolInputs p 2)
+  let proto ← IO.ofExcept (Protocol.Native.expected plan inputs 0)
+  let connect := fun life => CombinedTrace.checkResources proto #[] life
+  let _ ← IO.ofExcept (connect (actual 0))
+  rejects (connect (mutate "request" 2 0)) "exchange posts"
+  rejects (connect (frames 0)) "consumed and retired"
+  let close : Record := ⟨"closed-window", 16, 8, #[0]⟩
+  let ack : Record := ⟨"committed", 19, 8, #[1, 4, 10]⟩
+  rejects (connect ((actual 0).push close)) "Window closes"
+  rejects (connect ((actual 0).push ack)) "Window controls"
+  let earlySource := (← IO.FS.readFile "examples/protocol.llo").replace "  %right = wait %second"
+    "  %c = spawn @identity(i64 %pid) on all\n  %z = wait %c\n  %right = wait %second"
+  let early ← IO.ofExcept (compile earlySource)
+  let compiled ← IO.ofExcept (scenario early 2 #[] .success)
+  let base ← (List.finRange 2).mapM fun r => IO.ofExcept (expected compiled r prep)
+  let progress := fun (k : Nat) (r : Fin 2) => ((base[r.val]?.getD #[]).toList.flatMap fun e =>
+    if e.kind == "waiting" && e.handle == 4 then
+      [e, ⟨"retired", e.step, 2, #[6,0,6]⟩, ⟨"retired", e.step, k, #[6,0,6]⟩]
+    else [e]).toArray
+  let _ ← IO.ofExcept (certify early .success #[] (progress 3))
+  rejects (certify early .success #[] (progress 2)) "unbalanced"
+  let started ← IO.ofExcept (Protocol.bind early 2)
+  let values ← IO.ofExcept (Reference.protocolInputs early 2)
+  let proc ← IO.ofExcept (Protocol.Native.expected started values 0)
+  let _ ← IO.ofExcept (CombinedTrace.checkResources proc #[] (progress 3 0))
+  rejects (CombinedTrace.checkResources proc #[] (progress 2 0)) "consumed and retired"
+  let rejection ← IO.ofExcept (scenario p 2 #[] .rejected)
+  let states ← (List.finRange 2).mapM fun r =>
+    IO.ofExcept (expected rejection r ⟨1, r.val == 1, r.val == 1⟩)
+  let rejected := fun r : Fin 2 => states[r.val]?.getD #[]
+  let _ ← IO.ofExcept (certify p .rejected #[] rejected)
+  rejects (certify p .success #[] rejected) "local votes"
+  let withoutJit := fun r : Fin 2 => (rejected r).filter (·.kind != "jit-open")
+  rejects (certify p .rejected #[] withoutJit) "rank 1"
+  IO.println "Lifetime dependencies, CPU progress, quiescence and coordinated rejection passed"
+
+private def testHosts : IO Unit := do
+  let bytes := fun (kind s : String) => RankTrace.Event.mk kind 0 0 (s.toUTF8.data.map UInt8.toNat)
+  let profile := fun (name boot : String) => #[bytes "processor" name, bytes "hostname" name,
+    bytes "boot" boot, bytes "library" "MPI 5.0", bytes "fi-provider" "tcp"]
+  let bootA := "aa000000-0000-4000-8000-000000000001"
+  let bootB := "20000000-0000-4000-8000-000000000002"
+  let a := profile "a" bootA
+  let b := profile "b" bootB
+  let observed := fun r : Fin 3 => if r.val < 2 then a else b
+  let mixed ← IO.ofExcept (Host.certify true #[0,0,2] observed)
+  let tags := fun (r : Fin 3) => [r.val, r.val + 10]
+  ensure (mixed.boots == [bootA, bootB] && mixed.batches tags == [[0,10,1,11], [2,12]])
+    "group ranks and preserve rank-local order"
+  let keys := fun (_ : Fin 3) => [(0, 0), (1, 0)]
+  ensure (mixed.atRank keys 1 (mixed.host 0) == [(0, 0), (1, 0)] &&
+          mixed.atRank keys 1 (mixed.host 2) == []) "same offsets, distinct physical owners"
+  let interleaved ← IO.ofExcept (Host.certify true #[0,1,0]
+    (fun r : Fin 3 => if r.val == 1 then b else a))
+  ensure (interleaved.batches tags == [[0,10,2,12], [1,11]]) "non-contiguous placement"
+  let plan ← IO.ofExcept (Protocol.bind (← parseFile "examples/multihost.llo") 3)
+  let byHost := plan.transport.placement.comp mixed.ranks
+  let pids := (List.finRange mixed.boots.length).map fun i =>
+    (byHost.fiber i).map plan.transport.index
+  ensure (pids == [[0,3,1,4], [2]]) "compose PID, rank and boot placements"
+  let _ ← IO.ofExcept (Host.certify false #[] observed)
+  let _ ← IO.ofExcept (Host.certify true #[0,1,2] observed)
+  rejects (Host.certify true #[0,0,0] observed) "domain spans"
+  rejects (Host.certify true #[0,0,2] (fun _ : Fin 3 => a)) "distinct hosts"
+  rejects (Host.certify false #[] (fun r : Fin 2 =>
+    if r.val == 0 then a else profile "b" bootA.toUpper)) "host names"
+  rejects (Host.certify false #[] (fun r : Fin 2 =>
+    if r.val == 0 then a else profile "a" bootB)) "host names"
+  rejects (Host.decode (profile "a" "invalid")) "boot ID"
+  rejects (Host.decode (profile "a" "00000000-0000-0000-0000-000000000000")) "boot ID"
+  rejects (Host.decode (a.set! 0 ⟨"processor", 0, 0, #[256]⟩)) "bytes"
+  rejects (Host.decode (a.set! 1 ⟨"hostname", 0, 0, #[255]⟩)) "encoding"
+  rejects (Host.decode (a.set! 0 ⟨"processor", 0, 0, #[0]⟩)) "bytes"
+  rejects (Host.decode (a.set! 1 (bytes "boot" bootA))) "hostname"
+  rejects (Host.decode a.pop) "incomplete"
+  let access := fun (kind : String) (owner : Nat) (r : Fin 3) =>
+    if r.val == 0 then #[RankTrace.Event.mk kind 5 0 #[owner, 0, 1]] else #[]
+  for kind in ["load", "store"] do
+    let _ ← IO.ofExcept (Host.checkAccess mixed.hosts (access kind 1))
+    rejects (Host.checkAccess mixed.hosts (access kind 2)) "direct access"
+    rejects (Host.checkAccess mixed.hosts (access kind 3)) "direct access"
+  IO.println "Host identity, kernel separation, shared-domain placement and direct accesses passed"
+
+def main : IO Unit := do
+  testSystems
+  testMemory
+  testCompiler
+  testDiagnostics
+  testCoTangent
+  testCheckedProgram
+  testProtocol
+  testWindowProtocol
+  testNativeTrace
+  testNativeProtocol
+  testCombinedTrace
+  testLifetime
+  testHosts

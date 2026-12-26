@@ -1,0 +1,21 @@
+name = "llvos"
+version = "0.1.0"
+defaultTargets = ["FinSystem", "CoTangent", "LLVOS", "llvos"]
+testDriver = "tests"
+
+[[lean_lib]]
+name = "FinSystem"
+
+[[lean_lib]]
+name = "CoTangent"
+
+[[lean_lib]]
+name = "LLVOS"
+
+[[lean_exe]]
+name = "llvos"
+root = "Main"
+
+[[lean_exe]]
+name = "tests"
+root = "Tests"

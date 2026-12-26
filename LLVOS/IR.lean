@@ -1,0 +1,195 @@
+module
+
+public import LLVOS.Memory
+public import Lean.Data.Json.Parser
+public import Lean.Data.Json.Printer
+public import Lean.Data.Json.FromToJson.Basic
+
+@[expose] public section
+
+/-! The serializable LLO 1 fragment. Use Program.check before execution. Each register is a numeric index allocated
+    once by the verifier. No user-supplied text is copied into LLVM IR. -/
+
+namespace LLVOS
+
+open Lean
+
+inductive Count where
+  | world | fixed (n : Nat)
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+inductive Layout where
+  | flat | ring (count : Count)
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+def Layout.size (layout : Layout) (world : Nat) : Nat :=
+  match layout with
+  | .flat | .ring .world => world
+  | .ring (.fixed n) => n
+
+inductive Target where
+  | all | one (pid : Nat)
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+def Target.includes : Target → Nat → Bool
+  | .all, _ => true
+  | .one i, j => i == j
+
+def Target.count (t : Target) (m : Nat) := if t = .all then m else 1
+
+inductive Direction where
+  | prev | next
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+def Direction.side : Direction → FinSystem.Side
+  | .prev => .prev
+  | .next => .next
+
+def Direction.reverse : Direction → Direction
+  | .prev => .next
+  | .next => .prev
+
+def Direction.code : Direction → Nat
+  | .next => 0
+  | .prev => 1
+
+inductive Binary where
+  | add | sub | mul | and | or | xor
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+def Binary.mnemonic : Binary → String
+  | .add => "add"
+  | .sub => "sub"
+  | .mul => "mul"
+  | .and => "and"
+  | .or => "or"
+  | .xor => "xor"
+
+def Binary.eval (op : Binary) (x y : UInt64) : UInt64 :=
+  match op with
+  | .add => x + y
+  | .sub => x - y
+  | .mul => x * y
+  | .and => x &&& y
+  | .or => x ||| y
+  | .xor => x ^^^ y
+
+inductive Operand where
+  | reg (id : Nat)
+  | lit (value : UInt64)
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+structure Calculation where
+  op : Binary
+  lhs : Operand
+  rhs : Operand
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+structure Worker where
+  body : Array Calculation
+  result : Operand
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+def Worker.identity : Worker := ⟨#[], .reg 0⟩
+def Worker.square : Worker := ⟨#[⟨.mul, .reg 0, .reg 0⟩], .reg 1⟩
+
+inductive Arg where
+  | rank | size | pid | nodes | lit (value : UInt64) | field (id : Nat)
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+/-- The dynamic field case is loaded at the instruction that copies its value. -/
+def Arg.scalar (r n pid m : Nat) : Arg → Option UInt64
+  | .rank => some r.toUInt64
+  | .size => some n.toUInt64
+  | .pid => some pid.toUInt64
+  | .nodes => some m.toUInt64
+  | .lit v => some v
+  | .field _ => none
+
+/-- A subrange in i64 elements. The allocation ID is never reused. -/
+structure Slice where
+  region : Nat
+  total : Nat
+  first : Nat
+  count : Nat
+  shared : Bool
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+def Slice.stop (x : Slice) := x.first + x.count
+def Slice.bytes (x : Slice) : Memory.Range := ⟨8 * x.first, 8 * x.count⟩
+
+-- The language supplies fresh epoch IDs to the shared loan calculus.
+deriving instance FromJson, ToJson for CoTangent.Borrow
+abbrev Right := CoTangent.Borrow Nat
+
+inductive Route where
+  | auto | messages | localOnly | rma | shared
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+structure Window where
+  view : Slice
+  user : Target
+  right : Right
+  route : Route
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+def Window.checkMode (w : Window) : Except String Unit := do
+  if w.user == .all && w.right.group?.isNone then throw "only additive windows accept 'on all'"
+  if w.route == .rma && w.view.shared then throw "use ordinary storage for an RMA window"
+  if w.route == .shared && !w.view.shared then throw "shared mapping requires alloc.shared"
+  if w.right.group?.isSome && (w.route == .rma || w.route == .shared) then
+    throw "add requires owner-side reduction"
+
+/-- Splits and merges are discharged by the verifier. Only the ranges
+    used by executable operations survive in the image. -/
+inductive MemoryOp where
+  | alloc (view : Slice)
+  | launch (ticket : Nat) (view : Slice) (worker : Nat) (value : Option UInt64)
+  | awaitTask (ticket : Nat)
+  | borrow (id : Nat) (window : Window)
+  | sum (id dest : Nat)
+  | put (id : Nat) (value : UInt64)
+  | add (id : Nat) (contributors : Target) (value : Arg)
+  | close (id : Nat) (commit : Bool)
+  | free (region : Nat)
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+inductive Op where
+  | spawn (ticket worker : Nat) (arg : Arg) (target : Target)
+  | exchange (ticket src : Nat) (dir : Direction)
+  | wait (ticket : Nat) (target : Target) (dest : Option Nat)
+  | reduce (dest src : Nat)
+  | print (field : Nat)
+  | release (field : Nat)
+  | memory (action : MemoryOp)
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+structure Program where
+  layout : Layout
+  workers : Array Worker
+  ops : Array Op
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+/-- Raw structural JSON for tools. Executables use CheckedProgram.encode. -/
+def Program.encode (p : Program) : String := (toJson p).compress
+
+def Program.decode (text : String) : Except String Program :=
+  Json.parse text >>= fromJson?
+
+def Program.usesShared (p : Program) : Bool :=
+  p.ops.any fun op => match op with
+    | .memory (.alloc view) => view.shared
+    | _ => false
+
+def Program.checkLaunch (p : Program) (n : Nat) : Except String Unit := do
+  unless 0 < n && n ≤ 2147483647 do throw "MPI world size must be in 1..2147483647"
+  let m := p.layout.size n
+  unless 0 < m && m ≤ 2147483647 do throw "invalid logical process count"
+  for op in p.ops do
+    if let .spawn _ _ _ (.one pid) := op then
+      if pid ≥ m then throw s!"logical process {pid} outside system of size {m}"
+    if let .memory (.borrow _ w) := op then
+      if let .one pid := w.user then
+        if pid ≥ m then throw s!"window user {pid} outside system of size {m}"
+
+end LLVOS

@@ -1,0 +1,23 @@
+# Lean and Lake
+.lake/
+*.olean
+*.olean.*
+*.ilean
+
+# Native and LLVM build outputs
+/build/
+a.out
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.dSYM/
+*.bc
+*.llvtrace
+*.llvproto
+*.llvlife
+*.llvhost
+
+# macOS
+.DS_Store

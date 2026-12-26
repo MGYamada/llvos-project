@@ -1,0 +1,6 @@
+; The default logical system has one node per MPI rank.
+define llo @boot() {
+  %hello = spawn @identity(i64 %rank) on all
+  wait %hello
+  ret void
+}

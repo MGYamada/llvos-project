@@ -1,0 +1,97 @@
+module
+
+public import LLVOS.Window.Builder
+
+public section
+
+/-! The placement maps logical shards into rank-local packed arrays. The
+    reference interpreter uses global indices and does not share this code. -/
+
+namespace LLVOS.Storage
+
+open FinSystem Memory
+
+variable {S : FinSystem} {n : Nat}
+
+def backendCode : Backend → Nat
+  | .localView => 0
+  | .importedMapping => 1
+  | .mpiWindow => 2
+  | .messages => 3
+  | .stagedMessages => 4
+
+private def rightCode : Right → Nat
+  | .read => 0
+  | .write => 1
+  | .accumulate _ => 2
+
+/-- Numeric ABI between the checked specializer and the native adapters.
+    The closure emits only this rank's local allocation and task spans. -/
+structure Command where
+  args : Nat → List Nat
+  worker : Option Nat := none
+  reserve : Nat → Nat := fun _ => 0
+  deriving Inhabited
+
+private def fixed (args : List Nat) : Command := { args := fun _ => args }
+
+def descriptor {d : Protocol.Direct S n} {w : Window} (id : Nat) (plan : Window.Plan d w) :
+    List Nat :=
+  let rows := plan.rows.flatMap fun r => r.words ++ [backendCode r.backend]
+  [3, id, w.view.region, plan.borrower, rightCode w.right, w.right.group?.getD 0,
+    plan.ranks.length, plan.rows.length] ++ plan.ranks.map Fin.val ++ rows
+
+private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
+    (op : MemoryOp) (domains : Array Nat) : Except String (Command × Window.Builder d) := do
+  let φ := d.placement.toHom
+  match op with
+  | .alloc v =>
+    let ss := shards φ v.total
+    let reserve := fun r => capacity (ss.filter (·.device == r))
+    return ({ reserve, args := fun r =>
+      [0, v.region, if v.shared then 1 else 0, reserve r / 8] }, t)
+  | .launch id v k value =>
+    let mut first := v.first
+    let mut spans := #[]
+    for s in parts φ v do
+      let count := s.bytes.length / 8
+      spans := spans.push (s.device, [s.bytes.start / 8, count, first])
+      first := first + count
+    return ({ worker := some k, args := fun rank =>
+      let rows := spans.toList.filter (·.1 == rank)
+      [1, id, v.region, if value.isNone then 1 else 0, (value.getD 0).toNat, v.count, rows.length] ++
+        rows.flatMap Prod.snd }, t)
+  | .awaitTask id => return (fixed [2, id], t)
+  | .borrow id w =>
+    let plan ← Window.prepare d id w domains
+    return (fixed (descriptor id plan), t.start i id plan)
+  | .sum id dest => return (fixed [4, id, dest], t.issue i id)
+  | .put id value => return (fixed [5, id, value.toNat], t.issue i id)
+  | .add id contributors value =>
+    let m := (S.nodes.list ()).length
+    let field := match value with | .field src => some src | _ => none
+    return ({ args := fun rank =>
+      let users := if h : rank < n then
+          contributors.localPids d ⟨rank, h⟩
+        else []
+      let data := users.flatMap fun pid =>
+        [pid, field.getD ((value.scalar rank n pid m).getD 0).toNat]
+      [6, id, if field.isSome then 1 else 0, users.length] ++ data }, t.issue i id)
+  | .close id commit => return (fixed [7, id, if commit then 1 else 0], ← t.close i id commit)
+  | .free id => return (fixed [8, id], t)
+
+/-- The same typed plan supplies the ABI rows and the checked epoch.
+    Only compact site lists and fragment descriptors are needed here. -/
+def commands (p : CheckedProgram) (d : Protocol.Direct S n) (domains : Array Nat := #[]) :
+    Except String (Array Command × Window.Schedule d p.program.ops) := do
+  unless domains.isEmpty || domains.size == n do throw "invalid host domain map"
+  let mut cmds := #[]
+  let mut t : Window.Builder d := {}
+  for op in p.program.ops, i in [:p.program.ops.size] do
+    if let .memory action := op then
+      let (cmd, next) ← prepare d t i action domains
+      cmds := cmds.push cmd
+      t := next
+  return (cmds, ← t.finish p.program.ops)
+
+end LLVOS.Storage

@@ -1,0 +1,164 @@
+module
+
+public import LLVOS.Storage
+public import LLVOS.Protocol
+
+public section
+
+/-! A rank-local module is built in memory. Only the launcher converts MPI
+    coordinates into a FinSystem node. The adapters are passed as pointers
+    to the JIT entry point, with no dependency on host symbol lookup. -/
+
+namespace LLVOS
+
+structure LLVM.Module where
+  ir : String
+  peakArenaBytes : Nat
+
+namespace LLVM
+
+private def operand : Operand → String
+  | .reg i => s!"%v{i}"
+  | .lit x => toString x
+
+private def kernel (id : Nat) (w : Worker) : String := Id.run do
+  let mut text := s!"define internal i64 @worker{id}(i64 %v0) " ++ "{\n"
+  for step in w.body, i in [1:w.body.size+1] do
+    text := text ++ s!"  %v{i} = {step.op.mnemonic} i64 {operand step.lhs}, {operand step.rhs}\n"
+  return text ++ s!"  ret i64 {operand w.result}\n" ++ "}\n\n"
+
+private def table (site : Nat) (rows : List Protocol.Channel) : String :=
+  let rank := fun r : Option Nat => r.elim "-1" toString
+  let data := rows.map fun row =>
+    s!"i64 {row.pid}, i64 {row.source}, i64 {row.destination}, " ++
+      s!"i64 {rank row.recvRank}, i64 {rank row.sendRank}"
+  s!"@routes{site} = private constant [{5*rows.length} x i64] [{String.intercalate ", " data}]\n"
+
+/-- A logical mapping, the physical node and its fiber determine all local
+    process IDs and endpoints before the first instruction executes. -/
+private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
+    (projection : Protocol.Projection) (commands : Array Storage.Command) : Module := Id.run do
+  let p := checked.program
+  let m := p.layout.size n
+  let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n"
+  let mut body := "define void @llvos_entry(ptr %ctx, ptr %open, ptr %spawn, ptr %wait, " ++
+    "ptr %read, ptr %exchange, ptr %reduce, ptr %print, ptr %release, ptr %memory) {\n"
+  let mut used : List Nat := []
+  let mut command := 0
+  let mut reservations : List (Nat × Nat) := []
+  let mut live := 0
+  let mut peak := 0
+  for op in projection.steps, step in [:projection.steps.length] do
+    match op with
+    | .spawn site worker a target =>
+      body := body ++ s!"  call void %open(ptr %ctx, i64 {site})\n"
+      for pid in projection.pids do
+        if target.includes pid then
+          if !used.contains worker then used := worker :: used
+          let mut value := toString ((a.scalar r.val n pid m).getD 0)
+          if let .field src := a then
+            value := s!"%input{site}_{pid}"
+            body := body ++ s!"  {value} = call i64 %read(ptr %ctx, i64 {src}, i64 {pid})\n"
+          body := body ++ s!"  call void %spawn(ptr %ctx, i64 {site}, i64 {pid}, " ++
+            s!"ptr @worker{worker}, i64 {value})\n"
+    | .exchange site src dir rows =>
+      let ptr := if rows.isEmpty then "null" else s!"@routes{site}"
+      if !rows.isEmpty then globals := globals ++ table site rows
+      body := body ++ s!"  call void %exchange(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, " ++
+        s!"i64 {dir.code}, ptr {ptr}, i64 {rows.length})\n"
+    | .world (.join site target dest) =>
+      body := body ++ s!"  call void %wait(ptr %ctx, i64 {step}, i64 {site}, i64 {target.count m}, " ++
+        s!"i64 {if dest.isSome then 0 else 1})\n"
+    | .world (.sum site src root) =>
+      body := body ++ s!"  call void %reduce(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, i64 {root})\n"
+    | .print site => body := body ++ s!"  call void %print(ptr %ctx, i64 {site})\n"
+    | .release site => body := body ++ s!"  call void %release(ptr %ctx, i64 {site})\n"
+    | .memory action =>
+      let cmd := commands[command]!
+      match action with
+      | .alloc v =>
+        let bytes := cmd.reserve r.val
+        live := live + bytes
+        peak := max peak live
+        reservations := (v.region, bytes) :: reservations
+      | .free id =>
+        live := live - (reservations.lookup id).getD 0
+        reservations := reservations.eraseP (·.1 == id)
+      | _ => pure ()
+      let args := cmd.args r.val
+      let data := String.intercalate ", " (args.map fun x => s!"i64 {x}")
+      globals := globals ++ s!"@mem{command} = private constant [{args.length} x i64] [{data}]\n"
+      let mut fn := "null"
+      if let some k := cmd.worker then
+        if !used.contains k then used := k :: used
+        fn := s!"@worker{k}"
+      body := body ++ s!"  call void %memory(ptr %ctx, i64 {step}, ptr @mem{command}, " ++
+        s!"i64 {args.length}, ptr {fn})\n"
+      command := command + 1
+  for w in p.workers, i in [:p.workers.size] do
+    if used.contains i then globals := globals ++ kernel i w
+  return ⟨globals ++ body ++ "  ret void\n}\n", peak⟩
+
+end LLVM
+
+/-- The executable family is lazy. Each rank projects the same bound
+    protocol, including World operations for empty fibers. -/
+def specialize (p : CheckedProgram) (n : Nat) (domains : Array Nat := #[]) :
+    Except String ((FinSystem.flat n).Node → LLVM.Module) := do
+  let plan ← Protocol.bind p n
+  let (cmds, _) ← Storage.commands p plan.transport domains
+  return fun r => LLVM.lower p r (plan.project r) cmds
+
+/-- Every successfully specialized family went through the checked window
+    schedule for this very instruction array and launch placement. The
+    certificate can be recovered without reasoning about the LLVM string. -/
+theorem specialize_certified (p : CheckedProgram) {n : Nat} {domains : Array Nat}
+    {modules : (FinSystem.flat n).Node → LLVM.Module}
+    (ok : specialize p n domains = .ok modules) :
+    ∃ plan : Protocol.Plan (Protocol.system n p.program.layout) n,
+      Protocol.bind p n = .ok plan ∧
+      ∃ cmds, ∃ s : Window.Schedule plan.transport p.program.ops,
+        Storage.commands p plan.transport domains = .ok (cmds, s) ∧
+        ∀ r, (plan.project r).steps.map Protocol.Step.erase = p.program.ops.toList := by
+  unfold specialize at ok
+  cases h : Protocol.bind p n with
+  | error => rw [h] at ok; contradiction
+  | ok plan =>
+    rw [h] at ok
+    refine ⟨plan, rfl, ?_⟩
+    cases hc : Storage.commands p plan.transport domains with
+    | error =>
+      change (do
+        let (cmds, _) ← Storage.commands p plan.transport domains
+        return fun r => LLVM.lower p r (plan.project r) cmds) = Except.ok modules at ok
+      rw [hc] at ok
+      contradiction
+    | ok pair =>
+      obtain ⟨cmds, s⟩ := pair
+      exact ⟨cmds, s, rfl, Protocol.erase_project p plan h⟩
+
+def emit (p : CheckedProgram) (n rank : Nat) (domains : Array Nat := #[])
+    (budget : Option Nat := none) : Except String String := do
+  let modules ← specialize p n domains
+  if h : rank < n then
+    let result := modules ⟨rank, h⟩
+    if let some limit := budget then
+      if result.peakArenaBytes > limit then
+        throw s!"rank {rank} needs {result.peakArenaBytes} arena bytes, limit is {limit}"
+    return result.ir
+  throw s!"rank {rank} outside MPI world of size {n}"
+
+/-- Export a single pure function to the launcher. The returned Lean string
+    contains either the LLVM module or a diagnostic prefixed with "error: ". -/
+@[export llvos_specialize]
+def specializeImage (image domains : String) (size rank : UInt32) (budget : UInt64) : String :=
+  let result : Except String String := do
+    let p ← CheckedProgram.decode image
+    let hosts : Array Nat ← Lean.fromJson? (← Lean.Json.parse domains)
+    unless p.program.usesShared == !hosts.isEmpty do throw "inconsistent shared-memory flag"
+    emit p size.toNat rank.toNat hosts (some budget.toNat)
+  match result with
+  | .ok ir => ir
+  | .error e => "error: " ++ e
+
+end LLVOS
