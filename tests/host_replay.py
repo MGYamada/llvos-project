@@ -7,7 +7,7 @@ import tempfile
 from native import check, run
 
 
-def damaged(compiler, captures):
+def damaged(compiler, captures, env=None):
     mixed = captures / "multihost-2+1"
     other = captures / "multihost-1+2"
     veto = captures / "shared-1+1-budget"
@@ -23,7 +23,7 @@ def damaged(compiler, captures):
                 args.extend([captures / "shared.llo", 2, root, "--rejected"])
             else:
                 args.extend([captures / "multihost.llo", 3, root])
-            _, err = run(args, success=not reason)
+            _, err = run(args, success=not reason, env=env)
             if reason:
                 check(reason in err, (label, err))
                 outcomes[label] = err.strip()

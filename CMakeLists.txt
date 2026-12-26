@@ -109,6 +109,8 @@ if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   llvm_config(LLVM_BINDIR --bindir)
   add_test(NAME lean COMMAND "${LAKE}" test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+  add_test(NAME version COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/version.py" "${PROJECT_VERSION}")
   add_test(NAME native COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/native.py"
     --mpiexec "${MPIEXEC_EXECUTABLE}" --llvm-as "${LLVM_BINDIR}/llvm-as"
     --config "${CMAKE_BINARY_DIR}/llvos.link")

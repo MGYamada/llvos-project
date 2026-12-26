@@ -63,16 +63,7 @@ native() {
         -DMPI_C_COMPILER="$mpi/bin/mpicc" -DMPIEXEC_EXECUTABLE="$mpi/bin/mpiexec"
     cmake --build build/native --parallel "${JOBS:-4}"
     ctest --test-dir build/native -V --no-tests=error --output-junit "$PWD/build/ci/ctest.xml"
-    python3 - <<'PY'
-from xml.etree import ElementTree
-
-required = {"lean", "native", "launch", "grid", "window_profile", "protocol_profile", "lifetime_profile",
-            "protocol_progress"}
-passed = {case.get("name") for case in ElementTree.parse("build/ci/ctest.xml").iter("testcase")
-          if case.get("status") == "run" and case.find("skipped") is None}
-if required - passed:
-    raise SystemExit(f"Missing CTest suites: {sorted(required - passed)}")
-PY
+    python3 -B scripts/check-ctest.py build/ci/ctest.xml
     bash concept/test.sh
 }
 
