@@ -56,6 +56,14 @@ placements of the same program. Process counts, ranks and PIDs fit the
 positive-size MPI C world model. Concretely, counts are at most 2^31−1
 and valid indices start at zero. Rank-dependent bounds are checked at launch.
 
+Each `(rank, PID)` produces an ordered list of `(site, result)` pairs.
+`print` and a `wait` without a destination both append records. Printing
+the same field twice produces two records. Output from different streams
+can interleave freely. The [native tests](../tests/native.py) compare these
+streams against sequential interpretation, including on the two VM guests.
+This check observes stdout separately from protocol replay, which also
+validates unprinted field publications.
+
 ## Launch policy
 
 Build once. Set these variables on every MPI rank and use the same settings
