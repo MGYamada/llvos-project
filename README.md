@@ -17,6 +17,7 @@ Start with the [v0.1.0 design](docs/v0.1.0.md), the
 [release review and remaining work](docs/v0.1.0-release-review.md), the
 [clean build and CI guide](docs/ci.md), the
 [implemented LLO language](docs/llo.md), the
+[ownership preservation proof](docs/ownership.md), the
 [checked communication protocol](docs/protocol.md), the
 [exchange and reduction trace guide](docs/protocol-traces.md), the
 [MPI lifetime guide](docs/lifetime-traces.md), the
@@ -45,6 +46,11 @@ one while the other task remains outstanding, reads across their boundary and
 commits two contributions at the owners. The three sums are 8, 14 and 72.
 Try `llvos --check tests/invalid/window-before-wait.llo` to see why waiting
 for the other task cannot release the requested slice.
+
+The [ownership example](examples/ownership.llo) merges adjacent ranges
+from two different splits while a disjoint writer is still outstanding.
+Two identical readers and two independent additive epochs exercise the
+[source and numeric invariants](docs/ownership.md). Its sums are 20 and 82.
 
 ## Build the native compiler and runtime
 
@@ -175,6 +181,10 @@ LLVOS_ARENA_LIMIT_BYTES=32 mpirun -np 2 ./a.out
   produce a `CheckedProgram` with evidence of IR validation and a closed
   abstract lifecycle. The launcher checks global image equality before
   discovering shared domains and rechecks the IR before specialization.
+* [Ownership preservation](LLVOS/Ownership.lean) proves one named owner
+  per live word at every source cut, including erased splits and merges.
+  It matches outstanding loan tickets across erasure and carries the
+  exclusion rule through [CPU placement](LLVOS/Ownership/Placement.lean).
 * [FinSystem exchanges](FinSystem/Protocol.lean) and [protocol projections](LLVOS/Protocol.lean)
   establish matching peer queues, PID coverage, World operation order and
   recovery of the original instructions. Try [two overlapping exchanges](examples/protocol.llo)

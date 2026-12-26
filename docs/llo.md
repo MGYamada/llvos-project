@@ -126,6 +126,13 @@ A borrow can narrow the interval with `from OFFSET count LENGTH` before
 `on PID`. The offset is relative to the given slice. A conflicting
 intersection anywhere rejects the entire borrow.
 
+The [ownership theorem](ownership.md) covers every instruction boundary,
+including adjacent changes to the partition. For example, split `[0,8)`
+at 3 and then split `[3,8)` at relative offset 2. While a task holds
+`[5,8)`, the other two pieces can merge into `[0,5)`. The old names stay
+consumed. [Run this example](../examples/ownership.llo) to see how two
+identical readers can then borrow a range across the old boundary.
+
 ### Cotangent accumulation
 
 The three modes come from [one Lean definition](../CoTangent/Borrow.lean).

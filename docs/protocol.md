@@ -43,6 +43,8 @@ defined worker registers, field membership, matching tickets, live storage,
 range loans, accumulation epoch identities, last-close commit and teardown.
 The source [verifier](../LLVOS/Verify.lean) additionally handles names,
 lexical SSA and the split and merge operations erased from the image.
+The [ownership proof](ownership.md) relates every source prefix to the
+numeric checker and recovers a source prefix at every rank-plan boundary.
 
 Use `LLVOS.compile` for LLO, `Program.check` for constructed IR and
 `CheckedProgram.decode` for an embedded image. All three paths check the
@@ -123,6 +125,9 @@ for reduction.
 | Lean theorem | Property |
 | --- | --- |
 | `CheckedProgram.recheck` | Rechecking the contained program returns the same checked value. |
+| `Ownership.compile_ownership` | Every source prefix has an exact ownership partition, compatible loans and a matching numeric replay. |
+| `Ownership.compile_rank_prefix` | Each projected rank prefix of a compiled and bound program comes from a source cut satisfying the invariant. |
+| `Ownership.Numeric.checked_prefix` | Numeric validation alone gives allocation agreement, bounded loans and exclusion at every numeric cut. |
 | `FinSystem.Exchange.unique_source`, `peer_fifo` | Every receiver has one source. Ordered peer queues agree for arbitrary placements. |
 | `Direct.route_eq`, `endpoints`, `channel_fifo` | Endpoint-based delivery respects the selected short path. Projected rows agree on peers and logical sources. |
 | `Plan.partition`, `unique_pids` | All fibers together contain every logical PID exactly once. |
