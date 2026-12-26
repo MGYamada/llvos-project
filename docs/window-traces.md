@@ -10,8 +10,10 @@ original program and the observed placement.
 Use the [native build](../README.md) with the matching `llvos` compiler on
 your path. Rebuild the executable for image and adapter version 3.
 The Window trace format remains at version 1. The standalone Window
-checker also reads complete captures from adapter version 2. It rejects
-mixed versions. New executables always require the current image version.
+checker also reads complete captures from adapter version 2 with the
+original three-field program and default placement. It rejects mixed
+versions, launch overrides and incomplete event sequences, including
+writes without owner observations. New executables require the current image version.
 
 ```sh
 llvos examples/epochs.llo -o a.out
