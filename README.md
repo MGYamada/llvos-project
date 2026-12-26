@@ -15,6 +15,7 @@ the source file or a directory of generated modules.
 
 Start with the [v0.1.0 design](docs/v0.1.0.md), the
 [release review and remaining work](docs/v0.1.0-release-review.md), the
+[clean build and CI guide](docs/ci.md), the
 [implemented LLO language](docs/llo.md), the
 [checked communication protocol](docs/protocol.md), the
 [exchange and reduction trace guide](docs/protocol-traces.md), the
@@ -213,15 +214,11 @@ LLVOS_ARENA_LIMIT_BYTES=32 mpirun -np 2 ./a.out
   and the full [MPI inventory](docs/mpi-5.0-procedures.csv) are outside this
   prototype. Use trusted input and native dependencies only.
 
-Mathlib is separate from the executable. Build the pinned proofs and review
-the axioms of the main theorems with
-
-```sh
-cd proofs
-lake exe cache get
-lake build
-lake env lean Audit.lean
-```
+Mathlib is separate from the executable. Run the
+[proof job](docs/ci.md#proofs) from a fresh clone with
+`bash scripts/ci.sh proofs`. With the project and proof libraries already
+built, run `python3 -B proofs/check_axioms.py` to require one result per
+[listed declaration](proofs/Audit.lean) and reject unexpected axioms.
 
 The [original concept](concept/) remains available as a historical comparison.
 Its offline compiler emits a directory of modules. The new compiler also

@@ -63,6 +63,21 @@ int MPI_Init_thread(int *argc, char ***argv, int required, int *provided) {
     return rc;
 }
 
+/* Exercise the launcher's collective version check without substituting
+ * a different MPI implementation under an initialized world. */
+int MPI_Get_version(int *major, int *minor) {
+    int rc = PMPI_Get_version(major, minor);
+    if (fault("peer-version")) {
+        active();
+        int rank;
+        require(rc == MPI_SUCCESS && *major == 5 && *minor == 0);
+        require(PMPI_Comm_rank(MPI_COMM_WORLD, &rank) == MPI_SUCCESS);
+        if (rank == 1) *minor = 1;
+        fprintf(logfile, "version %d %d\n", *major, *minor);
+    }
+    return rc;
+}
+
 int MPI_Is_thread_main(int *flag) {
     active();
     int rc = PMPI_Is_thread_main(flag);

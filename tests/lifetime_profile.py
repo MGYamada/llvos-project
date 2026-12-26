@@ -160,7 +160,20 @@ def main(launcher, config, probe):
             check(calls[0].startswith("init 5 0 ") and calls[1:] == [
                 "vote 1 1", f"vote {1-rank} 0", "finalize", "finalized"], calls)
 
-        # Each injected error is confined to a one-process test executable.
+        # A remote veto must reach rank zero even though its own check passes.
+        capture, settings = job("peer-version", "peer-version")
+        out, err = run([launcher, "-np", 2, directory / "shared"], cwd=directory,
+                       env=settings, success=False, expected_exit=2)
+        check(not out and "requires MPI standard 5.0" in err, (out, err))
+        check(not list(capture.glob("*.llvlife")), "capture before version agreement")
+        for rank in range(2):
+            calls = profile(capture, rank)
+            check(calls[0].startswith("init 5 0 ") and calls[1:] == [
+                f"version 5 {rank}", f"vote {1-rank} 0", "finalize", "finalized"], calls)
+        print("MPI 5.0/5.1 disagreement rejected before execution, both ranks finalized once",
+              flush=True)
+
+        # The remaining injected errors use a one-process test executable.
         for mode in ("init-error", "insufficient-thread-level", "lock-error",
                      "finalize-error", "thread"):
             capture, settings = job(mode, mode)
