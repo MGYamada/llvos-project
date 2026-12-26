@@ -365,6 +365,12 @@ private def testLaunch : IO Unit := do
   rejects (emit limited 2 1 #[0,0]) "needs 136"
   rejects (emit limited 2 1) "needs 136"
   let moved ← IO.ofExcept (p.configure (some "2,2,0,2,2") (some "112") (some "shared"))
+  let movedPlan ← IO.ofExcept (Protocol.bind moved 3)
+  ensure (((List.finRange 3).map fun r => (movedPlan.project r).pids) == [[2],[],[0,1,3,4]])
+    "indexed inverse preserves PID order"
+  let defaultPlan ← IO.ofExcept (Protocol.bind limited 3)
+  ensure (((List.finRange 3).map fun r => (defaultPlan.project r).pids) == [[0,3],[1,4],[2]])
+    "host limit preserves cyclic placement"
   let _ ← IO.ofExcept (emit moved 3 2 #[0,1,1])
   rejects (emit moved 3 2 #[0,1,0]) "needs 136"
   let decoded ← IO.ofExcept (CheckedProgram.decode moved.encode)

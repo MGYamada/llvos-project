@@ -69,6 +69,9 @@ placements supply these proofs without enumerating Flat edges. The optional
 `Program.checkLaunch` validates a complete optional [PID table](llo.md#launch-policy).
 The interpreter and `Direct.byPid` consume the same rank lookup. Projection
 derives the root of a sum from the physical location of PID 0.
+Default Flat and ring jobs retain identity and cyclic inverse fibers.
+An explicit table is indexed in one pass. `Placement.buckets_eq` proves
+that each bucket equals the logical node list filtered by rank, in order.
 
 `Plan.project` creates a rank's local PIDs, exchange channels, completion
 sites, reduction roots and logical memory commands. [LLVM lowering](../LLVOS/Specialize.lean)

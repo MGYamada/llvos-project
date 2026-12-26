@@ -265,7 +265,10 @@ def encode (p : CheckedProgram) : String := p.encodeAt imageVersion
 
 /-- The Window records and numeric program schema of adapter 2 are
     unchanged. Old images are supported only for offline Window replay. -/
-def windowImageV2 (p : CheckedProgram) : String := p.encodeAt 2
+def windowImageV2 (p : CheckedProgram) : String :=
+  let legacy := Json.mkObj [("layout", toJson p.program.layout),
+    ("workers", toJson p.program.workers), ("ops", toJson p.program.ops)]
+  (Json.mkObj [("version", toJson 2), ("program", legacy)]).compress
 
 def decode (text : String) : Except String CheckedProgram := do
   let json ← Json.parse text

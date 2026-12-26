@@ -29,6 +29,38 @@ def ofHom (f : Hom S T) [DecidableEq T.Node] : Placement S T where
   mem_fiber x y := by simp [S.nodes.complete]
   nodup _ := List.Pairwise.filter _ S.nodes.nodup
 
+/-- Build all inverse fibers in one pass. Prepending in a right fold
+    preserves the source enumeration, including empty fibers. -/
+def buckets {α : Type} {n : Nat} (rank : α → Fin n) (xs : List α) : Vector (List α) n :=
+  xs.foldr (fun x table =>
+    let i := rank x
+    let prior := table[i.val]
+    table.set i.val (x :: prior)) (.replicate n [])
+
+theorem buckets_eq {α : Type} {n : Nat} (rank : α → Fin n) (xs : List α) (r : Fin n) :
+    (buckets rank xs)[r.val] = xs.filter (fun x => decide (rank x = r)) := by
+  induction xs with
+  | nil => simp [buckets]
+  | cons x xs ih =>
+    unfold buckets at *
+    rw [List.foldr_cons, Vector.getElem_set, List.filter_cons]
+    by_cases h : rank x = r
+    · simp [h, ih]
+    · simp [h, show (rank x).val ≠ r.val from fun e => h (Fin.ext e), ih]
+
+def indexed {n : Nat} (S : FinSystem) (rank : S.Node → Fin n) : Placement S (flat n) :=
+  let table := buckets rank (S.nodes.list ())
+  { toHom := toFlat rank
+    fiber := fun r => table[r.val]
+    mem_fiber := fun x (r : Fin n) => by
+      change x ∈ (buckets rank (S.nodes.list ()))[r.val] ↔ rank x = r
+      rw [buckets_eq]
+      simp [S.nodes.complete]
+    nodup := fun (r : Fin n) => by
+      dsimp only [table]
+      rw [buckets_eq]
+      exact List.Pairwise.filter _ S.nodes.nodup }
+
 theorem nodup_fibers (f : Placement S T) {ys : List T.Node} (h : ys.Nodup) :
     (ys.flatMap f.fiber).Nodup := by
   apply List.pairwise_flatMap.mpr
