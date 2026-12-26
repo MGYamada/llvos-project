@@ -1,0 +1,57 @@
+name: Single-host CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [native, proofs]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    container:
+      image: docker.io/library/debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+      options: --shm-size=512m
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LEAN_NUM_THREADS: 3
+      JOB: ${{ matrix.job }}
+    steps:
+      - name: Install Git and common build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates curl zstd python3 build-essential
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install verified ARM64 toolchains
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bash scripts/arm64-tools.sh fetch build/downloads "$JOB"
+          bash scripts/arm64-tools.sh install build/downloads "$JOB"
+          echo /opt/lean/bin >> "$GITHUB_PATH"
+      - name: Build MPICH and install a second MPI for the refusal test
+        if: matrix.job == 'native'
+        run: |
+          apt-get install -y --no-install-recommends cmake pkg-config libxml2-dev \
+            libncurses-dev libffi-dev libedit-dev libz3-dev zlib1g-dev libzstd-dev \
+            libc++abi1-19 libopenmpi-dev openmpi-bin
+          bash scripts/build-mpich.sh > build/mpich.log 2>&1 || { tail -100 build/mpich.log; exit 1; }
+      - name: Check the selected revision
+        env:
+          LLVM_CONFIG: /opt/llvm/bin/llvm-config
+          LLVOS_STATIC_LLVM: "ON"
+          INCOMPATIBLE_MPICC: /usr/bin/mpicc.openmpi
+          FI_PROVIDER: tcp
+          FI_TCP_IFACE: eth0
+          MPIR_CVAR_CH4_CMA_ENABLE: "0"
+        run: bash scripts/ci.sh "$JOB"

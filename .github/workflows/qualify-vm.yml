@@ -1,0 +1,20 @@
+name: Qualify two virtual hosts
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    # Public checkouts run scripts/ci.sh vm locally. Keep private runners off PRs.
+    if: github.event.repository.private && github.ref == 'refs/heads/main'
+    environment: vm-qualification
+    runs-on: [self-hosted, macOS, ARM64, llvos-vm]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Run and replay privately on the dedicated runner
+        run: bash scripts/ci.sh vm

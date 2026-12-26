@@ -13,14 +13,17 @@ if lean --features | grep -q LLVM; then
 else
     echo 'Worker: Lean -> C -> LLVM'
     lean -c "$out/Worker.c" Worker.lean
-    "$bin/clang" -I"$(lean --print-prefix)/include" -O2 -emit-llvm -c \
-        "$out/Worker.c" -o "$out/Worker.bc"
+    leanc -O2 -emit-llvm -c "$out/Worker.c" -o "$out/Worker.bc"
 fi
 # Discard Lean initialization and boxing code. Only square runs in the JIT.
 "$bin/llvm-extract" --func=square -S "$out/Worker.bc" -o "$out/square.ll"
 sed -n '/^target /p' "$out/square.ll" > "$out/target.ll"
+link_mode=
+if [[ ${LLVOS_STATIC_LLVM:-OFF} == ON ]]; then link_mode=--link-static; fi
+flags=$("$config" $link_mode --ldflags --libs orcjit native irreader --system-libs)
+read -r -a libs <<< "${flags//$'\n'/ }"
 mpicxx -std=c++17 -Wall -Wextra -I"$("$config" --includedir)" RankJIT.cpp \
-    -o "$out/rank-jit" $("$config" --ldflags --libs orcjit native irreader --system-libs)
+    -o "$out/rank-jit" "${libs[@]}"
 
 for n in 1 2 3; do
     dir="$out/n$n"

@@ -2,9 +2,9 @@
  * PMPI independently of the adapter's ticket, PID and field metadata. */
 #include <mpi.h>
 #include <inttypes.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "probe_file.h"
 
 static FILE *logfile;
 static int rank, swap_values, change_sum, reductions;
@@ -20,10 +20,8 @@ int MPI_Init_thread(int *argc, char ***argv, int required, int *provided) {
     int rc = PMPI_Init_thread(argc, argv, required, provided);
     if (rc != MPI_SUCCESS) return rc;
     PMPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    const char *dir = getenv("LLVOS_PROTOCOL_TRACE");
-    char path[4096];
-    if (!dir || snprintf(path, sizeof path, "%s/rank-%d.pmpi", dir, rank) >= (int)sizeof path ||
-        !(logfile = fopen(path, "wx"))) PMPI_Abort(MPI_COMM_WORLD, 1);
+    logfile = open_profile(getenv("LLVOS_PROTOCOL_TRACE"), rank);
+    if (!logfile) PMPI_Abort(MPI_COMM_WORLD, 1);
     const char *mode = getenv("LLVOS_TEST_PROTOCOL");
     swap_values = mode && strcmp(mode, "swap") == 0;
     change_sum = mode && strcmp(mode, "sum") == 0;

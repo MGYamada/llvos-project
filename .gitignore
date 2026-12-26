@@ -18,6 +18,11 @@ a.out
 *.llvproto
 *.llvlife
 *.llvhost
+*.pmpi
+
+# Python test drivers
+__pycache__/
+*.py[cod]
 
 # macOS
 .DS_Store

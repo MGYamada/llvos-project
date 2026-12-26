@@ -10,6 +10,10 @@ update and a reduction. The expected printed values are **154 and 132**.
 
 ## Build and replay
 
+For a fresh, revision-bound qualification, follow the
+[private VM job](ci.md#private-vm-qualification). The standalone driver
+below also works during development.
+
 The opt-in [driver](../scripts/test-apple-mpi.sh) uses the Apple `container`
 CLI on an Apple Silicon Mac. The tested configuration used version 1.6.1,
 Lean 4.36.0, Python 3.9 or later and two Debian trixie ARM64 guests. Allow

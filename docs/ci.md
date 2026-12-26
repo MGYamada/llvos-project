@@ -1,0 +1,102 @@
+# Reproducing the release checks
+
+[Single-host CI](../.github/workflows/ci.yml) runs on pushes, pull requests
+and manual dispatch. The two jobs use independent checkouts on
+[GitHub-hosted ARM64 runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+with a Debian trixie image pinned by digest. Neither job uses the Apple
+container service. [Checkout](https://github.com/actions/checkout/commit/de0fac2e4500dabe0009e67214ff5f5447ce83dd)
+is pinned by commit and leaves no repository credential for the build.
+
+Each [job driver](../scripts/ci.sh) checks `HEAD` against `GITHUB_SHA` when set,
+prints the full revision and writes `build/ci/revision.txt`. It rejects a dirty
+checkout, tracked files matching the project ignore rules, existing project
+builds and disagreement between the three Lean toolchain files. It checks
+the source tree again after the tests. Use **one fresh clone per job**.
+A local clone includes committed changes only.
+
+## Native
+
+Use Lean 4.36.0, CMake 3.24 or newer, Python 3.9 or newer, LLVM 23.1.7 and
+a C++17 compiler. The [ARM64 installer](../scripts/arm64-tools.sh) checks SHA-256
+for the Lean and LLVM releases. CI builds [MPICH 5.0.3](../scripts/build-mpich.sh)
+from a verified archive and also installs Debian Open MPI. To reuse installed
+dependencies locally, run from the repository root. The paths below assume
+the project MPICH build and Homebrew LLVM and Open MPI on Apple Silicon.
+
+```sh
+src=$PWD
+dest=$(mktemp -d)
+git clone --no-local "$src" "$dest/native"
+cd "$dest/native"
+MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
+  LLVM_CONFIG=/opt/homebrew/opt/llvm/bin/llvm-config FI_PROVIDER=tcp \
+  bash scripts/ci.sh native
+```
+
+* `lake build` and `lake test` run before the CMake build.
+* `INCOMPATIBLE_MPICC` must report a different MPI **standard** version.
+  Only the project's exact-version diagnostic counts as a successful
+  rejection. Missing headers and unrelated CMake errors fail the job.
+* The positive build uses `mpicc`, `mpicxx` and `mpiexec` from `MPI_ROOT`,
+  defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
+  both the launcher and the [concept regression](../concept/test.sh).
+* [CTest](../CMakeLists.txt) must run all six suites. The driver checks
+  `build/ci/ctest.xml` for missing or skipped tests. The
+  [lifetime probe](../tests/lifetime_probe.c) changes just rank 1's
+  `MPI_Get_version` reply to 5.1 in a two-rank MPI 5.0 job.
+  The [test](../tests/lifetime_profile.py) requires a collective veto,
+  exit 2, empty program output, no lifetime trace and one successful
+  `MPI_Finalize` per rank. The interposer is linked only into test binaries.
+* `bash concept/test.sh` links and runs the original JIT example at 1, 2
+  and 3 ranks. If Lean lacks LLVM output, `leanc` emits the worker bitcode
+  from Lean-generated C.
+
+## Proofs
+
+```sh
+dest=$(mktemp -d)
+git clone --no-local . "$dest/proofs"
+cd "$dest/proofs"
+bash scripts/ci.sh proofs
+```
+
+The job builds `LLVOS` itself. It uses the
+[pinned Mathlib project](../proofs/lake-manifest.json), requests the cache
+for the imports in [FinSystemProofs](../proofs/FinSystemProofs.lean) and runs
+`lake build` in `proofs/`. The first run needs network access for dependencies.
+
+[The audit](../proofs/check_axioms.py) runs Lean with JSON diagnostics and
+warnings as errors. Keep one fully qualified `#print axioms` declaration
+per line in [Audit.lean](../proofs/Audit.lean). Each command must receive
+exactly one matching report at its source line, in any output order.
+The only allowed axioms are `propext`, `Classical.choice` and `Quot.sound`.
+The check covers the explicit list. Add new release theorems to that list.
+Run `python3 -B proofs/test_check_axioms.py` to test the rejection cases
+without downloading Mathlib.
+
+## Private VM qualification
+
+Use a trusted Apple Silicon Mac with the [two-guest prerequisites](multihost.md#build-and-replay)
+and a running Apple container service. From a fresh clone, run
+`bash scripts/ci.sh vm`. The job runs the Linux tests, captures cross-host
+MPI executions and replays them offline. The printed run name contains
+the full revision and a timestamp or workflow run ID and attempt.
+
+`LLVOS_VM_ROOT` defaults to `$HOME/.local/state/llvos/qualification`.
+Choose an absolute path outside the checkout on persistent private storage.
+For run `NAME`, keep `records/NAME/`, `builds/NAME/` and `runs/NAME/` together.
+They contain the revision, private logs, a compressed capture and SHA-256,
+guest build records, binary hashes, placement, rank files and replay
+results. The probes create owner-only files. The job checks the permissions
+of each rank file after copying it from a guest, before archiving the run.
+Failed attempts retain their diagnostic logs. No raw capture or
+guest log is uploaded. Recheck a retained run with `lake build llvos` and
+`python3 -B tests/multihost.py --replay "$LLVOS_VM_ROOT/runs/NAME"`.
+
+The separate [manual workflow](../.github/workflows/qualify-vm.yml) is for
+a trusted **private** mirror on `main`. Use a dedicated `llvos-vm` runner and
+restrict access to the `vm-qualification` environment. Keep self-hosted
+runners off the public repository, following
+[GitHub's runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
+A successful single-host check or an offline replay of an earlier capture
+cannot qualify a newer candidate for [R6](v0.1.0-release-review.md#r6-qualify-the-release-candidate).

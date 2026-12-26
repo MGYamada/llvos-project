@@ -3,9 +3,9 @@
 #include <mpi.h>
 #include <inttypes.h>
 #include <pthread.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "probe_file.h"
 
 static FILE *logfile;
 static pthread_t owner;
@@ -27,10 +27,7 @@ static void active(void) {
 }
 
 static void open_log(int rank) {
-    char path[4096];
-    const char *dir = getenv("LLVOS_TEST_PROFILE");
-    require(dir && snprintf(path, sizeof path, "%s/rank-%d.pmpi", dir, rank) < (int)sizeof path);
-    logfile = fopen(path, "wx");
+    logfile = open_profile(getenv("LLVOS_TEST_PROFILE"), rank);
     require(logfile != NULL);
     setbuf(logfile, NULL);
 }
@@ -60,6 +57,21 @@ int MPI_Init_thread(int *argc, char ***argv, int required, int *provided) {
                 *provided == MPI_THREAD_MULTIPLE ? 3 : 0;
     fprintf(logfile, "init %d %d %d\n", major, minor, level);
     if (fault("insufficient-thread-level")) *provided = MPI_THREAD_SINGLE;
+    return rc;
+}
+
+/* Exercise the launcher's collective version check without substituting
+ * a different MPI implementation under an initialized world. */
+int MPI_Get_version(int *major, int *minor) {
+    int rc = PMPI_Get_version(major, minor);
+    if (fault("peer-version")) {
+        active();
+        int rank;
+        require(rc == MPI_SUCCESS && *major == 5 && *minor == 0);
+        require(PMPI_Comm_rank(MPI_COMM_WORLD, &rank) == MPI_SUCCESS);
+        if (rank == 1) *minor = 1;
+        fprintf(logfile, "version %d %d\n", *major, *minor);
+    }
     return rc;
 }
 
