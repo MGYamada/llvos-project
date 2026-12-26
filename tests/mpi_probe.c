@@ -2,8 +2,8 @@
  * interface without using the runtime's event writer or LLVM descriptors. */
 #include <mpi.h>
 #include <inttypes.h>
-#include <stdio.h>
 #include <stdlib.h>
+#include "probe_file.h"
 
 static FILE *logfile;
 static int swap_partials;
@@ -13,10 +13,8 @@ int MPI_Init_thread(int *argc, char ***argv, int required, int *provided) {
     if (rc != MPI_SUCCESS) return rc;
     int rank;
     PMPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    const char *dir = getenv("LLVOS_WINDOW_TRACE");
-    char path[4096];
-    if (!dir || snprintf(path, sizeof path, "%s/rank-%d.pmpi", dir, rank) >= (int)sizeof path ||
-            !(logfile = fopen(path, "wx"))) PMPI_Abort(MPI_COMM_WORLD, 1);
+    logfile = open_profile(getenv("LLVOS_WINDOW_TRACE"), rank);
+    if (!logfile) PMPI_Abort(MPI_COMM_WORLD, 1);
     swap_partials = getenv("LLVOS_TEST_SWAP") != NULL;
     return rc;
 }

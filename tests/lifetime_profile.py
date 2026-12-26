@@ -167,6 +167,8 @@ def main(launcher, config, probe):
         check(not out and "requires MPI standard 5.0" in err, (out, err))
         check(not list(capture.glob("*.llvlife")), "capture before version agreement")
         for rank in range(2):
+            check((capture / f"rank-{rank}.pmpi").stat().st_mode & 0o077 == 0,
+                  "non-private PMPI capture")
             calls = profile(capture, rank)
             check(calls[0].startswith("init 5 0 ") and calls[1:] == [
                 f"version 5 {rank}", f"vote {1-rank} 0", "finalize", "finalized"], calls)

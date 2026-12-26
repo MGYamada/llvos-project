@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Opt-in CPU qualification with two fresh Linux/arm64 kernels on one Mac.
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")/.."
 name="${1:-run-$(date -u +%Y%m%d-%H%M%S)}"
 root="${LLVOS_VM_ROOT:-$PWD/build/multihost}"
@@ -82,6 +83,7 @@ ctest --test-dir build/native -V
 GUEST
 tail -5 "$setup/build.log"
 container cp "$a:/tmp/mpi.tar.gz" "$setup/mpi.tar.gz"
+chmod 600 "$setup/mpi.tar.gz"
 container cp "$setup/mpi.tar.gz" "$b:/tmp/mpi.tar.gz"
 run_setup "$b" "$setup/worker.sh" >"$setup/worker.log" 2>&1 <<'GUEST'
 export DEBIAN_FRONTEND=noninteractive

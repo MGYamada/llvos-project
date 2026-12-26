@@ -87,7 +87,9 @@ Choose an absolute path outside the checkout on persistent private storage.
 For run `NAME`, keep `records/NAME/`, `builds/NAME/` and `runs/NAME/` together.
 They contain the revision, private logs, a compressed capture and SHA-256,
 guest build records, binary hashes, placement, rank files and replay
-results. Failed attempts retain their diagnostic logs. No raw capture or
+results. The probes create owner-only files. The job checks the permissions
+of each rank file after copying it from a guest, before archiving the run.
+Failed attempts retain their diagnostic logs. No raw capture or
 guest log is uploaded. Recheck a retained run with `lake build llvos` and
 `python3 -B tests/multihost.py --replay "$LLVOS_VM_ROOT/runs/NAME"`.
 

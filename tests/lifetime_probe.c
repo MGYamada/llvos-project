@@ -3,9 +3,9 @@
 #include <mpi.h>
 #include <inttypes.h>
 #include <pthread.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "probe_file.h"
 
 static FILE *logfile;
 static pthread_t owner;
@@ -27,10 +27,7 @@ static void active(void) {
 }
 
 static void open_log(int rank) {
-    char path[4096];
-    const char *dir = getenv("LLVOS_TEST_PROFILE");
-    require(dir && snprintf(path, sizeof path, "%s/rank-%d.pmpi", dir, rank) < (int)sizeof path);
-    logfile = fopen(path, "wx");
+    logfile = open_profile(getenv("LLVOS_TEST_PROFILE"), rank);
     require(logfile != NULL);
     setbuf(logfile, NULL);
 }

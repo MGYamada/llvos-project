@@ -295,6 +295,9 @@ class Campaign:
             actual = execute(guest.name, "ls", "-A1", target)
             check(set(actual.splitlines()) == expected, (actual, expected))
             run(["container", "cp", f"{guest.name}:{target}/.", capture], limit=self.limit)
+            for filename in expected:
+                check((capture / filename).stat().st_mode & 0o077 == 0,
+                      f"non-private capture {label}/{filename}")
         self.verify(job)
         self.save()
 
