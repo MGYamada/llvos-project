@@ -62,7 +62,7 @@ def main(launcher, config, probe):
             capture.mkdir()
             job = dict(env, LLVOS_PROTOCOL_TRACE=str(capture), LLVOS_TEST_PROTOCOL=mode)
             reference, _ = run([compiler, "--run-ref", source, n])
-            check(rows(reference) == ["rank=0 pid=0 site=4 result=21"], reference)
+            check(rows(reference) == {(0, 0): [(4, 21)]}, reference)
             out, _ = run([launcher, "-np", n, exe], cwd=directory, env=job)
             check(rows(out) == rows(reference), f"output changed\n{out}\n{reference}")
             report, error = run([compiler, "--check-protocol-trace", source, n, capture],

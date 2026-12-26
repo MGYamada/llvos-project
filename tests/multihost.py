@@ -319,7 +319,8 @@ class Campaign:
         if job["plain"]:
             baseline = label.removesuffix("-plain")
             traced = next(x for x in self.report["jobs"] if x["label"] == baseline)
-            check(rows(out) == rows(traced["stdout"]) and rows(err) == rows(traced["stderr"]), job)
+            check(rows(out) == rows(traced["stdout"]) and
+                  Counter(err.splitlines()) == Counter(traced["stderr"].splitlines()), job)
             check(not list(capture.glob("*.llv*")), label)
             for r in range(n):
                 check(lines(self.out / baseline, r, "pmpi") == lines(capture, r, "pmpi"), (label, r))

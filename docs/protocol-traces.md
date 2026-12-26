@@ -159,7 +159,10 @@ values, wraparound, reversed waits, idle ranks and unprinted results.
 
 ## Independent runtime checks and limits
 
-Run `ctest --test-dir build/native --output-on-failure`. The
+Run `ctest --test-dir build/native --output-on-failure`. The tests also
+compare [ordered stdout streams](llo.md#syntax-and-identity), including
+repeated prints and waits that print and discard. A trace alone cannot
+establish the order in which the program printed its fields. The
 [PMPI test](../tests/protocol_profile.py) links a
 [test-only probe](../tests/protocol_probe.c) into a separate executable.
 It compares World peers, tags, counts, receive request ordinals, status

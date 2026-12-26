@@ -85,7 +85,7 @@ private def parseFile (path : String) : IO CheckedProgram := do
 
 private def testCompiler : IO Unit := do
   for file in ["concept/squares.llo", "examples/hello.llo", "examples/reduce.llo",
-               "examples/ring.llo", "examples/stencil.llo", "examples/memory.llo",
+               "examples/ring.llo", "examples/stencil.llo", "examples/memory.llo", "examples/split.llo",
                "examples/shared.llo", "examples/multihost.llo"] do
     let p ← parseFile file
     let q ← IO.ofExcept (CheckedProgram.decode p.encode)
@@ -101,6 +101,7 @@ private def testCompiler : IO Unit := do
       let output ← IO.ofExcept (Reference.run q n)
       let values := output.map (·.result)
       if file == "examples/memory.llo" then ensure (values == #[8,14,72]) "memory checksums"
+      if file == "examples/split.llo" then ensure (values == #[8,14,94]) "crossing put and two loans"
       if file == "examples/shared.llo" then ensure (values == #[154]) "shared writes"
       if file == "examples/multihost.llo" then
         ensure (values == #[154,132]) "mixed mapping, exchanges and additive commit"
@@ -118,6 +119,9 @@ private def testCompiler : IO Unit := do
   ensure ((bigPlan (0 : Fin 2)).peakArenaBytes == 8589934592) "64-bit arena planning"
   let bad ← IO.FS.readFile "tests/invalid/window-before-wait.llo"
   rejects (compile bad) "Use 'wait %a' first"
+  let split ← IO.FS.readFile "examples/split.llo"
+  rejects (compile (split.replace "wait %a" "")) "conflicts with %a"
+  rejects (compile ((split.replace "wait %b" "").replace "wait %a" "wait %b")) "conflicts with %a"
   rejects (compile (memory.replace "wait %a" "")) "conflicts with %a"
   rejects (compile (memory.replace "close %first" "")) "close %first"
   rejects (compile (memory.replace "wait %a" "wait %a\n  wait %a")) "no pending operation"

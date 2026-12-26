@@ -37,8 +37,39 @@ def check(condition, why):
         raise AssertionError(why)
 
 
+RECORD = re.compile(r"rank=(0|[1-9][0-9]*) pid=(0|[1-9][0-9]*) "
+                    r"site=(0|[1-9][0-9]*) result=(0|[1-9][0-9]*)")
+
+
 def rows(text):
-    return sorted(line.strip() for line in text.splitlines() if line.strip())
+    """Each logical process has an ordered stream. Launcher interleaving is free."""
+    streams = {}
+    for line in text.splitlines():
+        match = RECORD.fullmatch(line)
+        check(match, f"malformed LLVOS output: {line!r}")
+        rank, pid, site, value = map(int, match.groups())
+        check(value < 2**64, f"result outside unsigned i64: {line}")
+        streams.setdefault((rank, pid), []).append((site, value))
+    return streams
+
+
+def check_streams():
+    a = "rank=1 pid=1 site=4 result=8\n"
+    b = "rank=1 pid=1 site=6 result=14\n"
+    c = "rank=0 pid=0 site=11 result=94\n"
+    d = "rank=1 pid=3 site=0 result=2\n"
+    expected = rows(a + b + c + d)
+    check(rows(c + a + d + b) == expected, "interleaved streams")
+    check(rows(a + a)[1, 1] == [(4, 8), (4, 8)], "repeated prints")
+    for changed in (b + a + c + d, a + b + b + c + d, a + c + d):
+        check(rows(changed) != expected, "damaged PID stream was accepted")
+    for bad in (a + "\n", a + "trailing text", a.replace("1 ", "01 "),
+                b.replace("14", "18446744073709551616")):
+        try:
+            rows(bad)
+        except AssertionError:
+            continue
+        raise AssertionError(f"malformed output was accepted: {bad!r}")
 
 
 def check_protocol(compiler, src, n, env):
@@ -347,6 +378,7 @@ def check_trace_rejection(compiler, directory, traces):
 
 
 def main():
+    check_streams()
     parser = argparse.ArgumentParser()
     parser.add_argument("--mpiexec", type=Path, required=True)
     parser.add_argument("--llvos", type=Path, default=ROOT / ".lake/build/bin/llvos")
@@ -399,7 +431,8 @@ def main():
                 run([assembler, module, "-o", os.devnull])
                 module.unlink()
                 record = "borrow.window" in source or label == "hello"
-                flow = "iexchange" in source or "reduce.add" in source or "spawn" in source
+                flow = ("iexchange" in source or "reduce.add" in source or "spawn" in source
+                        or label.startswith("split-"))
                 capture = traces / f"{label}-{n}"
                 capture.mkdir()
                 job = dict(mpi_env, LLVOS_LIFETIME_TRACE=str(capture))
@@ -411,6 +444,13 @@ def main():
                     job["LLVOS_PROTOCOL_TRACE"] = str(capture)
                 out, log = run([launcher, "-np", n, exe], cwd=empty, env=job)
                 check(rows(out) == rows(baseline), f"{label}/{n}\n{out}\n!=\n{baseline}\n{log}")
+                if label.startswith("split-"):
+                    check(rows(out) == {(1 % n, 1): [(4, 8), (6, 14)], (0, 0): [(11, 94)]}, out)
+                    if n == 3:
+                        check("rank=2 arena=0 elements=0" in log, log)
+                if label == "prints":
+                    check(rows(out) == {(pid % n, pid): [(0, pid), (1, 5), (0, pid)]
+                                        for pid in range(3)}, out)
                 check("LLVOS MPI 5.0" in log, f"version check missing: {log}")
                 report, _ = run([compiler, "--check-lifetime-trace", src, n, capture], env=env)
                 result = re.fullmatch(
@@ -610,6 +650,40 @@ define llo @boot() {
         program("order-a", order_a, [2], [2, 20])
         program("order-b", order_b, [2], [20, 2])
         program("memory", memory, [1, 2, 3], [8, 14, 72], ["rma", "local", "messages"], 8)
+        # A wait without a destination prints and releases its result. A
+        # stored field may be printed twice, including after another wait.
+        program("prints", """system @clients = ring 3
+define llo @boot() {
+  %a = spawn @identity(i64 %pid) on all
+  %x = wait %a
+  print i64 %x
+  %b = spawn @identity(i64 5) on all
+  wait %b
+  print i64 %x
+  release %x
+  ret void
+}
+""", [1, 2, 4])
+        split = read("examples/split.llo")
+        before = split.replace("  wait %a\n", "")
+        wrong = split.replace("  wait %b\n", "").replace("  wait %a\n", "  wait %b\n")
+        for label, source in (("early", before), ("wrong", wrong)):
+            bad = directory / f"{label}.llo"
+            bad.write_text(source)
+            _, error = run([compiler, "--check", bad], env=env, success=False)
+            check("wait %a" in error, error)
+        for route in ("rma", "messages", "shared"):
+            forced, edits = re.subn(r"(borrow\.window (?:read|write) [^\n]+ on [01])\n",
+                                    rf"\1 via {route}\n", split)
+            check(edits == 4, "expected three reads and one write")
+            if route == "shared":
+                forced = forced.replace("alloc i64", "alloc.shared i64")
+            for order in ("forward", "reverse"):
+                source = forced if order == "forward" else forced.replace(
+                    "  close %updates\n  close %extra", "  close %extra\n  close %updates")
+                check((source == forced) == (order == "forward"), order)
+                program(f"split-{route}-{order}", source, [1, 2, 3], [8, 14, 94],
+                        [route, "local", "messages"], 8)
         # Non-sibling merge, identical reads and a deferred additive return.
         program("ownership", read("examples/ownership.llo"), [1, 2, 3, 7], {6: 20, 12: 82})
         program("shared", shared, [1, 2, 3], [154], ["shared", "local"], 17)
