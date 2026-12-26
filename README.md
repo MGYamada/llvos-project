@@ -6,7 +6,11 @@ CPUs.** A program owns logical regions and lends ranges to tasks and windows.
 FinSystem places the logical processes and shards on the MPI ranks available
 at launch.
 
-The current prototype compiles one `.llo` file into one native executable.
+The [v0.1.0 candidate](docs/v0.1.0-candidate.md) is an experimental
+**source build**. [Qualification results](https://github.com/MGYamada/llvos-project/issues/5)
+identify the tested commit. The version banner alone cannot identify a build.
+
+LLVOS compiles one `.llo` file into one native executable.
 The launcher reads the world size and rank from MPI, calls the embedded Lean
 specializer and JITs one local module with LLVM ORC. Compute nodes need
 compatible MPI and system libraries, plus LLVM for shared builds.
@@ -14,7 +18,7 @@ They do not need the Lean compiler,
 the source file or a directory of generated modules.
 
 Start with the [v0.1.0 design](docs/v0.1.0.md), the
-[release review and remaining work](docs/v0.1.0-release-review.md), the
+[release review](docs/v0.1.0-release-review.md), the
 [clean build and CI guide](docs/ci.md), the
 [implemented LLO language](docs/llo.md), the
 [ownership preservation proof](docs/ownership.md), the
@@ -34,6 +38,7 @@ selects Lean 4.36.0. The root project has no external Lean packages.
 lake build
 lake test
 export PATH="$PWD/.lake/build/bin:$PATH"
+llvos --version
 llvos --check examples/memory.llo
 llvos --run-ref examples/memory.llo 2
 llvos --emit-protocol examples/protocol.llo 2 0

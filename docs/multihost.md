@@ -61,8 +61,10 @@ and the Hydra proxy on both guests before use.
 two local `container exec` calls for its proxies. No SSH daemon or key is
 required. Each guest has its own kernel, root disk, virtual interface and
 shared-memory domain. The builder alone mounts the toolchain cache read-only.
-The runner copies the executable to the other guest before launch and
-retrieves the rank files after all proxies exit. There is no shared
+The runner copies the executable to the other guest before launch.
+Ranks start in a dedicated empty directory on each guest. The driver
+checks it is still empty and retrieves rank files after the proxies exit.
+There is no shared
 application filesystem. The launcher and each proxy have a 60-second limit.
 
 Both guests use `FI_PROVIDER=tcp` and `FI_TCP_IFACE=eth0`. A large
@@ -116,8 +118,9 @@ runtime reads `/proc/sys/kernel/random/boot_id` on Linux or
 
 * [Placement](../LLVOS/Host/Placement.lean) requires MPI names, OS names
   and boot IDs to induce the same partition. A shared domain may subdivide
-  a kernel. A domain spanning two kernels is invalid. Programs without
-  `alloc.shared` keep an empty domain array. The test also reads each
+  a kernel. A domain spanning two kernels is invalid. `alloc.shared` or
+  a host byte limit requires domain discovery. Other jobs keep an empty
+  domain array. The test also reads each
   guest's boot ID independently and checks which files originated there.
 * The rank-to-host placement is a `FinSystem.Placement`. Its composition
   with the program placement visits every logical PID once, even when a
@@ -153,7 +156,32 @@ enabled family must contain exactly one matching header per rank, with no
 user events or success marker. Failures before image agreement and fatal
 MPI failures do not produce a certified rejection.
 
+## Candidate campaign
+
+[Suite 2](../tests/multihost.py) retains the original 62 jobs and adds
+11 CPU runs on two kernels. The same grid executable runs on 1+1 and
+2+1 ranks. The number of cross-host sends falls from 14 to 4 as column
+neighbors move together. Wrapping the two rows on 1+1 ranks gives 20 sends.
+A separate program moves the reduction root to rank 2, leaves rank 1 idle
+and checks a 40-byte host budget for ordinary memory.
+
+The [split workload](../examples/split.llo) exercises both additive close
+orders and message fallback with RMA disabled. For the 17-word shared
+region, the largest host holds 80 bytes at 1+1 ranks and 112 bytes at
+2+1. The same binary must pass at each exact limit and fail collectively
+one byte below it. All ranks must finalize in both cases.
+
+The report records each launch policy. Offline checking reconstructs the
+policy from the suite and requires it to match the report. For an individual
+replay, supply the same [launch policy](llo.md#launch-policy) to the CLI.
+Suite 1 remains available for offline replay. The
+[qualification record](https://github.com/MGYamada/llvos-project/issues/5)
+ties the latest measurements to a commit.
+
 ## Measured CPU results
+
+The following numbers describe the original suite and its earlier
+executables. The candidate checksums are recorded separately.
 
 On 2026-12-26, two Linux 6.18.35 aarch64 guests ran the same binary
 across all six layouts below. The first 62-job campaign and its clean
@@ -203,7 +231,7 @@ Their 106 ranks completed 304 nonblocking request slots. Including the
 The independent PMPI comparisons matched 634 records in seven jobs.
 The records include data and statuses as well as calls.
 
-The suite uses 22 executables in 62 jobs. It includes an empty arena,
+The original suite used 22 executables in 62 jobs. It includes an empty arena,
 more ranks than contributors, reversed additive close order and a
 65,537-word slice crossing the 65,536-word transfer limit. Forced shared
 access works within one domain. Both guests reject a forced cross-domain

@@ -476,6 +476,7 @@ class Campaign:
             self.job("window-probe", (1, 2), "window", fault=fault)
         for fault in (None, "swap", "sum"):
             self.job("protocol-probe", (1, 1), "protocol", fault=fault)
+        # A missing suite number identifies the original 62-job recordings.
         if self.report.get("suite", 1) == SUITE:
             for slots in ((1, 1), (2, 1)):
                 self.job("grid", slots)

@@ -63,7 +63,8 @@ native() {
         -DMPI_C_COMPILER="$mpi/bin/mpicc" -DMPIEXEC_EXECUTABLE="$mpi/bin/mpiexec"
     cmake --build build/native --parallel "${JOBS:-4}"
     ctest --test-dir build/native -V --no-tests=error --output-junit "$PWD/build/ci/ctest.xml"
-    python3 -B scripts/check-ctest.py build/ci/ctest.xml
+    python3 -B scripts/check_ctest.py build/ci/ctest.xml
+    python3 -B scripts/test_qualification.py
     bash concept/test.sh
 }
 
@@ -105,6 +106,7 @@ vm() {
         python3 -B tests/multihost.py --replay "$root/runs/$name"
         COPYFILE_DISABLE=1 tar -czf "$record/capture.tar.gz" -C "$root/runs" "$name"
         (cd "$record" && shasum -a 256 capture.tar.gz > capture.tar.gz.sha256)
+        python3 -B scripts/verify_vm.py "$root" "$name" >"$record/summary.json"
     } >"$record/qualification.log" 2>&1
 }
 

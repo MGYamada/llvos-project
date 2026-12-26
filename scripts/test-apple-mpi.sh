@@ -80,7 +80,7 @@ cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release -DLLVOS_STATIC_LLVM=ON \
 cmake --build build/native -j 4
 export FI_PROVIDER=tcp FI_TCP_IFACE=eth0 MPIR_CVAR_CH4_CMA_ENABLE=0
 ctest --test-dir build/native -V --no-tests=error --output-junit /tmp/ctest.xml
-python3 -B scripts/check-ctest.py /tmp/ctest.xml
+python3 -B scripts/check_ctest.py /tmp/ctest.xml
 GUEST
 tail -5 "$setup/build.log"
 container cp "$a:/tmp/ctest.xml" "$setup/ctest.xml"
