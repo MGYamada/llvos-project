@@ -119,7 +119,7 @@ structure Run (p : CheckedProgram) (n : Nat) extends RankTrace.Family n where
 
 def readRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO (Run p n) := do
   let family ← RankTrace.readFamily p n .protocol directory
-  IO.ofExcept (RankTrace.checkDomains p.program.usesShared n family.domains)
+  IO.ofExcept (RankTrace.checkDomains p.program.needsDomains n family.domains)
   return ⟨family, ← IO.ofExcept (certify p family.events)⟩
 
 def verifyDirectory (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO String := do

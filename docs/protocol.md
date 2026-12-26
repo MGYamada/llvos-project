@@ -66,6 +66,9 @@ through a placement into `flat n`. A `Direct` placement carries an injective
 PID numbering and evidence that each path has at most one edge. Built-in
 placements supply these proofs without enumerating Flat edges. The optional
 `Direct.check` tests supplied placements and rejects relay routes.
+`Program.checkLaunch` validates a complete optional [PID table](llo.md#launch-policy).
+The interpreter and `Direct.byPid` consume the same rank lookup. Projection
+derives the root of a sum from the physical location of PID 0.
 
 `Plan.project` creates a rank's local PIDs, exchange channels, completion
 sites, reduction roots and logical memory commands. [LLVM lowering](../LLVOS/Specialize.lean)
@@ -103,7 +106,7 @@ Every rank using this [launcher](../native/Launch.cpp) first agrees on MPI
 5.0 and the required thread support. Before any image-dependent communicator
 split, rank 0 broadcasts an adapter revision, shared-storage and capture
 flags, the image length and the global image in bounded chunks. Each rank compares all
-bytes against its own embedded image. A mismatch causes coordinated exit
+bytes against its own image after applying the launch policy. A mismatch causes coordinated exit
 with status 2 before user code. Ranks still check readiness after local ORC
 preparation. All participants must speak the same startup protocol.
 Image and adapter revision 3 carry the absolute numeric instruction

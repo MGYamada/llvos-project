@@ -247,6 +247,14 @@ namespace CheckedProgram
 
 open Lean
 
+/-- Launch options are agreed at MPI startup and recorded in the canonical
+    trace image. Compiling a source file leaves these options unbound. -/
+def configure (p : CheckedProgram) (placement hostLimit disabled : Option String) :
+    Except String CheckedProgram := do
+  let policy ← Launch.parse placement hostLimit disabled
+  if policy == {} then return p
+  ({ p.program with launch? := some policy } : Program).check
+
 /-- Bump on changes to the embedded program or native adapter ABI. -/
 def imageVersion : Nat := 3
 

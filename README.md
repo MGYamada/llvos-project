@@ -167,6 +167,20 @@ LLVOS_ARENA_LIMIT_BYTES=32 mpirun -np 1 ./a.out
 LLVOS_ARENA_LIMIT_BYTES=32 mpirun -np 2 ./a.out
 ```
 
+To change placement without relinking, use the [launch policy](docs/llo.md#launch-policy).
+This example puts PID 0 on rank 2 and leaves rank 1 idle. Both reductions
+still include all three ranks. The six-word allocation fills the 48-byte
+host budget when all ranks run together.
+
+```sh
+llvos examples/mixed.llo -o build/mixed
+(
+  export LLVOS_PLACEMENT=2,2,0,2,2 LLVOS_HOST_LIMIT_BYTES=48 LLVOS_WINDOW_DISABLE=rma
+  llvos --run-ref examples/mixed.llo 3
+  mpirun -np 3 ./build/mixed
+)
+```
+
 ## Verification and scope
 
 * [FinSystem](FinSystem.lean) implements finite quivers, paths, morphisms,

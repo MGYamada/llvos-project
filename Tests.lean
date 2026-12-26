@@ -282,7 +282,7 @@ private def testCoTangent : IO Unit := do
   IO.println "Cotangent accumulation and epoch isolation passed"
 
 -- Structural decoding must never suffice to obtain an executable program.
-private def unchecked : Program := ⟨.flat, #[], #[.print 7]⟩
+private def unchecked : Program := ⟨.flat, #[], #[.print 7], none⟩
 
 #guard_msgs (drop info) in
 #check_failure specialize unchecked 1
@@ -300,12 +300,12 @@ private def testCheckedProgram : IO Unit := do
     rejects (CheckedProgram.decode (wireImage raw)) reason
     let response := specializeImage (wireImage raw) "[]" 2 0 1024
     ensure (response.startsWith "error: " && response.contains reason) "FFI admission"
-  let mk := fun (ops : Array Op) => Program.mk (.ring (.fixed 2)) #[.identity] ops
+  let mk := fun (ops : Array Op) => Program.mk (.ring (.fixed 2)) #[.identity] ops none
   let start := Op.spawn 0 0 .pid .all
   let finish := Op.wait 0 .all (some 0)
   checkBad unchecked "live field"
-  checkBad ⟨.flat, #[⟨#[], .reg 1⟩], #[]⟩ "worker register"
-  checkBad ⟨.ring (.fixed 0), #[], #[]⟩ "ring size"
+  checkBad ⟨.flat, #[⟨#[], .reg 1⟩], #[], none⟩ "worker register"
+  checkBad ⟨.ring (.fixed 0), #[], #[], none⟩ "ring size"
   checkBad (mk #[.spawn 0 1 .pid .all]) "unknown worker"
   checkBad (mk #[.spawn 0 0 .pid (.one 2)]) "logical process"
   checkBad (mk #[start, finish, start]) "fresh site"
@@ -341,6 +341,43 @@ private def testCheckedProgram : IO Unit := do
   ensure ((specializeImage shared.encode "[]" 2 0 1024).contains "inconsistent shared-memory flag")
     "missing domain discovery"
   IO.println "Checked numeric IR, lifecycle and versioned images passed"
+
+private def testLaunch : IO Unit := do
+  let source ← IO.FS.readFile "examples/shared.llo"
+  let shared ← IO.ofExcept (compile (source.replace "read %buffer on 4" "read %buffer on 4 via shared"))
+  for domains in [#[1,1], #[9,9], #[0,0,1], #[0]] do
+    ensure ((emit shared 2 0 domains).toOption.isNone) "invalid map before route selection"
+    let map := (Lean.toJson domains).compress
+    ensure ((specializeImage shared.encode map 2 0 1024).startsWith "error: invalid")
+      "domain rejection at the launcher boundary"
+  for domains in [#[], #[0,0]] do
+    let _ ← IO.ofExcept (emit shared 2 0 domains)
+  ensure (!(specializeImage shared.encode "[0,0]" 2 0 1024).startsWith "error:") "valid leader"
+  rejects (emit shared 2 0 #[0,1]) "cannot reach"
+  ensure ((specializeImage shared.encode "[0,1]" 2 0 1024).contains "cannot reach") "split hosts"
+  let p ← IO.ofExcept (compile source)
+  let limited ← IO.ofExcept (p.configure none (some "80") none)
+  let _ ← IO.ofExcept (emit limited 2 0 #[0,1])
+  rejects (emit limited 2 1 #[0,0]) "needs 136"
+  rejects (emit limited 2 1) "needs 136"
+  let moved ← IO.ofExcept (p.configure (some "2,2,0,2,2") (some "112") (some "shared"))
+  let _ ← IO.ofExcept (emit moved 3 2 #[0,1,1])
+  rejects (emit moved 3 2 #[0,1,0]) "needs 136"
+  let decoded ← IO.ofExcept (CheckedProgram.decode moved.encode)
+  ensure (decoded.encode == moved.encode) "configured image round trip"
+  for bad in ["", ",", "1,", "-1", "2, 0", "2147483647"] do
+    rejects (p.configure (some bad) none none) "LLVOS_PLACEMENT"
+  for bad in ["1", "1,2,4,0,1", "2,0,0,0,0,0"] do
+    let q ← IO.ofExcept (p.configure (some bad) none none)
+    rejects (Reference.run q 3) "LLVOS_PLACEMENT"
+    rejects (Protocol.bind q 3) "LLVOS_PLACEMENT"
+  for bad in ["", "-1", "18446744073709551616"] do
+    rejects (p.configure none (some bad) none) "LLVOS_HOST_LIMIT_BYTES"
+  rejects (p.configure none none (some "unknown")) "LLVOS_WINDOW_DISABLE"
+  let flat ← parseFile "examples/hello.llo"
+  let flat ← IO.ofExcept (flat.configure (some "1,1") none none)
+  ensure ((← IO.ofExcept (Reference.run flat 2)).all (·.rank == 1)) "flat colocation"
+  IO.println "Launch agreement, PID coverage, domain leaders and aggregate admission passed"
 
 open LLVOS.Protocol in
 private def testProtocol : IO Unit := do
@@ -854,6 +891,7 @@ def main : IO Unit := do
   testDiagnostics
   testCoTangent
   testCheckedProgram
+  testLaunch
   testProtocol
   testWindowProtocol
   testNativeTrace

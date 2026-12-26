@@ -23,7 +23,7 @@ def attach (life : Lifetime.Run p n outcome) (family : RankTrace.Family n) :
     | throw "host and lifetime traces belong to different runs"
   let .isTrue topology := decEq family.domains life.domains
     | throw "host and lifetime traces have different domain maps"
-  let placement ← certify p.program.usesShared family.domains family.events
+  let placement ← certify p.program.needsDomains family.domains family.events
   return ⟨family, launch, topology, placement⟩
 
 open Lifetime in

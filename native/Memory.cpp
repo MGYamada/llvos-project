@@ -362,6 +362,12 @@ void Memory::release(Word id) {
     }
     arenas.erase(id);
     life.event("arena-free", step, id);
+    if (world.boundedHost) {
+        // No rank may reuse a domain's budget while another still owns
+        // its share of this allocation, even for ordinary private arenas.
+        mpi(MPI_Barrier(world.shared));
+        life.event("host-release", step, id);
+    }
 }
 
 // Descriptor layouts are emitted in LLVOS/Storage.lean. No raw user IR or

@@ -66,7 +66,8 @@ native() {
     python3 - <<'PY'
 from xml.etree import ElementTree
 
-required = {"lean", "native", "window_profile", "protocol_profile", "lifetime_profile", "protocol_progress"}
+required = {"lean", "native", "launch", "window_profile", "protocol_profile", "lifetime_profile",
+            "protocol_progress"}
 passed = {case.get("name") for case in ElementTree.parse("build/ci/ctest.xml").iter("testcase")
           if case.get("status") == "run" and case.find("skipped") is None}
 if required - passed:

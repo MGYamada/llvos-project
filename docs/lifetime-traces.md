@@ -104,6 +104,13 @@ happen before layout binding succeeds. This check establishes cleanup
 and vote consistency. The diagnostic from the launcher explains the
 reason for the veto. Each checker mode rejects the opposite outcome.
 
+With [host admission](llo.md#launch-policy) enabled, an ordinary allocation
+also needs a shared-domain communicator. Each `arena-free` is followed by
+`host-release` after a domain barrier. The lifetime checker requires the
+domain to stay live through the barrier. A faster rank cannot allocate
+against bytes a slower member has yet to return. The PMPI suite checks
+the actual communicator and the position of this call for both arena kinds.
+
 ## From physical events to Lean evidence
 
 1. The [launcher](../native/Launch.cpp) saves the calling thread before

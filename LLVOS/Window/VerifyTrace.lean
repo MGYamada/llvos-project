@@ -23,7 +23,7 @@ structure CheckedTrace (p : CheckedProgram) {n : Nat} (domains : Array Nat)
 
 def certify (p : CheckedProgram) {n : Nat} (domains : Array Nat) (actual : Fin n → Trace) :
     Except String (CheckedTrace p domains actual) := do
-  RankTrace.checkDomains p.program.usesShared n domains
+  RankTrace.checkDomains p.program.needsDomains n domains
   match bound : Protocol.bind p n with
   | .error why => throw why
   | .ok plan =>

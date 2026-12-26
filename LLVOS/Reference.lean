@@ -46,9 +46,9 @@ private abbrev Store := List (Nat × Field)
 private def lookup (env : Store) (site : Nat) : Except String Field :=
   expect (env.lookup site) s!"missing field at site {site}"
 
-private def argument (env : Store) (n m pid : Nat) : Arg → Except String UInt64
+private def argument (env : Store) (n m pid : Nat) (rank : Nat → Fin n) : Arg → Except String UInt64
   | .pid => .ok pid.toUInt64
-  | .rank => .ok (pid % n).toUInt64
+  | .rank => .ok (rank pid).val.toUInt64
   | .size => .ok n.toUInt64
   | .nodes => .ok m.toUInt64
   | .lit x => .ok x
@@ -57,10 +57,10 @@ private def argument (env : Store) (n m pid : Nat) : Arg → Except String UInt6
     unless field.target.includes pid do throw s!"no value for PID {pid}"
     expect field.values[pid]? s!"missing PID {pid}"
 
-private def outputs (n site : Nat) (f : Field) : Array Output := Id.run do
+private def outputs (n site : Nat) (rank : Nat → Fin n) (f : Field) : Array Output := Id.run do
   let mut out := #[]
   for i in [:f.values.size] do
-    if f.target.includes i then out := out.push ⟨i % n, i, site, f.values[i]!⟩
+    if f.target.includes i then out := out.push ⟨(rank i).val, i, site, f.values[i]!⟩
   return out
 
 private structure Heap where
@@ -80,7 +80,7 @@ private def Heap.update (h : Heap) (v : Slice) (f : Nat → UInt64 → Except St
   for i in [v.first:v.stop] do xs := xs.set! i (← f i xs[i]!)
   return { h with regions := (v.region, xs) :: others }
 
-private def Heap.execute (h : Heap) (p : Program) (n : Nat) (env : Store) (op : MemoryOp) :
+private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin n) (env : Store) (op : MemoryOp) :
     Except String (Heap × Store) := do
   match op with
   | .alloc v =>
@@ -107,7 +107,7 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (env : Store) (op : 
     let mut contributions := #[]
     for pid in [:m] do
       if contributors.includes pid then
-        contributions := contributions.push (← argument env n m pid value)
+        contributions := contributions.push (← argument env n m pid rank value)
     let sum := CoTangent.pullbackCopy contributions.toList
     return ({ h with windows := (id, w, delta + sum) :: h.windows.eraseP (·.1 == id) }, env)
   | .close id commit =>
@@ -129,14 +129,14 @@ structure WindowInputs where
   snapshots : Std.HashMap (Nat × Nat) UInt64 := {}
   before : Std.HashMap Nat (Array UInt64) := {}
 
-private def observe (inputs : WindowInputs) (op : MemoryOp) (i n m : Nat)
+private def observe (inputs : WindowInputs) (op : MemoryOp) (i n m : Nat) (rank : Nat → Fin n)
     (env : Store) (h : Heap) : Except String WindowInputs := do
   match op with
   | .add _ users value =>
     let mut snapshots := inputs.snapshots
     for pid in [:m] do
       if users.includes pid then
-        snapshots := snapshots.insert (i, pid) (← argument env n m pid value)
+        snapshots := snapshots.insert (i, pid) (← argument env n m pid rank value)
     return { inputs with snapshots }
   | .sum id _ | .close id true =>
     let (w, _) ← h.window id
@@ -161,7 +161,7 @@ private inductive Capture where
 private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
     Except String (Array Output × WindowInputs × ProtocolInputs) := do
   let p := checked.program
-  p.checkLaunch n
+  let rank ← p.checkLaunch n
   let m := p.layout.size n
   let mut env : Store := []
   let mut heap : Heap := {}
@@ -175,7 +175,7 @@ private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
       let mut values := #[]
       for pid in [:m] do
         if t.includes pid then
-          values := values.push (← w.eval (← argument env n m pid a))
+          values := values.push (← w.eval (← argument env n m pid rank a))
         else values := values.push 0
       env := (site, ⟨t, values⟩) :: env
     | .exchange site src dir =>
@@ -190,17 +190,17 @@ private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
       if capture == .protocol then fields := fields.insert site f.values
       env := env.eraseP (·.1 == site)
       if let some id := dest then env := (id, f) :: env
-      else out := out ++ outputs n site f
+      else out := out ++ outputs n site rank f
     | .reduce site src =>
       let f ← lookup env src
       let value := #[f.values.foldl (· + ·) 0]
       if capture == .protocol then fields := fields.insert site value
       env := (site, ⟨.one 0, value⟩) :: env
-    | .print site => out := out ++ outputs n site (← lookup env site)
+    | .print site => out := out ++ outputs n site rank (← lookup env site)
     | .release site => env := env.eraseP (·.1 == site)
     | .memory action =>
-      if capture == .window then inputs ← observe inputs action i n m env heap
-      let (h, e) ← heap.execute p n env action
+      if capture == .window then inputs ← observe inputs action i n m rank env heap
+      let (h, e) ← heap.execute p n rank env action
       heap := h
       env := e
   return (out, inputs, ⟨fields⟩)

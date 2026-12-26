@@ -371,7 +371,7 @@ def Context.shutdown (ctx : Context) : Except String Unit := do
 
 def finish (source : Parser.Source) (s : State) : Except String CheckedProgram := do
   s.context.shutdown
-  Program.check ⟨source.system, source.workers.map Prod.snd, s.code⟩
+  Program.check ⟨source.system, source.workers.map Prod.snd, s.code, none⟩
 
 def verify (source : Parser.Source) : Except String CheckedProgram := do
   finish source (← run source initial source.boot)

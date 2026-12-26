@@ -33,13 +33,14 @@ struct World {
     int rank = 0;
     int size = 0;
     bool trace = false;
+    bool boundedHost = false;
     RankTrace windowTrace;
     RankTrace protocolTrace;
     RankTrace lifetimeTrace;
     RankTrace hostTrace;
     MPI_Comm shared = MPI_COMM_NULL;
     std::map<int, int> sharedRanks;
-    std::string discoverShared();
+    std::string discoverShared(bool hostLimit);
     void releaseShared();
 };
 

@@ -79,6 +79,7 @@ def changesOf (t : Trace) (e : Record) : List Change :=
   | "unlock", [] => [.give (.lock k)]
   | "map-free", [1] => [.give (.mapping k)]
   | "arena-free", [] => [.give (.arena k)]
+  | "host-release", [] => [.use .domain]
   | "task", [region] => [.take (.task k) (arenaNeeds t region)]
   | "task-wait", [] => [.use (.task k)]
   | "task-done", [_, _] => [.give (.task k)]

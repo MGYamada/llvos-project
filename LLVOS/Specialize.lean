@@ -148,14 +148,23 @@ def emit (p : CheckedProgram) (n rank : Nat) (domains : Array Nat := #[])
     return result.ir
   throw s!"rank {rank} outside MPI world of size {n}"
 
-/-- Export a single pure function to the launcher. The returned Lean string
+/-- MPI ranks compare this canonical image before domain discovery. -/
+@[export llvos_configure]
+def configureImage (image : String) (placement hostLimit disabled : Option String) : String :=
+  let result : Except String CheckedProgram := do
+    (← CheckedProgram.decode image).configure placement hostLimit disabled
+  match result with
+  | .ok p => p.encode
+  | .error e => "error: " ++ e
+
+/-- The returned Lean string
     contains either the LLVM module or a diagnostic prefixed with "error: ". -/
 @[export llvos_specialize]
 def specializeImage (image domains : String) (size rank : UInt32) (budget : UInt64) : String :=
   let result : Except String String := do
     let p ← CheckedProgram.decode image
     let hosts : Array Nat ← Lean.fromJson? (← Lean.Json.parse domains)
-    unless p.program.usesShared == !hosts.isEmpty do throw "inconsistent shared-memory flag"
+    unless p.program.needsDomains == !hosts.isEmpty do throw "inconsistent shared-memory flag"
     emit p size.toNat rank.toNat hosts (some budget.toNat)
   match result with
   | .ok ir => ir

@@ -77,7 +77,7 @@ def readFamily (p : CheckedProgram) (n : Nat) (kind : Kind) (directory : System.
   -- A coordinated rejection can precede successful layout binding.
   if kind == .lifetime || kind == .host then
     unless 0 < n && n ≤ 2147483647 do throw (IO.userError "invalid MPI world size")
-  else IO.ofExcept (p.program.checkLaunch n)
+  else discard <| IO.ofExcept (p.program.checkLaunch n)
   let files := (← directory.readDir).filter (·.fileName.endsWith kind.suffix)
   unless files.size == n do
     throw (IO.userError s!"expected {n} rank traces, found {files.size}")

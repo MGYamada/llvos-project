@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.Window.Builder
+public import LLVOS.RankTrace
 
 public section
 
@@ -31,7 +32,35 @@ structure Command where
   args : Nat → List Nat
   worker : Option Nat := none
   reserve : Nat → Nat := fun _ => 0
+  hostBytes : Unit → Array Nat := fun _ => #[]
   deriving Inhabited
+
+/-- Charge each owned fragment to its rank's domain leader. A borrowed
+    peer mapping does not own a second copy. Offline, an omitted map is a
+    single host. This calculation is only needed with a host limit. -/
+private def totals (domains : Array Nat) (ss : List (Shard S)) : Array Nat :=
+  ss.foldl (fun usage s =>
+    let leader := domains[s.device]?.getD 0
+    usage.modify leader (· + s.bytes.length)) (Array.replicate (max 1 domains.size) 0)
+
+private structure Usage where
+  live : Array Nat
+  allocations : List (Nat × Array Nat) := []
+
+private def Usage.step (u : Usage) (limit : Nat) (cmd : Command) (op : MemoryOp) :
+    Except String Usage := do
+  match op with
+  | .alloc v =>
+    let bytes := cmd.hostBytes ()
+    let live := u.live.zipWith (· + ·) bytes
+    for amount in live, leader in [:live.size] do
+      if amount > limit then
+        throw s!"host led by rank {leader} needs {amount} arena bytes, limit is {limit}"
+    return ⟨live, (v.region, bytes) :: u.allocations⟩
+  | .free id =>
+    let some bytes := u.allocations.lookup id | throw "missing allocation during host admission"
+    return ⟨u.live.zipWith (· - ·) bytes, u.allocations.eraseP (·.1 == id)⟩
+  | _ => return u
 
 private def fixed (args : List Nat) : Command := { args := fun _ => args }
 
@@ -48,7 +77,7 @@ private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
   | .alloc v =>
     let ss := shards φ v.total
     let reserve := fun r => capacity (ss.filter (·.device == r))
-    return ({ reserve, args := fun r =>
+    return ({ reserve, hostBytes := fun _ => totals domains ss, args := fun r =>
       [0, v.region, if v.shared then 1 else 0, reserve r / 8] }, t)
   | .launch id v k value =>
     let mut first := v.first
@@ -84,12 +113,15 @@ private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
     Only compact site lists and fragment descriptors are needed here. -/
 def commands (p : CheckedProgram) (d : Protocol.Direct S n) (domains : Array Nat := #[]) :
     Except String (Array Command × Window.Schedule d p.program.ops) := do
-  unless domains.isEmpty || domains.size == n do throw "invalid host domain map"
+  if !domains.isEmpty then RankTrace.checkDomains p.program.needsDomains n domains
+  let mut usage : Usage := { live := Array.replicate (max 1 domains.size) 0 }
   let mut cmds := #[]
   let mut t : Window.Builder d := {}
   for op in p.program.ops, i in [:p.program.ops.size] do
     if let .memory action := op then
       let (cmd, next) ← prepare d t i action domains
+      if let some limit := p.program.policy.hostLimit then
+        usage ← usage.step limit cmd action
       cmds := cmds.push cmd
       t := next
   return (cmds, ← t.finish p.program.ops)

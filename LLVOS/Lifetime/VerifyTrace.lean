@@ -35,7 +35,7 @@ def scenario (p : CheckedProgram) (n : Nat) (domains : Array Nat) :
 def rankBody : (result : Outcome) → Scenario p n domains result → Fin n → Except String Trace
   | .success, compiled, r =>
     let c : Bound p n domains := compiled
-    body c.plan c.schedule r
+    body c.plan c.schedule r p.program.policy.hostLimit.isSome
   | .rejected, _, _ => .ok rejected
 
 def expected (program : Scenario p n domains result) (r : Fin n) (prep : Preparation) :
@@ -109,7 +109,7 @@ private def verifyRanks (p : CheckedProgram) (result : Outcome)
 def certify (p : CheckedProgram) (result : Outcome) (domains : Array Nat)
     (actual : Fin n → Trace) : Except String (CheckedTrace p result domains actual) := do
   unless 0 < n && n ≤ 2147483647 do throw "invalid MPI world size"
-  RankTrace.checkDomains p.program.usesShared n domains
+  RankTrace.checkDomains p.program.needsDomains n domains
   let program ← scenario p n domains result
   let states ← (List.finRange n).mapM fun r =>
     (preparation (actual r)).mapError fun why => s!"rank {r.val} {why}"

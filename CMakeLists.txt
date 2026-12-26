@@ -113,6 +113,9 @@ if(BUILD_TESTING)
     --mpiexec "${MPIEXEC_EXECUTABLE}" --llvm-as "${LLVM_BINDIR}/llvm-as"
     --config "${CMAKE_BINARY_DIR}/llvos.link")
   set_tests_properties(native PROPERTIES TIMEOUT 600)
+  add_test(NAME launch COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/launch.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
+  set_tests_properties(launch PROPERTIES TIMEOUT 180)
   # Each PMPI probe is linked only into its own test executable.
   add_library(llvos_mpi_probe OBJECT tests/mpi_probe.c)
   target_link_libraries(llvos_mpi_probe PRIVATE MPI::MPI_C)
