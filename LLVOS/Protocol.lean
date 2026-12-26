@@ -38,26 +38,33 @@ def Direct.flat (n : Nat) : Direct (.flat n) n where
   injective := Fin.ext
   short _ := Nat.le_refl 1
 
+private theorem direct_length (x y : Fin n) : (FinSystem.direct x y).edges.length ≤ 1 := by
+  by_cases he : x = y
+  · subst y; simp [Path.edges]
+  · simp [FinSystem.direct, he, Path.single, Path.edges, List.length]
+
 /-- Realize the validated PID table as a morphism with complete, duplicate-free
     fibers. The table may assign many or zero PIDs to a rank. -/
 def Direct.byPid (S : FinSystem) (index : S.Node → Nat)
     (inj : ∀ {x y}, index x = index y → x = y) (rank : Nat → Fin n)
     (windows : WindowSupport) : Direct S n where
-  placement := by
-    let _ : DecidableEq (FinSystem.flat n).Node := inferInstanceAs (DecidableEq (Fin n))
-    exact Placement.ofHom (toFlat fun x => rank (index x))
+  placement := Placement.indexed S fun x => rank (index x)
   index := index
   injective := inj
   windows := windows
-  short e := by
-    have h (x y : Fin n) : (FinSystem.direct x y).edges.length ≤ 1 := by
-      by_cases he : x = y
-      · subst y; simp [Path.edges]
-      · simp [FinSystem.direct, he, Path.single, Path.edges, List.length]
-    exact h _ _
+  short _ := direct_length _ _
 
-def Direct.ring (m n : Nat) (positive : 0 < n) : Direct (.ring m) n :=
-  .byPid _ (·.val) Fin.ext (fun i => ⟨i % n, Nat.mod_lt _ positive⟩) {}
+def Direct.ring (m n : Nat) (positive : 0 < n) : Direct (.ring m) n where
+  placement := .roundRobin m n positive
+  index := (·.val)
+  injective := Fin.ext
+  short _ := direct_length _ _
+
+/-- Keep the constant-time identity and sparse cyclic inverse when no
+    placement is supplied, even with a host limit or route restrictions. -/
+def Direct.configure (d : Direct S n) (rank : Nat → Fin n) (policy : Launch) : Direct S n :=
+  if policy.placement.isSome then .byPid S d.index d.injective rank policy.windows
+  else { d with windows := policy.windows }
 
 /-- Optional admission for a user-supplied placement. Built-in layouts
     provide a proof directly and never enumerate the edges of Flat. -/
@@ -314,17 +321,17 @@ private def bindStep (root : S.Node) (exchange : Option (Direction → Exchange 
   | .ring count => .ring ((Layout.ring count).size n)
 
 private def resolve (ops : List Op) (n : Nat) (hn : 0 < n)
-    (rank : Nat → Fin n) (windows : WindowSupport) :
+    (rank : Nat → Fin n) (policy : Launch) :
     (layout : Layout) → Except String (Plan (system n layout) n)
   | .flat => do
     let steps ← ops.mapM (bindStep (S := .flat n) (⟨0, hn⟩ : Fin n) none)
-    return ⟨.byPid (.flat n) (·.val) Fin.ext rank windows, steps⟩
+    return ⟨(Direct.flat n).configure rank policy, steps⟩
   | .ring count => do
     let m := (Layout.ring count).size n
     if hm : 0 < m then
       let flow := fun dir : Direction => ringExchange m dir.side
       let steps ← ops.mapM (bindStep (S := .ring m) (⟨0, hm⟩ : Fin m) (some flow))
-      return ⟨.byPid (.ring m) (·.val) Fin.ext rank windows, steps⟩
+      return ⟨(Direct.ring m n hn).configure rank policy, steps⟩
     else throw "empty ring"
 
 /-- Static checking deliberately leaves %size unresolved. At launch bind
@@ -332,7 +339,7 @@ private def resolve (ops : List Op) (n : Nat) (hn : 0 < n)
 def bind (p : CheckedProgram) (n : Nat) :
     Except String (Plan (system n p.program.layout) n) := do
   let rank ← p.program.checkLaunch n
-  if hn : 0 < n then resolve p.program.ops.toList n hn rank p.program.policy.windows p.program.layout
+  if hn : 0 < n then resolve p.program.ops.toList n hn rank p.program.policy p.program.layout
   else throw "empty world"
 
 /-- Forget physical routing evidence and keep every original operation,
@@ -392,8 +399,8 @@ private theorem erase_many (root : S.Node) (flow : Option (Direction → Exchang
         · exact matchTail x hx
 
 private theorem erase_resolve (ops : List Op) (hn : 0 < n) (layout : Layout)
-    (rank : Nat → Fin n) (windows : WindowSupport)
-    (p : Plan (system n layout) n) (ok : resolve ops n hn rank windows layout = .ok p) :
+    (rank : Nat → Fin n) (policy : Launch)
+    (p : Plan (system n layout) n) (ok : resolve ops n hn rank policy layout = .ok p) :
     p.steps.map Step.erase = ops ∧ ∀ x ∈ p.steps, selected (ports n layout) x := by
   cases layout with
   | flat =>
@@ -402,7 +409,7 @@ private theorem erase_resolve (ops : List Op) (hn : 0 < n) (layout : Layout)
     | error => rw [hs] at ok; contradiction
     | ok steps =>
       rw [hs] at ok
-      have eq : Plan.mk (.byPid (.flat n) (·.val) Fin.ext rank windows) steps = p := Except.ok.inj ok
+      have eq : Plan.mk ((Direct.flat n).configure rank policy) steps = p := Except.ok.inj ok
       rw [← eq]
       exact erase_many _ _ _ hs
   | ring count =>
@@ -416,7 +423,7 @@ private theorem erase_resolve (ops : List Op) (hn : 0 < n) (layout : Layout)
       | error => rw [hs] at ok; contradiction
       | ok steps =>
         rw [hs] at ok
-        have eq : Plan.mk (.byPid (.ring m) (·.val) Fin.ext rank windows) steps = p := Except.ok.inj ok
+        have eq : Plan.mk ((Direct.ring m n hn).configure rank policy) steps = p := Except.ok.inj ok
         rw [← eq]
         exact erase_many _ _ _ hs
     · contradiction
@@ -430,7 +437,7 @@ private theorem binding (p : CheckedProgram) (plan : Plan (system n p.program.la
   | error => rw [h] at bound; contradiction
   | ok rank =>
     rw [h] at bound
-    change (if hn : 0 < n then resolve p.program.ops.toList n hn rank p.program.policy.windows p.program.layout
+    change (if hn : 0 < n then resolve p.program.ops.toList n hn rank p.program.policy p.program.layout
       else .error "empty world") = .ok plan at bound
     split at bound
     · rename_i hn
