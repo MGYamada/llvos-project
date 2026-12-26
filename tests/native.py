@@ -793,11 +793,19 @@ define llo @boot() {
         legacy.mkdir()
         for name, suffix in (("epochs", ".llvtrace"), ("protocol", ".llvproto")):
             for path in (traces / f"{name}-3").glob(f"*{suffix}"):
-                text = path.read_text()
-                check('"version":3}' in text, "expected ABI 3")
-                (legacy / path.name).write_text(text.replace('"version":3}', '"version":2}'))
+                lines = path.read_text().splitlines()
+                image = json.loads(lines[2])
+                check(image["version"] == 3, "expected ABI 3")
+                # Reconstruct exactly the three fields of adapter 2 even if
+                # the current Program schema acquires more optional fields.
+                old = {k: image["program"][k] for k in ("layout", "workers", "ops")}
+                lines[2] = json.dumps({"version": 2, "program": old}, sort_keys=True,
+                                      separators=(",", ":"))
+                (legacy / path.name).write_text("\n".join(lines) + "\n")
         old = [compiler, "--check-window-trace", directory / "epochs.llo", 3, legacy]
         run(old)
+        _, error = run(old, env=dict(env, LLVOS_PLACEMENT="0,1,2,0,1"), success=False)
+        check("different program image" in error, error)
         shutil.copyfile(traces / "epochs-3/rank-2.llvtrace", legacy / "rank-2.llvtrace")
         _, error = run(old, success=False)
         check("different image version" in error, error)

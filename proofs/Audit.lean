@@ -19,6 +19,7 @@ import LLVOS.Specialize
 #print axioms FinSystem.pathFunctorEquiv
 #print axioms FinSystem.discreteAdjunction
 #print axioms FinSystem.Placement.roundRobin
+#print axioms FinSystem.Placement.buckets_eq
 #print axioms FinSystem.Placement.comp
 #print axioms LLVOS.Ownership.initialized
 #print axioms LLVOS.Ownership.initial_safe

@@ -18,9 +18,14 @@ private def usage := "LLVOS 0.1.0\n\n" ++
 private def number (s : String) : IO Nat :=
   IO.ofExcept (Parser.number s 2147483647)
 
-private def loadProgram (file : String) : IO CheckedProgram := do
+private def compileFile (file : String) : IO CheckedProgram := do
   let text ← IO.FS.readFile file
   IO.ofExcept ((compile text).mapError (fun e => s!"{file}: {e}"))
+
+private def loadProgram (file : String) : IO CheckedProgram := do
+  let p ← compileFile file
+  IO.ofExcept (p.configure (← IO.getEnv "LLVOS_PLACEMENT") (← IO.getEnv "LLVOS_HOST_LIMIT_BYTES")
+    (← IO.getEnv "LLVOS_WINDOW_DISABLE"))
 
 private def imageSource (p : CheckedProgram) : String := Id.run do
   let shared := p.program.usesShared
@@ -35,7 +40,7 @@ private def linkConfig : IO FilePath := do
   return bin / ".." / ".." / ".." / "build" / "native" / "llvos.link"
 
 private def link (src output : String) : IO Unit := do
-  let p ← loadProgram src
+  let p ← compileFile src
   let config ← linkConfig
   unless ← config.pathExists do
     throw (IO.userError "native runtime missing. Run cmake -S . -B build/native and cmake --build build/native")
@@ -59,7 +64,7 @@ private def run (args : List String) : IO Unit := do
   | ["--help"] | ["-h"] => IO.println usage
   | ["--version"] => IO.println "LLVOS 0.1.0-dev"
   | ["--check", file] =>
-    let _ ← loadProgram file
+    let _ ← compileFile file
     IO.println s!"{file}: OK"
   | ["--run-ref", file, n] =>
     let p ← loadProgram file

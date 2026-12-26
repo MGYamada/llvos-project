@@ -82,7 +82,7 @@ private def rightCode : Right → Nat
 
 private def memory (d : Protocol.Direct S n) (s : Window.Schedule d ops)
     (decls : Window.Declarations) (controls : Array (Array Window.Obligation))
-    (r : Fin n) (i : Nat) (op : MemoryOp) (events : Trace) : Except String Trace := do
+    (r : Fin n) (i : Nat) (op : MemoryOp) (events : Trace) (boundedHost : Bool) : Except String Trace := do
   let mut out := events
   match op with
   | .alloc v =>
@@ -111,6 +111,7 @@ private def memory (d : Protocol.Direct S n) (s : Window.Schedule d ops)
       out := out.push ⟨"unlock", i, id, #[]⟩
       out := out.push ⟨"map-free", i, id, #[1]⟩
     out := out.push ⟨"arena-free", i, id, #[]⟩
+    if boundedHost then out := out.push ⟨"host-release", i, id, #[]⟩
   | _ => pure ()
   for c in controls[i]?.getD #[] do out ← control decls c out
   match op with
@@ -134,7 +135,7 @@ private def memory (d : Protocol.Direct S n) (s : Window.Schedule d ops)
 /-- Deterministic part of the actual rank trace. Retirement time is
     checked separately by the ledger and the CPU progress intervals. -/
 def body (plan : Protocol.Plan S n) (s : Window.Schedule plan.transport ops)
-    (r : Fin n) : Except String Trace := do
+    (r : Fin n) (boundedHost := false) : Except String Trace := do
   let localPlan := plan.project r
   let mut controls := Array.replicate ops.size #[]
   for c in s.controls r do controls := controls.modify c.call.step (·.push c)
@@ -173,7 +174,7 @@ def body (plan : Protocol.Plan S n) (s : Window.Schedule plan.transport ops)
       out := out.push ⟨"drop", i, site, #[0]⟩
     | .memory action =>
       if let .sum _ dest := action then fields := dest :: fields
-      out ← memory plan.transport s decls controls r i action out
+      out ← memory plan.transport s decls controls r i action out boundedHost
     | .print _ => continue
   out := out.push ⟨"drain", 0, 0, #[0, 0, 0, 0, fields.length]⟩
   for site in fields.mergeSort do out := out.push ⟨"drop", ops.size, site, #[2]⟩

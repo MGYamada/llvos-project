@@ -34,6 +34,8 @@ def expected_calls(rank, domains, events, totals):
         elif kind == "domain-sync":
             sync = f"sync {windows[args[0]]}"
             calls.extend([sync, "barrier", sync])
+        elif kind == "host-release":
+            calls.append("barrier")
         elif kind == "request":
             slot, direction, peer = args
             check((handle, slot) not in slots, (handle, slot))
@@ -90,7 +92,8 @@ def main(launcher, config, probe):
         link.write_text("\n".join(flags) + "\n")
         env = dict(os.environ, LLVOS_LINK_CONFIG=str(link))
         for key in ("LLVOS_WINDOW_TRACE", "LLVOS_PROTOCOL_TRACE", "LLVOS_LIFETIME_TRACE", "LLVOS_HOST_TRACE",
-                    "LLVOS_ARENA_LIMIT_BYTES", "LLVOS_TRACE"):
+                    "LLVOS_ARENA_LIMIT_BYTES", "LLVOS_TRACE", "LLVOS_PLACEMENT",
+                    "LLVOS_HOST_LIMIT_BYTES", "LLVOS_WINDOW_DISABLE"):
             env.pop(key, None)
 
         sources = {name: ROOT / f"examples/{name}.llo"
@@ -117,15 +120,17 @@ def main(launcher, config, probe):
                 settings.update(LLVOS_PROTOCOL_TRACE=str(capture), LLVOS_WINDOW_TRACE=str(capture))
             if cap:
                 settings["LLVOS_ARENA_LIMIT_BYTES"] = str(cap)
+            elif name in ("epochs", "shared"):
+                settings["LLVOS_HOST_LIMIT_BYTES"] = "1024"
             out, err = run([launcher, "-np", n, directory / name],
                            cwd=directory, env=settings, success=not cap)
             if cap:
                 check(not out and "arena bytes" in err, err)
             else:
-                expected, _ = run([compiler, "--run-ref", sources[name], n])
+                expected, _ = run([compiler, "--run-ref", sources[name], n], env=settings)
                 check(rows(out) == rows(expected), (out, expected))
             report, _ = run([compiler, "--check-lifetime-trace", sources[name], n, capture] +
-                            (["--rejected"] if cap else []))
+                            (["--rejected"] if cap else []), env=settings)
             compare(capture, n)
             print(f"PMPI matched {name}. {report.strip()}", flush=True)
             if name == "progress":

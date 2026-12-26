@@ -44,7 +44,7 @@ The optional system declaration comes first. Its name labels the single
 logical system. Zero or more worker definitions precede the required
 `define llo @boot() { ... ret void }` block.
 
-| Declaration | Logical nodes and placement |
+| Declaration | Logical nodes and default placement |
 | --- | --- |
 | Omitted or `system @s = flat` | One logical process per MPI rank, with the identity placement. |
 | `system @s = ring %size` | A periodic ring with one node per MPI rank. |
@@ -55,6 +55,53 @@ The output format is `rank=R pid=P site=S result=V`. Sites are stable across
 placements of the same program. Process counts, ranks and PIDs fit the
 positive-size MPI C world model. Concretely, counts are at most 2^31−1
 and valid indices start at zero. Rank-dependent bounds are checked at launch.
+
+## Launch policy
+
+Build once. Set these variables on every MPI rank and use the same settings
+for the reference, inspection and replay commands. Linking and `--check`
+ignore them. The launcher compares the complete image including the parsed
+policy before creating a shared communicator. A malformed option or a
+disagreement exits with status 2 before recording begins. A valid policy
+that is infeasible at this size fails the preparation vote. Its lifetime
+files can be checked with `--rejected`.
+
+* `LLVOS_PLACEMENT=2,2,0,2,2` assigns PIDs 0 through 4 to World ranks.
+  Supply one decimal rank per PID, in order, with no spaces. Each must be
+  less than the World size. With three ranks the example leaves rank 1
+  empty, places PID 0's reductions on rank 2 and sends PID 2 to rank 0.
+  The PID table also drives `%rank`, field publication, message matching
+  and arena packing. All ranks participate in World operations.
+* `LLVOS_HOST_LIMIT_BYTES=136` limits the peak of simultaneously owned
+  arena bytes in **each** MPI shared-memory domain. The same unsigned
+  64-bit decimal bound applies to every domain. It is optional and can
+  be combined with the independent rank-local `LLVOS_ARENA_LIMIT_BYTES`.
+  Count each owned shard once, whether private or shared. With a host
+  limit, all members rendezvous after each arena release before they
+  reuse capacity. A 17-word region consumes 136 bytes even when its
+  ranks own 80 and 56 bytes. Two such regions need 272 bytes while both
+  live and only 136 when one is released before the next allocation.
+* `LLVOS_WINDOW_DISABLE=rma,shared` removes named remote Window transports
+  from the supported CPU configuration. Accepted names are `rma` (ordinary
+  storage), `shared` (direct peer mapping) and `messages` (including
+  nonlocal accumulation). It does not change exchange or reduction support.
+  Local access always wins. Automatic reads and writes fall back to
+  messages when available. Infeasible forced remote routes and distributed
+  additions without messages fail before execution.
+
+The host budget has the same exclusions as the rank budget below.
+For a supplied domain map, rank `i` names its minimum World rank `d ≤ i`
+and entry `d` must name itself. Offline inspection without a map assumes
+one domain. The interpreter validates placement and computes logical values.
+Only a physical plan checks budgets and transport feasibility.
+
+The supported MPI build provides World point-to-point and collective calls,
+fence RMA on ordinary memory and unified shared allocations. The mask is
+an operator declaration of known restrictions. `alloc.shared` still requires
+`MPI_Win_allocate_shared` and the unified model even with peer access disabled.
+The runtime verifies the model on the actual allocation. MPI failures or
+incompatible windows detected after execution starts take the fatal path.
+Switching transports midway could duplicate a write or leave peers waiting.
 
 ## Pure workers and fields
 
@@ -241,7 +288,7 @@ completion and the lifetime of the underlying allocation.
   process and Window families must contain just their matching headers.
 * `llvos --emit-llvm FILE N RANK` inspects one projection. The offline
   inspector assumes a single shared-memory domain. The executable discovers
-  real domains with MPI_Comm_split_type when shared storage is requested.
+  real domains with `MPI_Comm_split_type` for shared storage or host limits.
 * `llvos FILE -o OUTPUT` embeds the checked image and links the launcher.
   The default output is `a.out`. Ranks compare the versioned global image
   and adapter revision before shared domain discovery, then agree on

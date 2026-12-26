@@ -72,26 +72,27 @@ def additiveRoute (ranks : List (Fin n)) (owner : Fin n) : Backend :=
 
 /-- One row per borrowed fragment. A distributed add always sends partial
     sums to the owner. Reads and writes have a single logical user. -/
-def capabilities (w : Window) (together : Bool) : Capabilities :=
+def capabilities (w : Window) (together : Bool) (support : WindowSupport) : Capabilities :=
   let rma := w.route == .rma || (w.route == .auto && !w.view.shared)
   let shared := w.route == .shared || (w.route == .auto && w.view.shared)
   { localAccess := true
     sameHost := together
-    mapping := shared
-    winCreate := rma
-    get := rma
-    put := rma
-    pointToPoint := w.route == .messages || w.route == .auto }
+    mapping := shared && support.shared
+    winCreate := rma && support.rma
+    get := rma && support.rma
+    put := rma && support.rma
+    pointToPoint := support.messages && (w.route == .messages || w.route == .auto) }
 
 def routeFor (d : Protocol.Direct S n) (w : Window) (ranks : List (Fin n))
     (user : S.Node) (domains : Array Nat) (s : Shard S) : Except String Backend := do
   if w.right.group?.isSome then
     let route := additiveRoute ranks (d.placement.node s.owner)
-    if route == .messages && w.route == .localOnly then throw "remote contributor"
+    if route == .messages && (w.route == .localOnly || !d.windows.messages) then
+      throw "remote contributor requires messages"
     return route
   let together := domains.isEmpty || domains[d.rank user]? == domains[s.device]?
   let _ : DecidableEq (flat n).Node := inferInstanceAs (DecidableEq (Fin n))
-  return (← select d.placement.toHom user s.owner w.right (w.capabilities together)).backend
+  return (← select d.placement.toHom user s.owner w.right (w.capabilities together d.windows)).backend
 
 structure Plan (d : Protocol.Direct S n) (w : Window) where
   user : S.Node

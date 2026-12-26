@@ -164,10 +164,44 @@ inductive Op where
   | memory (action : MemoryOp)
   deriving DecidableEq, Repr, FromJson, ToJson
 
+/-- Launch-wide availability of CPU Window transports. Local views are
+    always available. Shared allocation is separate from peer access. -/
+structure WindowSupport where
+  rma : Bool := true
+  shared : Bool := true
+  messages : Bool := true
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+structure Launch where
+  placement : Option (Array Nat) := none
+  hostLimit : Option Nat := none
+  windows : WindowSupport := {}
+  deriving DecidableEq, Repr, FromJson, ToJson
+
+def Launch.decimal (name s : String) (bound : Nat) : Except String Nat := do
+  let some x := s.toNat? | throw s!"invalid {name}"
+  unless x < bound do throw s!"invalid {name}"
+  return x
+
+def Launch.parse (placement hostLimit disabled : Option String) : Except String Launch := do
+  let placement ← placement.mapM fun s => do
+    return (← (s.splitOn ",").mapM fun x => Launch.decimal "LLVOS_PLACEMENT" x 2147483647).toArray
+  let hostLimit ← hostLimit.mapM fun s => Launch.decimal "LLVOS_HOST_LIMIT_BYTES" s (2^64)
+  let mut windows : WindowSupport := {}
+  if let some names := disabled then
+    for name in names.splitOn "," do
+      match name with
+      | "rma" => windows := { windows with rma := false }
+      | "shared" => windows := { windows with shared := false }
+      | "messages" => windows := { windows with messages := false }
+      | _ => throw "invalid LLVOS_WINDOW_DISABLE"
+  return { placement, hostLimit, windows }
+
 structure Program where
   layout : Layout
   workers : Array Worker
   ops : Array Op
+  launch? : Option Launch := none
   deriving DecidableEq, Repr, FromJson, ToJson
 
 /-- Raw structural JSON for tools. Executables use CheckedProgram.encode. -/
@@ -181,7 +215,14 @@ def Program.usesShared (p : Program) : Bool :=
     | .memory (.alloc view) => view.shared
     | _ => false
 
-def Program.checkLaunch (p : Program) (n : Nat) : Except String Unit := do
+def Program.policy (p : Program) : Launch := p.launch?.getD {}
+
+def Program.needsDomains (p : Program) : Bool := p.usesShared || p.policy.hostLimit.isSome
+
+/-- Return the same total PID lookup to the interpreter and protocol binder.
+    Explicit tables must cover exactly the logical system, including PIDs
+    that never spawn. Only values in `[0, m)` are used by the system. -/
+def Program.checkLaunch (p : Program) (n : Nat) : Except String (Nat → Fin n) := do
   unless 0 < n && n ≤ 2147483647 do throw "MPI world size must be in 1..2147483647"
   let m := p.layout.size n
   unless 0 < m && m ≤ 2147483647 do throw "invalid logical process count"
@@ -191,5 +232,14 @@ def Program.checkLaunch (p : Program) (n : Nat) : Except String Unit := do
     if let .memory (.borrow _ w) := op then
       if let .one pid := w.user then
         if pid ≥ m then throw s!"window user {pid} outside system of size {m}"
+  if hn : 0 < n then
+    let defaultRank := fun i : Nat => (⟨i % n, Nat.mod_lt _ hn⟩ : Fin n)
+    let some ranks := p.policy.placement | return defaultRank
+    unless ranks.size == m do throw s!"LLVOS_PLACEMENT needs {m} ranks, got {ranks.size}"
+    if h : ∀ r ∈ ranks, r < n then
+      return fun i => if hi : i < ranks.size then
+        ⟨ranks[i], h _ (Array.getElem_mem hi)⟩ else defaultRank i
+    else throw s!"LLVOS_PLACEMENT rank outside MPI world of size {n}"
+  else throw "empty world"
 
 end LLVOS

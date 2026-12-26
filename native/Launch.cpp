@@ -17,13 +17,15 @@ extern "C" {
 extern const char llvos_image[];
 extern const int llvos_shared;
 lean_object *runtime_initialize_llvos_LLVOS_Specialize(uint8_t);
+lean_object *llvos_configure(lean_object *, lean_object *, lean_object *, lean_object *);
 lean_object *llvos_specialize(lean_object *, lean_object *, uint32_t, uint32_t, uint64_t);
 }
 
 namespace llvos {
 
-std::string World::discoverShared() {
-    if (!llvos_shared) return "[]";
+std::string World::discoverShared(bool hostLimit) {
+    boundedHost = hostLimit;
+    if (!llvos_shared && !hostLimit) return "[]";
     mpi(MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &shared));
     int count = 0;
     mpi(MPI_Comm_size(shared, &count));
@@ -47,7 +49,16 @@ void World::releaseShared() {
     sharedRanks.clear();
 }
 
-static std::string specialize(const World &world, const std::string &domains) {
+// Distinguish a missing option from an explicitly empty value. The Lean
+// parser is shared with reference execution and replay.
+static lean_object *option(const char *text) {
+    if (!text) return lean_box(0);
+    auto some = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(some, 0, lean_mk_string(text));
+    return some;
+}
+
+static std::string configure(const char *hostLimit) {
     auto init = runtime_initialize_llvos_LLVOS_Specialize(1);
     lean_io_mark_end_initialization();
     if (lean_io_result_is_error(init)) {
@@ -56,6 +67,17 @@ static std::string specialize(const World &world, const std::string &domains) {
         throw std::runtime_error("Lean initialization failed");
     }
     lean_dec_ref(init);
+    if (!hostLimit && !std::getenv("LLVOS_PLACEMENT") && !std::getenv("LLVOS_WINDOW_DISABLE"))
+        return llvos_image;
+    auto value = llvos_configure(lean_mk_string(llvos_image), option(std::getenv("LLVOS_PLACEMENT")),
+                                 option(hostLimit), option(std::getenv("LLVOS_WINDOW_DISABLE")));
+    std::string image(lean_string_cstr(value));
+    lean_dec_ref(value);
+    return image;
+}
+
+static std::string specialize(const World &world, const std::string &domains,
+                              const std::string &image) {
     Word budget = UINT64_MAX;
     if (const char *s = std::getenv("LLVOS_ARENA_LIMIT_BYTES")) {
         const auto end = s + std::strlen(s);
@@ -64,7 +86,7 @@ static std::string specialize(const World &world, const std::string &domains) {
             throw std::runtime_error("invalid LLVOS_ARENA_LIMIT_BYTES");
     }
     // The exported Lean function takes ownership of both strings.
-    auto value = llvos_specialize(lean_mk_string(llvos_image), lean_mk_string(domains.c_str()),
+    auto value = llvos_specialize(lean_mk_string(image.c_str()), lean_mk_string(domains.c_str()),
                                   world.size, world.rank, budget);
     std::string ir(lean_string_cstr(value));
     lean_dec_ref(value);
@@ -82,21 +104,21 @@ static bool unanimous(bool local) {
 // This fixed startup protocol must precede even the image-dependent
 // shared-communicator split. Compare the complete global image, never local
 // LLVM modules. A mismatching rank still participates in every broadcast.
-static bool sameImage(const World &world, bool windows, bool protocol, bool lifetime, bool hosts) {
+static bool sameImage(const World &world, const std::string &image, bool windows,
+                      bool protocol, bool lifetime, bool hosts) {
     constexpr Word adapterVersion = 3;
     const Word flags = static_cast<Word>(llvos_shared) | (windows ? 2 : 0) |
                        (protocol ? 4 : 0) | (lifetime ? 8 : 0) | (hosts ? 16 : 0);
-    const std::array<Word, 3> local = {adapterVersion, flags,
-                                       std::strlen(llvos_image)};
+    const std::array<Word, 3> local = {adapterVersion, flags, image.size()};
     auto header = local;
     mpi(MPI_Bcast(header.data(), 3, MPI_UINT64_T, 0, MPI_COMM_WORLD));
     bool same = header == local;
     std::array<char, 16384> buffer;
     for (Word offset = 0; offset < header[2];) {
         const auto length = std::min<Word>(header[2] - offset, buffer.size());
-        if (world.rank == 0) std::memcpy(buffer.data(), llvos_image + offset, length);
+        if (world.rank == 0) std::memcpy(buffer.data(), image.data() + offset, length);
         mpi(MPI_Bcast(buffer.data(), static_cast<int>(length), MPI_BYTE, 0, MPI_COMM_WORLD));
-        if (same && std::memcmp(buffer.data(), llvos_image + offset, length) != 0)
+        if (same && std::memcmp(buffer.data(), image.data() + offset, length) != 0)
             same = false;
         offset += length;
     }
@@ -168,14 +190,26 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner) {
     const bool protocol = protocolDirectory && *protocolDirectory;
     const bool lifetime = lifetimeDirectory && *lifetimeDirectory;
     const bool hosts = hostDirectory && *hostDirectory;
-    if (!sameImage(world, windows, protocol, lifetime, hosts)) {
+    const char *hostLimit = std::getenv("LLVOS_HOST_LIMIT_BYTES");
+    std::string image;
+    try {
+        image = configure(hostLimit);
+    } catch (const std::exception &e) {
+        image = std::string("error: ") + e.what();
+    }
+    // Even an invalid option on one rank must enter the agreement protocol.
+    if (!sameImage(world, image, windows, protocol, lifetime, hosts)) {
         if (world.rank == 0)
-            std::fprintf(stderr, "LLVOS inconsistent global program, adapter ABI or trace mode across ranks\n");
+            std::fprintf(stderr, "LLVOS inconsistent global program, launch options, adapter ABI or trace mode across ranks\n");
+        return 2;
+    }
+    if (image.compare(0, 7, "error: ") == 0) {
+        if (!world.rank) std::fprintf(stderr, "LLVOS launch %s\n", image.c_str());
         return 2;
     }
     int mainThread = 0;
     if (lifetime) mpi(MPI_Is_thread_main(&mainThread));
-    const auto domains = world.discoverShared();
+    const auto domains = world.discoverShared(hostLimit != nullptr);
     Word runId = 0;
     if (windows || protocol || lifetime || hosts) {
         if (!world.rank)
@@ -189,7 +223,7 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner) {
         // domain map. Retain the startup observations until then.
         if (lifetime) {
             life.open(RankTrace::Kind::lifetime, lifetimeDirectory, world.size, world.rank,
-                      runId, domains, llvos_image);
+                      runId, domains, image.c_str());
             const unsigned level = provided == MPI_THREAD_FUNNELED ? 1 :
                                    provided == MPI_THREAD_SERIALIZED ? 2 :
                                    provided == MPI_THREAD_MULTIPLE ? 3 : 0;
@@ -200,16 +234,16 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner) {
         }
         if (hosts) {
             world.hostTrace.open(RankTrace::Kind::host, hostDirectory, world.size, world.rank,
-                                 runId, domains, llvos_image);
+                                 runId, domains, image.c_str());
             observeHost(world.hostTrace);
         }
         if (windows)
             world.windowTrace.open(RankTrace::Kind::window, directory, world.size, world.rank,
-                                   runId, domains, llvos_image);
+                                   runId, domains, image.c_str());
         if (protocol)
             world.protocolTrace.open(RankTrace::Kind::protocol, protocolDirectory, world.size,
-                                     world.rank, runId, domains, llvos_image);
-        entry = jit.prepare(specialize(world, domains));
+                                     world.rank, runId, domains, image.c_str());
+        entry = jit.prepare(specialize(world, domains, image));
     } catch (const std::exception &e) {
         std::fprintf(stderr, "LLVOS rank %d preparation failed: %s\n", world.rank, e.what());
     }
