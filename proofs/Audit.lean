@@ -2,6 +2,7 @@ module
 
 import FinSystemProofs
 import LLVOS.Borrow
+import LLVOS.Ownership
 import LLVOS.Protocol
 import LLVOS.Protocol.VerifyTrace
 import LLVOS.CombinedTrace
@@ -19,6 +20,71 @@ import LLVOS.Specialize
 #print axioms FinSystem.discreteAdjunction
 #print axioms FinSystem.Placement.roundRobin
 #print axioms FinSystem.Placement.comp
+#print axioms LLVOS.Ownership.initialized
+#print axioms LLVOS.Ownership.initial_safe
+#print axioms LLVOS.Ownership.Distinct.lookup
+#print axioms LLVOS.Ownership.Safe.exactly_one
+#print axioms LLVOS.Ownership.Safe.byte_owner
+#print axioms LLVOS.Ownership.Safe.live
+#print axioms LLVOS.Ownership.Safe.loan_bounds
+#print axioms LLVOS.Ownership.Safe.overlap
+#print axioms LLVOS.Ownership.Safe.byte_overlap
+#print axioms LLVOS.Ownership.Safe.exclusive
+#print axioms LLVOS.Ownership.Safe.available_iff
+#print axioms LLVOS.Ownership.available_write
+#print axioms LLVOS.Ownership.free_name
+#print axioms LLVOS.Ownership.Safe.split
+#print axioms LLVOS.Ownership.Safe.merge
+#print axioms LLVOS.Ownership.Safe.alloc
+#print axioms LLVOS.Ownership.Safe.lend
+#print axioms LLVOS.Ownership.Safe.free
+#print axioms LLVOS.Ownership.wait_preserves
+#print axioms LLVOS.Ownership.close_preserves
+#print axioms LLVOS.Ownership.execute_preserves
+#print axioms LLVOS.Ownership.step_effect
+#print axioms LLVOS.Ownership.step_safe
+#print axioms LLVOS.Ownership.run_safe
+#print axioms LLVOS.Ownership.compile_prefix
+#print axioms LLVOS.Ownership.compiled_at
+#print axioms LLVOS.Ownership.consumed_forever
+#print axioms LLVOS.Ownership.partition_consumes
+#print axioms LLVOS.Ownership.partition_retired
+#print axioms LLVOS.Ownership.task_until_wait
+#print axioms LLVOS.Ownership.window_until_close
+#print axioms LLVOS.Ownership.returned_forever
+#print axioms LLVOS.Ownership.returned_until_last
+#print axioms LLVOS.Ownership.allocation_ids
+#print axioms LLVOS.Ownership.released_forever
+#print axioms LLVOS.Ownership.after_free
+#print axioms LLVOS.Ownership.Safe.inaccessible
+#print axioms LLVOS.Ownership.Numeric.Sound.transition
+#print axioms LLVOS.Ownership.Numeric.Sound.overlap
+#print axioms LLVOS.Ownership.Numeric.Sound.exclusive
+#print axioms LLVOS.Ownership.Numeric.checked_prefix
+#print axioms LLVOS.Ownership.Numeric.checked_at
+#print axioms LLVOS.Ownership.Numeric.checked_end
+#print axioms LLVOS.Ownership.Numeric.reserve_iff
+#print axioms LLVOS.Ownership.Cut.align
+#print axioms LLVOS.Ownership.verify_step
+#print axioms LLVOS.Ownership.verify_end
+#print axioms LLVOS.Ownership.Aligned.tickets
+#print axioms LLVOS.Ownership.Aligned.loans
+#print axioms LLVOS.Ownership.Aligned.backed
+#print axioms LLVOS.Ownership.Aligned.reserve_iff
+#print axioms LLVOS.Ownership.Aligned.open_window
+#print axioms LLVOS.Ownership.Cut.preserved
+#print axioms LLVOS.Ownership.Preserved.put_exclusive
+#print axioms LLVOS.Ownership.compile_ownership
+#print axioms LLVOS.Ownership.compile_ownership_at
+#print axioms LLVOS.Ownership.covers_cell_iff
+#print axioms LLVOS.Ownership.Bounded.cell_iff
+#print axioms LLVOS.Ownership.Safe.cell_owner
+#print axioms LLVOS.Ownership.Safe.placed
+#print axioms LLVOS.Ownership.Safe.cell_overlap
+#print axioms LLVOS.Ownership.Numeric.Sound.cell_overlap
+#print axioms LLVOS.Ownership.run_position
+#print axioms LLVOS.Ownership.verify_numeric_prefix
+#print axioms LLVOS.Ownership.compile_rank_prefix
 #print axioms LLVOS.World.finalize_once
 #print axioms LLVOS.World.trace_append
 #print axioms LLVOS.World.boundaries

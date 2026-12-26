@@ -140,6 +140,86 @@ private def testCompiler : IO Unit := do
   ensure (external != internal) "cross-host fallback"
   IO.println "Language, reference execution and specialization passed"
 
+-- Enumerate the small example independently of the interval proofs. Inspect
+-- each source cut, including several cuts with the very same numeric prefix.
+private def checkOwnershipCuts (text : String) : IO Unit := do
+  let src ← IO.ofExcept (Parser.parse text)
+  let checked ← IO.ofExcept (compile text)
+  let p := checked.program
+  for n in [:src.boot.length + 1] do
+    let s ← IO.ofExcept (Verify.run src Verify.initial (src.boot.take n))
+    let env ← IO.ofExcept (Check.run p #[] 0 s.code.toList)
+    let ctx := s.context
+    ensure (p.ops.extract 0 s.code.size == s.code && env.size == ctx.next) s!"image prefix {n}"
+    let owners := ctx.env.filterMap fun (key, binding) => match binding with
+      | .view v => some (key, v)
+      | _ => none
+    for (name, v) in owners do
+      ensure (Ownership.Numeric.regions env v.region == some (v.total, v.shared) &&
+        0 < v.count && v.stop ≤ v.total) s!"owner bounds {name} at {n}"
+    for i in [:env.size] do
+      if let some (.region count shared) := env[i]? then
+        for j in [:count] do
+          let covering := owners.filter fun (_, v) => v.region == i && v.first ≤ j && j < v.stop
+          ensure (covering.length == 1) s!"word {i}/{j} at {n}"
+          let v := Slice.mk i count j 1 shared
+          for mode in ([.read, .write, .accumulate 8, .accumulate 99] : List Right) do
+            let source := (ctx.available ⟨v, mode⟩).toOption.isSome
+            let numeric := (Check.reserve env v mode).toOption.isSome
+            ensure (source == numeric) s!"admission {i}/{j} at {n}"
+    let mut loanIds := #[]
+    for (key, b) in ctx.env do
+      let some id := (Ownership.Tickets.ofBinding b).map Prod.fst | continue
+      let agrees := match b, env[id]? with
+        | .pending _ (.task x) _, some (.task y) => x == y
+        | .window _ x, some (.window y) | .returned _ x, some (.returned y) => x == y
+        | _, _ => false
+      ensure (agrees && !loanIds.contains id) s!"loan {key} at {n}"
+      loanIds := loanIds.push id
+    ensure (loanIds.size == (env.filter (·.loan.isSome)).size) s!"outstanding tickets at {n}"
+  for n in [1, 2, 3, 7] do
+    let output ← IO.ofExcept (Reference.run checked n)
+    ensure (output.map (·.result) == #[20, 82]) s!"partitioned writes at size {n}"
+
+private def testOwnership : IO Unit := do
+  let text ← IO.FS.readFile "examples/ownership.llo"
+  checkOwnershipCuts text
+  for (before, after, reason) in [
+      ("wait %a", "", "wait %a"),
+      ("wait %b", "", "wait %b"),
+      ("wait %a", "wait %b", "wait %a"),
+      ("close %write", "", "close %write"),
+      ("close %r2", "%q = borrow.window write %head on 0", "close %r2"),
+      ("split %right at 2", "split %left at 2", "wait %a"),
+      ("merge %left, %mid", "merge %mid, %left", "adjacent"),
+      ("merge %left, %mid", "merge %left, %tail", "adjacent"),
+      ("release %other", "%bad = borrow.window read %whole from 1 count 1 on 0",
+        "uncommitted accumulation epoch"),
+      ("close %late", "%x, %y = split %whole at 3", "uncommitted accumulation epoch"),
+      ("close %early", "close %early\n  close %early", "open window"),
+      ("release %whole", "release %whole\n  %q = borrow.window read %whole on 0", "live region")] do
+    rejects (compile (text.replace before after)) reason
+  let boot := fun body : String => "define llo @boot() {\n" ++ body ++ "\nret void\n}"
+  let alloc := "%a = alloc i64 8 across all\n"
+  let split := alloc ++ "%b, %c = split %a at 3\n%d, %e = split %c at 2\n"
+  let merged := split ++ "%f = merge %b, %d\n%g = merge %f, %e\nrelease %g"
+  let plain ← IO.ofExcept (compile (boot (alloc ++ "release %a")))
+  let erased ← IO.ofExcept (compile (boot merged))
+  ensure (plain.encode == erased.encode && erased.program.ops.size == 2) "erased partitions"
+  for name in ["%a", "%b", "%c", "%d", "%e", "%f", "%g"] do
+    rejects (compile (boot (merged ++ s!"\n%q = borrow.window read {name} on 0"))) "live region"
+    rejects (compile (boot (merged ++ s!"\n{name} = alloc i64 1 across all"))) "duplicate"
+  rejects (compile (boot (alloc ++ "%b, %b = split %a at 1"))) "duplicate"
+  rejects (compile (boot (alloc ++ "%b, %c = split %a at 0"))) "nonempty"
+  rejects (compile (boot (split ++ "%u, %v = split %a at 2"))) "live region"
+  rejects (compile (boot (split ++ "%x = alloc i64 8 across all\n" ++
+    "%l, %r = split %x at 3\n%bad = merge %b, %r"))) "same allocation"
+  -- A legal upper-bound cut must not require enumerating the allocation.
+  let _ ← IO.ofExcept (compile (boot ("%a = alloc.shared i64 1152921504606846975 across all\n" ++
+    "%b, %c = split %a at 1152921504606846974\n%w = borrow.window read %c on 0\n" ++
+    "close %w\n%d = merge %b, %c\nrelease %d")))
+  IO.println "Source ownership, loan tickets and erased partitions passed"
+
 private def testDiagnostics : IO Unit := do
   let boot := fun body : String => "define llo @boot() {\n" ++ body ++ "\nret void\n}"
   let launch := "%a = spawn @square(i64 %pid) on all\n"
@@ -770,6 +850,7 @@ def main : IO Unit := do
   testSystems
   testMemory
   testCompiler
+  testOwnership
   testDiagnostics
   testCoTangent
   testCheckedProgram

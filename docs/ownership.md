@@ -1,0 +1,151 @@
+# Ownership at every LLO instruction boundary
+
+[`LLVOS.Ownership.compile_ownership`](../LLVOS/Ownership.lean) proves the
+R2 property for the straight-line CPU language. Its only premise is
+`LLVOS.compile text = .ok p`. It returns the parsed source and, for **every**
+decomposition `src.boot = pre ++ post`, a state of the actual source
+verifier and a state of the numeric checker satisfying `Preserved`. This
+includes the empty prefix, either side of every `split` and `merge`, and
+the full boot sequence before shutdown.
+
+For each word of every live allocation there is **exactly one owning
+source name**. An owner remains responsible for a range while lending it.
+Overlapping loans under different names are legal only for two readers or
+two contributors in the same accumulation group. A writer excludes every
+other loan on its range. Disjoint ranges remain independently usable.
+
+## Reading a proof at one cut
+
+This example uses a line count. It also works when `n` exceeds the boot
+length, in which case `take` selects the whole sequence.
+
+```lean
+import LLVOS.Ownership
+open LLVOS LLVOS.Ownership
+
+example {text : String} {p : CheckedProgram} {src : Parser.Source}
+    (ok : compile text = .ok p) (parsed : Parser.parse text = .ok src) (n : Nat) :
+    ∃ s, Verify.run src Verify.initial (src.boot.take n) = .ok s ∧
+      ∀ {r d i}, heap s r = some d → i < d.1 →
+        ∃ a, Owns s.context a r i ∧ ∀ b, Owns s.context b r i → b = a := by
+  obtain ⟨s, _, h⟩ := compile_ownership_at ok parsed n
+  exact ⟨s, h.source.reached, h.source.safe.exactly_one⟩
+```
+
+`h.source.safe` gives the logical invariant. `h.numeric.replay` gives the
+corresponding run of `Check.run` on the emitted prefix. `h.exactly_one`
+takes its live extent from the numeric slot table. `h.exclusive` concludes
+that a writer and any overlapping borrower have the same name.
+`h.tickets` relates the two checkers by ticket ID, status and range.
+
+## What the induction counts
+
+[`Verify.run`](../LLVOS/Verify.lean) drives compilation. Each step resolves
+one parsed line and executes a checked transition on the context and output
+code. A partition change emits zero operations. Every other step emits one.
+The proof folds just `alloc` and `free` over the emitted code to obtain a
+separate allocation table `heap`. Dropping all owner names for a live
+allocation would therefore violate coverage even if no alias remained.
+
+The [invariant](../LLVOS/Ownership/Basic.lean) records allocation length and
+the shared-storage flag. All owners are nonempty half-open ranges inside
+their allocation. The name table has no duplicate keys. Every pending task,
+open Window and uncommitted return has a loan contained in a single live
+owner. Distinct loans satisfy [the CoTangent rule](../CoTangent/Borrow.lean).
+
+| Transition | Preservation argument |
+| --- | --- |
+| [Allocation and free](../LLVOS/Ownership/Allocation.lean) | A fresh site starts with one complete owner. Only the complete, unloaned interval can be freed. |
+| [Split and merge](../LLVOS/Ownership/Partition.lean) | For each logical word, transport its owner name forward and recover the old name from any new owner. A word at the cut goes right. Merge accepts any ordered adjacent pair from the same allocation. The availability check prevents changing a loan's backing owner. |
+| [Task and wait](../LLVOS/Ownership/Action.lean) | A task holds a write loan. Waiting on another ticket cannot return it. |
+| [Window close](../LLVOS/Ownership/Close.lean) | A non-final additive close replaces the handle with a returned loan of the same ID, range and group. Only the last open handle of that group can settle it. |
+| [All source instructions](../LLVOS/Ownership/Step.lean) | `execute_preserves` covers every instruction. [`step_safe` and `run_safe`](../LLVOS/Ownership/Prefix.lean) lift this to parsed lines and arbitrary successful runs. |
+
+[`Retained` and `Discharge`](../LLVOS/Ownership/Effect.lean) constrain
+changes to protected bindings between adjacent states. [Interval lemmas](../LLVOS/Ownership/Interval.lean)
+derive `task_until_wait`, `window_until_close` and `returned_until_last`
+across intervening work. [`partition_retired` and `after_free`](../LLVOS/Ownership/Retire.lean)
+exclude reuse of consumed input names and access to released storage.
+`allocation_ids` proves strict increase even across frees. A site therefore
+identifies a generation within a run. Reusing sites would require a new
+argument. `verify_end` proves that no region owners or loans remain on
+either side at successful termination.
+
+## Erasure and placement
+
+There are two directions to check.
+
+* From a source cut, [`Aligned.tickets`](../LLVOS/Ownership/Erasure.lean)
+  proves a [bijection](../LLVOS/Ownership/Tickets.lean) between all outstanding
+  named loans and numeric sites. Two identical read loans still have distinct
+  tickets. `Aligned.reserve_iff` proves that for **any** proposed slice and
+  right, numeric reservation succeeds exactly when the slice is live and
+  in bounds with matching metadata and the source conflict check succeeds.
+  Source instructions also require a named parent covering the slice.
+* From a numeric cut, `verify_numeric_prefix` recovers a source cut.
+  `compile_rank_prefix` uses [`Protocol.erase_project`](../LLVOS/Protocol.lean)
+  to do the same for any prefix of a successfully bound rank plan. Several
+  source cuts can correspond to the same rank prefix.
+
+For a [checked numeric image](../LLVOS/Checked.lean) built independently of
+source, [`Numeric.checked_prefix`](../LLVOS/Ownership/NumericStep.lean)
+proves live extent agreement, bounds and loan exclusion. `Numeric.checked_at`
+also gives the preconditions of the selected memory operation, including
+the correct open mode for `sum`, `put` and `add`. Reconstructing a particular
+named partition from such an image would be ambiguous.
+
+`Safe.byte_owner` and `Safe.byte_overlap` apply at any byte inside an i64.
+For any nonempty FinSystem and placement into MPI ranks,
+[`Safe.placed`](../LLVOS/Ownership/Placement.lean) gives an in-bounds
+rank and word offset with exactly one source owner. A physical cell is
+identified by **allocation ID, rank and offset**. `Safe.cell_overlap` and
+`Numeric.Sound.cell_overlap` transport the same overlap rule through
+[CPU packing](../LLVOS/Window/Layout.lean), even with colocated PIDs.
+
+The proof concerns the Lean verifier, numeric transitions, rank projections
+and mathematical storage layout. The C++ implementation, LLVM execution
+and MPI progress remain outside this proof. [Window replay](window-traces.md)
+and [lifetime checks](lifetime-traces.md) test observed native executions
+against their respective models.
+
+## Regression example
+
+[`ownership.llo`](../examples/ownership.llo) splits eight words at 3 and
+then at absolute offset 5. While the tail task still holds `[5,8)`, the
+first two slices merge into `[0,5)`. Two readers share `[2,5)`. The first
+sum is 20. The program later closes one additive handle and commits a
+separate allocation before finishing the original epoch. The final sum
+is 82.
+
+```sh
+lake build
+lake test
+.lake/build/bin/llvos --run-ref examples/ownership.llo 3
+(cd proofs && lake build && python3 -B check_axioms.py)
+```
+
+The [R1 proof job](ci.md#proofs) checks the same declarations from a
+fresh checkout. [Lean tests](../Tests.lean) inspect every cut of the example and reject
+premature reuse. They also compare two distinct partition histories with
+byte-identical numeric images. The [MPI suite](../tests/native.py) runs
+the example at 1, 2, 3 and 7 ranks, including ranks with empty fibers.
+
+## Replay the proof terms
+
+After `lake build`, `lake env leanchecker --fresh LLVOS.Ownership` replays
+the module and its dependencies in an empty kernel environment. For an
+independent check, export the R2 declarations in the [audit](../proofs/Audit.lean)
+along with their transitive dependencies. Using the exchange format also
+works when the bundled `lean4lean` cannot read the compiler's `.olean` files.
+
+```sh
+mkdir -p build/ownership
+awk '$1 == "#print" && $2 == "axioms" && $3 ~ /^LLVOS[.]Ownership[.]/ {print $3}' \
+  proofs/Audit.lean | xargs lake env leanexport LLVOS.Ownership -- > build/ownership/proofs.ndjson
+lake env leanchecker --from-export build/ownership/proofs.ndjson
+lake env lean4lean --import build/ownership/proofs.ndjson
+```
+
+The R2 export covers 65 audited theorems. Its only axiom declarations are
+`propext`, `Classical.choice` and `Quot.sound`. The export is a local
+verification artifact and is never embedded in an LLO image.

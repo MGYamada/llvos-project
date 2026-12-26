@@ -11,7 +11,7 @@ structure Line where
   words : List String
   deriving Repr
 
-def Line.check (l : Line) (result : Except String α) : Except String α :=
+@[expose] def Line.check (l : Line) (result : Except String α) : Except String α :=
   result.mapError fun message => s!"line {l.number}: {message}"
 
 def tokenize (source : String) : List Line := Id.run do

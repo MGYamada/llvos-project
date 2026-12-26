@@ -610,6 +610,8 @@ define llo @boot() {
         program("order-a", order_a, [2], [2, 20])
         program("order-b", order_b, [2], [20, 2])
         program("memory", memory, [1, 2, 3], [8, 14, 72], ["rma", "local", "messages"], 8)
+        # Non-sibling merge, identical reads and a deferred additive return.
+        program("ownership", read("examples/ownership.llo"), [1, 2, 3, 7], {6: 20, 12: 82})
         program("shared", shared, [1, 2, 3], [154], ["shared", "local"], 17)
 
         def disagree(first, second):
