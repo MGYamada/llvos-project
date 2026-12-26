@@ -49,6 +49,8 @@ logical system. Zero or more worker definitions precede the required
 | Omitted or `system @s = flat` | One logical process per MPI rank, with the identity placement. |
 | `system @s = ring %size` | A periodic ring with one node per MPI rank. |
 | `system @s = ring M` | M positive logical nodes. PID i lives on rank i mod N for an MPI world of size N. |
+| `system @s = grid R C` | R rows and C columns. PID `r*C+c` lives on rank `(r*C+c) mod N`. Both axes have open boundaries. |
+| `system @s = grid R C periodic rows` | Wrap the row coordinate for north/south. Use `periodic cols` for west/east or `periodic both` for a torus. |
 
 A PID is a logical process ID. A site is a compiler-allocated operation ID.
 The output format is `rank=R pid=P site=S result=V`. Sites are stable across
@@ -133,6 +135,8 @@ the generated LLVM module. The compiler assigns numeric register names.
 | `%v = wait %g` | Consume the token, verify distributed membership and return the field of results. |
 | `wait %g` | Consume a group or exchange token, print its results and discard them. For bulk writes this only returns the loan. |
 | `%msg = iexchange i64 %v to next` | Send each value to its successor. The resulting field receives the previous neighbor's value. `prev` reverses the direction. |
+| `%msg = iexchange i64 %v to north` | Shift a grid field one row north. Other grid directions are `south`, `west` and `east`. |
+| `%n, %s, %w, %e = iexchange i64 %v to neighbors` | Issue four grid shifts in the listed order. Each ticket needs its own wait. |
 | `%s = reduce.add i64 %v` | Sum a full field modulo 2^64. PID 0 receives the result. |
 | `print i64 %v` | Print one record per participating PID. |
 | `release %v` | Retire a field that has no active loans. Owned fields also expire at return. |
@@ -140,17 +144,53 @@ the generated LLVM module. The compiler assigns numeric register names.
 ARG can be a literal, a covering field, `%pid`, `%nodes`, `%rank` or `%size`.
 The last two refer to physical MPI coordinates. Worker arguments are copied
 by value. Names are single-assignment even after release. Exchange requires
-a ring and a full field. Its optional `via host` qualifier is the only
+a full field and a direction supported by its layout. `next` and `prev`
+are ring directions. The optional `via host` suffix is the only
 supported transport qualifier. Multiple exchanges can read the same field.
 All read loans must end before release.
 
-At launch, local ring edges become logical copies. Remote endpoints use
+At launch, local edges become logical copies. Remote endpoints use
 MPI_Irecv and MPI_Isend. Each peer pair posts in increasing logical source
-order on one thread. The global instruction order and distinct protocol tags
-separate traffic even at ring size two. Short jobs may complete before a
+order on one thread. Global issue order separates exchanges sharing tag 0,
+even at ring size two. Short jobs may complete before a
 wait. Completion is observed explicitly. Group wait also checks that local
 completion counts sum to the declared number of participants. Idle ranks
 participate with a count of zero.
+
+### Grid neighbors
+
+Use positive literal dimensions with `R*C ≤ 2^31−1` and zero-based
+row-major coordinates. The directive `to neighbors` expands into four
+consecutive exchanges. Names are free to vary. Their positions specify
+**outgoing** directions in the fixed order north, south, west, east.
+Each result reads the node one step in the opposite direction. A missing
+source supplies the i64 value zero. A missing destination sends nothing.
+Both slots stay in the plan and neither missing endpoint creates an MPI
+request. Waiting in reverse order preserves these associations.
+
+For [grid.llo](../examples/grid.llo), the inputs are `[1,2,3,4,5,6]`
+on a 2×3 grid. The north shift gives `[4,5,6,0,0,0]`. Its reduction,
+the sum after a one-word additive Window and a worker on PID 0 each
+produce 15. With `periodic rows` the north and south shifts each give
+`[4,5,6,1,2,3]`. They keep distinct tickets even though they have the
+same peer. A periodic axis of length one likewise has two self-copies.
+An open axis of length one has two zero-filled results.
+
+### Participation and routes
+
+Flat, rings and rectangular grids are the executable layouts in v0.1.0.
+Each logical edge uses a zero-hop copy or one direct physical hop.
+General quivers, trees, hypercubes and relay execution remain future work.
+The topology grants no memory rights.
+
+A single-PID `spawn` selects a subset of workers. Local task completion
+makes the worker result ready. At the group `wait` every World rank enters
+the membership all-reduce, including ranks that ran no worker. An exchange
+wait completes local requests and releases its loan. Neither wait is a
+public barrier instruction. `reduce.add` is the public collective over
+a full field in World, rooted at the rank that owns PID 0. Shared-memory
+communicators are internal. LLO 1 exposes no subgroup collective or
+communicator-relative root.
 
 ## Distributed regions and windows
 

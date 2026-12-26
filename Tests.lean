@@ -43,10 +43,10 @@ private def testSystems : IO Unit := do
           for i in nodes do
             for d in [Direction.prev, Direction.next] do
               let route := Protocol.Direct.ring m n hn
-              let flow := FinSystem.ringExchange m d.side
+              let flow := (FinSystem.ringExchange m d.side).port
               let a := route.channel flow i
               let b := route.channel flow (neighbor i d.side)
-              ensure (b.source == a.pid && b.recvRank.isSome == a.sendRank.isSome) "matched route"
+              ensure (b.source == some a.pid && b.recvRank.isSome == a.sendRank.isSome) "matched route"
   IO.println "FinSystem and placement passed"
 
 open LLVOS.Memory in
@@ -310,6 +310,11 @@ private def testCheckedProgram : IO Unit := do
   checkBad unchecked "live field"
   checkBad ⟨.flat, #[⟨#[], .reg 1⟩], #[], none⟩ "worker register"
   checkBad ⟨.ring (.fixed 0), #[], #[], none⟩ "ring size"
+  checkBad ⟨.grid 0 1 false false, #[], #[], none⟩ "grid size"
+  checkBad ⟨.grid 65536 65536 true true, #[], #[], none⟩ "grid size"
+  checkBad (mk #[start, finish, .exchange 1 0 .north]) "direction outside"
+  checkBad ⟨.grid 2 3 false false, #[.identity], #[start, finish, .exchange 1 0 .prev], none⟩
+    "direction outside"
   checkBad (mk #[.spawn 0 1 .pid .all]) "unknown worker"
   checkBad (mk #[.spawn 0 0 .pid (.one 2)]) "logical process"
   checkBad (mk #[start, finish, start]) "fresh site"
@@ -339,6 +344,7 @@ private def testCheckedProgram : IO Unit := do
   let checked ← IO.ofExcept good.check
   ensure ((← IO.ofExcept (CheckedProgram.decode checked.encode)).program == good) "verified image"
   rejects (CheckedProgram.decode checked.windowImageV2) "unsupported LLVOS image version 2"
+  rejects (CheckedProgram.decode checked.imageV3) "unsupported LLVOS image version 3"
   rejects (CheckedProgram.decode (wireImage good 99)) "unsupported LLVOS image version"
   rejects (CheckedProgram.decode good.encode) "version"
   let shared ← parseFile "examples/shared.llo"
@@ -390,6 +396,37 @@ private def testLaunch : IO Unit := do
   IO.println "Launch agreement, PID coverage, domain leaders and aggregate admission passed"
 
 open LLVOS.Protocol in
+private def testGrid : IO Unit := do
+  let text ← IO.FS.readFile "examples/grid.llo"
+  for (replacement, error) in [("grid 0 3", "grid size"), ("grid 3 0", "grid size"),
+      ("grid 65536 65536", "grid size"), ("grid 2 3 periodic x", "periodic rows"),
+      ("ring 6", "direction outside")] do
+    rejects (compile (text.replace "grid 2 3" replacement)) error
+  rejects (compile (text.replace "on 0" "on 6")) "outside grid"
+  rejects (compile (text.replace "to neighbors" "to neighbors via device")) "CPU exchange only"
+  rejects (compile (text.replace "  %north = wait %n" "")) "borrowed"
+  for (suffix, totals) in [("", #[15,6,16,12]), (" periodic rows", #[21,21,16,12]),
+      (" periodic cols", #[15,6,21,21]), (" periodic both", #[21,21,21,21])] do
+    let p ← IO.ofExcept (compile (text.replace "grid 2 3" ("grid 2 3" ++ suffix)))
+    let plan ← IO.ofExcept (bind p 2)
+    let a := plan.project 0
+    let ports := a.steps.filterMap fun step => match step with
+      | .exchange _ _ dir _ => some dir
+      | _ => none
+    ensure (ports == [.north,.south,.west,.east]) "Cartesian order"
+    let check := fun steps => plan.accepts (fun r =>
+      if r.val == 0 then { a with steps } else plan.project r)
+    let some n := a.steps[2]? | throw (IO.userError "missing north")
+    let some s := a.steps[3]? | throw (IO.userError "missing south")
+    ensure (check a.steps && !check (a.steps.eraseIdx 2) &&
+      !check ((a.steps.set 2 s).set 3 n)) "drop or reorder grid tickets"
+    let result ← IO.ofExcept (Reference.run p 2)
+    let values := (List.range' 1 4).map fun ticket =>
+      ((result.filter (·.site == ticket)).map (·.result.toNat)).toList.sum
+    ensure (values.toArray == totals) "nonperiodic and periodic reductions"
+  IO.println "Grid slots, axis bounds, reverse waits and boundary values passed"
+
+open LLVOS.Protocol in
 private def testProtocol : IO Unit := do
   -- Same collective signatures, distinct inputs. The global order must
   -- survive projection, even on ranks with no logical work.
@@ -429,15 +466,15 @@ define llo @boot() {
   let ringPlan ← IO.ofExcept (Protocol.bind stencil 2)
   let left := ringPlan.project 0
   let some (Step.exchange id src dir rows) := left.steps[2]? | throw (IO.userError "missing exchange")
-  ensure (rows.map (·.pid) == [0,2,4,6] && rows.map (·.source) == [6,1,3,5] &&
-    rows.map (·.destination) == [1,3,5,0]) "ring PID projection"
+  ensure (rows.map (·.pid) == [0,2,4,6] && rows.map (·.source) == [6,1,3,5].map some &&
+    rows.map (·.destination) == [1,3,5,0].map some) "ring PID projection"
   let replace := fun (links : List Channel) =>
     let steps := left.steps.set 2 (.exchange id src dir links)
     ringPlan.accepts (fun r => if r.val == 0 then { left with steps } else ringPlan.project r)
   ensure (replace rows && !replace rows.reverse && !replace (rows.drop 1)) "exchange sequence"
   let row :: rest := rows | throw (IO.userError "missing local row")
   ensure (!replace ({ row with sendRank := none } :: rest)) "lost remote send"
-  ensure (!replace ({ row with source := 1 } :: rest)) "wrong logical receive"
+  ensure (!replace ({ row with source := some 1 } :: rest)) "wrong logical receive"
   let dual := fun n => ringExchange n Side.next
   let reverse := fun n => ringExchange n Side.prev
   for m in [1,2] do
@@ -902,6 +939,7 @@ def main : IO Unit := do
   testCoTangent
   testCheckedProgram
   testLaunch
+  testGrid
   testProtocol
   testWindowProtocol
   testNativeTrace

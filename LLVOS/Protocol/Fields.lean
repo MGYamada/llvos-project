@@ -52,40 +52,48 @@ def partials (t : Trace) (dest : Nat) : List UInt64 :=
 def partialValues (actual : Fin n → Trace) (dest : Nat) :=
   (List.finRange n).flatMap fun r => partials (actual r) dest
 
+/-- A real edge carries a sender rank and PID. A missing incoming
+    neighbor contributes a zero on the receiving rank without a sender. -/
 structure Arrival where
-  origin : Nat
-  source : Nat
+  sender : Option (Nat × Nat)
   remote : Bool
   result : Located
   deriving DecidableEq, Repr
+
+def Arrival.source (a : Arrival) : Option Nat := a.sender.map Prod.snd
 
 def arrivals (actual : Fin n → Trace) (ticket : Nat) : List Arrival :=
   (List.finRange n).flatMap fun r =>
     (actual r).toList.filterMap fun e => do
       guard (e.handle == ticket)
       match e.kind, e.args.toList with
-      | "copy", [_, _, src, dst, v] => some ⟨r.val, src, false, r.val, dst, v.toUInt64⟩
-      | "received", [_, _, src, dst, peer, 0, 1, v, _] => some ⟨peer, src, true, r.val, dst, v.toUInt64⟩
+      | "boundary", [_, _, dst, 0] => some ⟨none, false, r.val, dst, 0⟩
+      | "copy", [_, _, src, dst, v] => some ⟨some (r.val, src), false, r.val, dst, v.toUInt64⟩
+      | "received", [_, _, src, dst, peer, 0, 1, v, _] =>
+        some ⟨some (peer, src), true, r.val, dst, v.toUInt64⟩
       | _, _ => none
 
-def routed (d : Direct S n) (flow : FinSystem.Exchange S) (inputs : Inputs) (src : Nat)
+def routed (d : Direct S n) (flow : FinSystem.Port S) (inputs : Inputs) (src : Nat)
     (y : S.Node) : Arrival :=
-  let x := flow.source y
-  ⟨d.rank x, d.index x, d.rank x != d.rank y, d.rank y, d.index y, valueAt inputs src (d.index x)⟩
+  let source := flow.source y
+  ⟨source.map fun x => (d.rank x, d.index x),
+    source.any fun x => d.rank x != d.rank y,
+    d.rank y, d.index y, source.elim 0 fun x => valueAt inputs src (d.index x)⟩
 
 def ids (plan : Plan S n) := (S.nodes.list ()).map plan.transport.index
 
 def fiber (plan : Plan S n) (r : Fin n) := (plan.project r).pids.mergeSort
 
 def delivered (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
-    (ticket src : Nat) (flow : FinSystem.Exchange S) : Prop :=
+    (ticket src : Nat) (flow : FinSystem.Port S) : Prop :=
   let xs := arrivals actual ticket
-  xs.Perm ((S.nodes.list ()).map (routed plan.transport flow inputs src)) ∧
+  let d := plan.transport
+  xs.Perm ((S.nodes.list ()).map (routed d flow inputs src)) ∧
     (located actual "published" ticket).Perm (xs.map Arrival.result) ∧
-    (located actual "published" src).Perm
-      (xs.map fun x => (x.origin, x.source, x.result.2.2)) ∧
-    ∀ x ∈ xs, inputs.lookup src x.source = some x.result.2.2 ∧
-      inputs.lookup ticket x.result.2.1 = some x.result.2.2
+    (located actual "published" src).Perm ((S.nodes.list ()).map fun x =>
+      (d.rank x, d.index x, valueAt inputs src (d.index x))) ∧
+    ∀ x ∈ xs, inputs.lookup ticket x.result.2.1 = some x.result.2.2 ∧
+      ∀ sender ∈ x.sender, inputs.lookup src sender.2 = some x.result.2.2
 
 def joined (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
     (ticket : Nat) (members : Target) : Prop :=

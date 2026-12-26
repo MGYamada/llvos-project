@@ -8,8 +8,11 @@ rank that owns PID zero?
 ## Capture and check
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and rebuild the program with adapter ABI 3. Use a fresh private directory
+and rebuild the program with adapter ABI 4. Use a fresh private directory
 visible to all ranks. Files contain the checked image and application values.
+The current checker also accepts complete version 3 images for Flat and
+ring programs. Every rank and trace kind in one run must agree on the
+image revision, run ID and placement. Grid programs require version 4.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -97,13 +100,16 @@ no authentication or integrity protection.
 
 Each event begins with its kind, zero-based numeric instruction position
 and ticket, site or memory handle. The remaining fields are decimal
-unsigned words. Direction 0 means `next` and direction 1 means `prev`.
+unsigned words. Direction codes 0 through 5 denote `next`, `prev`,
+`north`, `south`, `west` and `east` in that order.
 A header below consists of the input site, direction, source PID and
 destination PID. A peer is a physical rank.
 
 | Event | Remaining fields | Observation |
 | --- | --- | --- |
 | `exchange` | input, direction, rows | Entry into the exchange adapter, including empty fibers |
+| `boundary` | input, direction, destination PID, zero | Missing incoming slot filled locally |
+| `no-send` | input, direction, source PID | Missing outgoing slot, no send posted |
 | `copy` | header, value | Local delivery to a distinct result slot |
 | `irecv` | header, peer, tag, count | Successful receive post |
 | `isend` | header, peer, tag, count, value | Successful send post with a snapshot taken before posting |
@@ -143,9 +149,9 @@ The pure `certify` function performs three checks.
    `Aligned.statuses` relate payloads and headers to their peers. Sorting
    completions by issue step preserves order within each ticket.
 3. [Field accounting](../LLVOS/Protocol/Fields.lean) checks observed
-   copies, receipts, publications, membership, local contributions and
+   copies, boundary values, receipts, publications, membership, local contributions and
    root results independently of event replay. [Delivery](../LLVOS/Protocol/Delivery.lean)
-   proves exact source and destination coverage and the equality of
+   proves exact active source and destination coverage and the equality of
    every join result to the sum of local counts.
    [Reduction](../LLVOS/Protocol/Reduction.lean) regroups the PID values
    by rank using `CoTangent.i64_regroup` over addition modulo `2^64`.
@@ -153,8 +159,10 @@ The pure `certify` function performs three checks.
 The source-level theorems `CheckedTrace.exchange`, `wait` and `reduce`
 take an instruction lookup in the original checked program.
 `CheckedTrace.exchange_reduce` additionally shows that reducing an
-exchanged field uses a permutation of the original values and publishes
-their original sum once, on the owner of PID zero. This covers equal
+exchanged field uses a permutation of the active source values padded
+with boundary zeros. Its sum is published once on the owner of PID zero.
+All sources are active for rings and wrapped axes. The [grid tests](../tests/grid.py)
+also check open axes, including the all-boundary case. This covers equal
 values, wraparound, reversed waits, idle ranks and unprinted results.
 
 ## Independent runtime checks and limits

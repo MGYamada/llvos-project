@@ -197,7 +197,7 @@ static void exchange(Runtime *rt, Word step, Word site, Word src, Word direction
                      const Word *table, Word count) {
     guarded([&] {
         require(count <= INT_MAX / 2, "MPI request count exceeds the native limit");
-        require(direction <= 1 && (table || !count), "invalid exchange descriptor");
+        require(direction <= 5 && (table || !count), "invalid exchange descriptor");
         rt->advance(step);
         require(rt->pending.try_emplace(site).second, "duplicate exchange");
         auto &group = rt->pending.at(site);
@@ -213,21 +213,30 @@ static void exchange(Runtime *rt, Word step, Word site, Word src, Word direction
         group.loan = rt->fields.at(src);
         if (life) life.event("read-loan", step, site, src, group.loan.use_count() - 1);
         group.requests.reserve(2 * count);
-        constexpr Word local = UINT64_MAX;
+        constexpr Word local = UINT64_MAX, absent = UINT64_MAX;
         constexpr int tag = 0, words = 1;
         // Each row is [pid, incoming source, destination, receive rank, send rank].
+        // All ones in a PID column marks a boundary. In a rank column it
+        // means no remote peer, including a colocated logical neighbor.
         // Both ends post messages in increasing logical source order. Every
         // operation is issued by one thread in global program order. Thus a
         // fixed tag suffices even when many logical edges have the same peer.
         std::vector<const Word *> receives, sends;
         for (Word i = 0; i < count; ++i) {
             auto row = table + 5 * i;
-            if (row[3] == local) {
+            if (row[1] == absent) {
+                require(direction >= 2 && row[3] == local, "invalid missing input");
+                require(group.result->emplace(row[0], 0).second, "duplicate boundary destination");
+                trace.event("boundary", step, site, src, direction, row[0], 0);
+            } else if (row[3] == local) {
                 auto [it, ok] = group.result->emplace(row[0], group.loan->at(row[1]));
                 require(ok, "duplicate exchange destination");
                 trace.event("copy", step, site, src, direction, row[1], row[0], it->second);
             } else receives.push_back(row);
-            if (row[4] != local) sends.push_back(row);
+            if (row[2] == absent) {
+                require(direction >= 2 && row[4] == local, "invalid missing output");
+                trace.event("no-send", step, site, src, direction, row[0]);
+            } else if (row[4] != local) sends.push_back(row);
         }
         std::sort(receives.begin(), receives.end(), [](auto a, auto b) { return a[1] < b[1]; });
         for (const auto row : receives) {

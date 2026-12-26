@@ -11,12 +11,12 @@ public section
 namespace LLVOS.Protocol
 open FinSystem
 
-/-- One logical channel per PID. A missing peer denotes a local copy.
-    Direction and field identities are carried by the enclosing exchange. -/
+/-- An absent logical endpoint is a boundary. A present endpoint with
+    no remote rank is a local copy, including a self-neighbor. -/
 structure Channel where
   pid : Nat
-  source : Nat
-  destination : Nat
+  source : Option Nat
+  destination : Option Nat
   recvRank : Option Nat
   sendRank : Option Nat
   deriving Repr, DecidableEq, Lean.ToJson, Lean.FromJson
@@ -87,31 +87,37 @@ theorem Direct.rank_eq_iff (d : Direct S n) (x y : S.Node) :
 
 def peer (here there : Nat) : Option Nat := if here = there then none else some there
 
-def Direct.channel (d : Direct S n) (e : Exchange S) (x : S.Node) : Channel :=
-  ⟨d.index x, d.index (e.source x), d.index (e.target x),
-    peer (d.rank x) (d.rank (e.source x)), peer (d.rank x) (d.rank (e.target x))⟩
+def Direct.channel (d : Direct S n) (e : Port S) (x : S.Node) : Channel :=
+  ⟨d.index x, (e.source x).map d.index, (e.target x).map d.index,
+    (e.source x).bind fun y => peer (d.rank x) (d.rank y),
+    (e.target x).bind fun y => peer (d.rank x) (d.rank y)⟩
 
-/-- The actual endpoint records used by lowering agree on both the logical
-    message identity and the physical peer pair. -/
-theorem Direct.endpoints (d : Direct S n) (e : Exchange S) (x : S.Node) :
+/-- Present endpoints retain the same logical edge and physical peer pair. -/
+theorem Direct.endpoints (d : Direct S n) (e : Port S) (x y : S.Node)
+    (sent : e.target x = some y) :
     let tx := d.channel e x
-    let rx := d.channel e (e.target x)
-    tx.pid = rx.source ∧ tx.destination = rx.pid ∧
+    let rx := d.channel e y
+    some tx.pid = rx.source ∧ tx.destination = some rx.pid ∧
       ((tx.sendRank = none ∧ rx.recvRank = none) ∨
-       (tx.sendRank = some (d.rank (e.target x)) ∧ rx.recvRank = some (d.rank x))) := by
-  have inv : e.source (e.target x) = x := e.receive_send x
-  by_cases h : d.rank x = d.rank (e.target x)
-  · simp [channel, peer, inv, h]
-  · simp [channel, peer, inv, h, Ne.symm h]
+       (tx.sendRank = some (d.rank y) ∧ rx.recvRank = some (d.rank x))) := by
+  have inv := (e.matched x y).mp sent
+  by_cases h : d.rank x = d.rank y
+  · simp [channel, peer, sent, inv, h]
+  · simp [channel, peer, sent, inv, h, Ne.symm h]
 
-theorem Direct.remote (d : Direct S n) (e : Exchange S) (x : S.Node)
-    (ne : d.placement.node x ≠ d.placement.node (e.target x)) :
-    (d.channel e x).sendRank = some (d.rank (e.target x)) ∧
-    (d.channel e (e.target x)).recvRank = some (d.rank x) := by
-  have ranks : d.rank x ≠ d.rank (e.target x) := fun eq => ne (Fin.ext eq)
-  rcases (d.endpoints e x).2.2 with localCopy | hop
-  · simp [channel, peer, ranks] at localCopy
+theorem Direct.remote (d : Direct S n) (e : Port S) (x y : S.Node)
+    (sent : e.target x = some y) (ne : d.placement.node x ≠ d.placement.node y) :
+    (d.channel e x).sendRank = some (d.rank y) ∧
+    (d.channel e y).recvRank = some (d.rank x) := by
+  have ranks : d.rank x ≠ d.rank y := fun eq => ne (Fin.ext eq)
+  rcases (d.endpoints e x y sent).2.2 with localCopy | hop
+  · simp [channel, peer, sent, ranks] at localCopy
   · exact hop
+
+theorem Direct.boundary (d : Direct S n) (e : Port S) (y : S.Node)
+    (missing : e.source y = none) :
+    (d.channel e y).source = none ∧ (d.channel e y).recvRank = none := by
+  simp [channel, missing]
 
 /-- World collects one unsigned i64 per physical rank. A join counts
     completed PIDs, including a zero from an idle rank. A sum names the
@@ -133,7 +139,7 @@ inductive Step (Links Root : Type) where
   | memory (action : MemoryOp)
   deriving Repr, DecidableEq, Lean.ToJson, Lean.FromJson
 
-abbrev GlobalStep (S : FinSystem) := Step (Exchange S) S.Node
+abbrev GlobalStep (S : FinSystem) := Step (Port S) S.Node
 abbrev LocalStep := Step (List Channel) Nat
 
 structure Plan (S : FinSystem) (n : Nat) where
@@ -149,7 +155,7 @@ def Direct.collective (d : Direct S n) : Collective S.Node → Collective Nat
   | .join ticket members dest => .join ticket members dest
   | .sum site input root => .sum site input (d.rank root)
 
-def Direct.channels (d : Direct S n) (e : Exchange S) (r : Fin n) : List Channel :=
+def Direct.channels (d : Direct S n) (e : Port S) (r : Fin n) : List Channel :=
   (d.placement.fiber r).map (d.channel e)
 
 private theorem peer_eq_some {a b : Fin n} (h : a ≠ b) (c : Fin n) :
@@ -157,35 +163,49 @@ private theorem peer_eq_some {a b : Fin n} (h : a ≠ b) (c : Fin n) :
   simp only [peer, Fin.ext_iff] at *
   split <;> simp_all <;> omega
 
+private theorem filterMap_congr {α β : Type} {f g : α → Option β} {xs : List α}
+    (eq : ∀ x ∈ xs, f x = g x) : xs.filterMap f = xs.filterMap g := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [List.filterMap_cons, List.filterMap_cons, eq x (by simp), ih (fun y hy => eq y (by simp [hy]))]
+
 /-- Read the two posting queues from the actual projected table. For
     distinct physical ranks, sorting by logical source yields an identical
     sequence, even when a single MPI tag is reused for parallel messages. -/
-theorem Direct.channel_fifo (d : Direct S n) (e : Exchange S) (a b : Fin n) (h : a ≠ b) :
+theorem Direct.channel_fifo (d : Direct S n) (e : Port S) (a b : Fin n) (h : a ≠ b) :
     (((d.channels e a).filter fun c => c.sendRank == some b.val).map (·.pid)).mergeSort =
-    (((d.channels e b).filter fun c => c.recvRank == some a.val).map (·.source)).mergeSort := by
+    (((d.channels e b).filter fun c => c.recvRank == some a.val).filterMap (·.source)).mergeSort := by
   let _ : DecidableEq (FinSystem.flat n).Node := inferInstanceAs (DecidableEq (Fin n))
   have tx : ((d.channels e a).filter fun c => c.sendRank == some b.val).map (·.pid) =
       (e.sends d.placement a b).map d.index := by
-    unfold channels Exchange.sends
+    unfold channels Port.sends
     rw [List.filter_map, List.map_map]
     apply congrArg (List.map d.index)
     apply List.filter_congr
     intro x hx
     have here := (d.placement.mem_fiber x a).mp hx
     apply Bool.eq_iff_iff.mpr
-    simp [Function.comp, channel, rank, here]
-    exact peer_eq_some h _
-  have rx : ((d.channels e b).filter fun c => c.recvRank == some a.val).map (·.source) =
+    cases he : e.target x with
+    | none => simp [Function.comp, channel, he]
+    | some y =>
+      simp [Function.comp, channel, rank, here, he]
+      exact (peer_eq_some h _).trans ⟨congrArg some, Option.some.inj⟩
+  have rx : ((d.channels e b).filter fun c => c.recvRank == some a.val).filterMap (·.source) =
       (e.receives d.placement a b).map d.index := by
-    unfold channels Exchange.receives
-    rw [List.filter_map, List.map_map, List.filter_map, List.map_map]
-    apply congrArg (List.map (d.index ∘ e.source))
-    apply List.filter_congr
-    intro x hx
-    have here := (d.placement.mem_fiber x b).mp hx
-    apply Bool.eq_iff_iff.mpr
-    simp [Function.comp, channel, rank, here]
-    exact peer_eq_some (Ne.symm h) _
+    unfold channels Port.receives
+    rw [List.filterMap_filter, List.filterMap_map, List.filter_filterMap, List.map_filterMap]
+    apply filterMap_congr
+    intro y hy
+    have here := (d.placement.mem_fiber y b).mp hy
+    cases he : e.source y with
+    | none => simp [Function.comp, channel, he]
+    | some x =>
+      simp [Function.comp, channel, rank, here, he, Option.filter]
+      apply ite_congr _ (fun _ => rfl) (fun _ => rfl)
+      apply propext
+      refine (peer_eq_some (Ne.symm h) (d.placement.node x)).trans ?_
+      exact (@decide_eq_true_iff _ (decEq (α := Fin n) (d.placement.node x) a)).symm
   rw [tx, rx]
   exact e.peer_fifo d.placement d.index a b
 
@@ -234,7 +254,7 @@ def traffic (q : Queue) (other : Nat) : LocalStep → List Message
     let rows : List Channel := rows
     let ids : List Nat := match q with
       | .sends => (rows.filter fun c => c.sendRank == some other).map (·.pid)
-      | .receives => (rows.filter fun c => c.recvRank == some other).map (·.source)
+      | .receives => (rows.filter fun c => c.recvRank == some other).filterMap (·.source)
     ids.mergeSort.map fun pid => ⟨id, src, dir, pid⟩
   | _ => []
 
@@ -304,11 +324,11 @@ theorem Plan.accepted_partition (p : Plan S n) (family : Fin n → Projection)
   rw [funext ((p.accepts_iff family).mp ok)]
   exact p.partition
 
-private def bindStep (root : S.Node) (exchange : Option (Direction → Exchange S)) :
+private def bindStep (root : S.Node) (exchange : Option (Direction → Port S)) :
     Op → Except String (GlobalStep S)
   | .spawn id worker arg target => .ok (.spawn id worker arg target)
   | .exchange id src dir => do
-    let some flow := exchange | throw "exchange requires a ring"
+    let some flow := exchange | throw "exchange requires a ring or grid"
     return .exchange id src dir (flow dir)
   | .wait id t dest => .ok (.world (.join id t dest))
   | .reduce id src => .ok (.world (.sum id src root))
@@ -319,6 +339,24 @@ private def bindStep (root : S.Node) (exchange : Option (Direction → Exchange 
 @[expose] def system (n : Nat) : Layout → FinSystem
   | .flat => .flat n
   | .ring count => .ring ((Layout.ring count).size n)
+  | .grid rows cols pr pc => .grid rows cols pr pc
+
+/-- The numeric checker restricts grid instructions to the four Cartesian
+    directions before binding. A vertical shift changes the row coordinate. -/
+def gridPort (rows cols : Nat) (pr pc : Bool) (dir : Direction) : Port (grid rows cols pr pc) :=
+  match dir with
+  | .north | .south => (Port.axisPort rows pr dir.side).left (axis cols pc)
+  | _ => Port.right (axis rows pr) (Port.axisPort cols pc dir.side)
+
+def gridPid {rows cols : Nat} (x : Fin rows × Fin cols) : Nat := cols * x.1.val + x.2.val
+
+theorem gridPid_injective {rows cols : Nat} {x y : Fin rows × Fin cols}
+    (eq : gridPid x = gridPid y) : x = y := by
+  apply Prod.ext <;> apply Fin.ext
+  · have h := congrArg (· / cols) eq
+    simpa [gridPid, Nat.mul_add_div x.2.pos, Nat.div_eq_of_lt x.2.isLt, Nat.div_eq_of_lt y.2.isLt] using h
+  · have h := congrArg (· % cols) eq
+    simpa [gridPid, Nat.mul_add_mod, Nat.mod_eq_of_lt x.2.isLt, Nat.mod_eq_of_lt y.2.isLt] using h
 
 private def resolve (ops : List Op) (n : Nat) (hn : 0 < n)
     (rank : Nat → Fin n) (policy : Launch) :
@@ -329,10 +367,17 @@ private def resolve (ops : List Op) (n : Nat) (hn : 0 < n)
   | .ring count => do
     let m := (Layout.ring count).size n
     if hm : 0 < m then
-      let flow := fun dir : Direction => ringExchange m dir.side
+      let flow := fun dir : Direction => (ringExchange m dir.side).port
       let steps ← ops.mapM (bindStep (S := .ring m) (⟨0, hm⟩ : Fin m) (some flow))
       return ⟨(Direct.ring m n hn).configure rank policy, steps⟩
     else throw "empty ring"
+  | .grid rows cols pr pc => do
+    if valid : 0 < rows ∧ 0 < cols then
+      let root : Fin rows × Fin cols := (⟨0, valid.1⟩, ⟨0, valid.2⟩)
+      let flow := gridPort rows cols pr pc
+      let steps ← ops.mapM (bindStep (S := grid rows cols pr pc) root (some flow))
+      return ⟨.byPid (grid rows cols pr pc) gridPid gridPid_injective rank policy.windows, steps⟩
+    else throw "empty grid"
 
 /-- Static checking deliberately leaves %size unresolved. At launch bind
     the system and global protocol once, before choosing any local rank. -/
@@ -353,23 +398,24 @@ def bind (p : CheckedProgram) (n : Nat) :
   | .release field => .release field
   | .memory op => .memory op
 
-/-- The actual labeled permutation selected by the layout. Even when
+/-- The actual labeled partial matching selected by the layout. Even when
     next and prev have identical endpoints they use distinct ring edges. -/
-@[expose] def ports (n : Nat) : (layout : Layout) → Option (Direction → Exchange (system n layout))
+@[expose] def ports (n : Nat) : (layout : Layout) → Option (Direction → Port (system n layout))
   | .flat => none
-  | .ring count => some (fun dir => ringExchange ((Layout.ring count).size n) dir.side)
+  | .ring count => some (fun dir => (ringExchange ((Layout.ring count).size n) dir.side).port)
+  | .grid rows cols pr pc => some (gridPort rows cols pr pc)
 
-private def selected (flow : Option (Direction → Exchange S)) : GlobalStep S → Prop
+private def selected (flow : Option (Direction → Port S)) : GlobalStep S → Prop
   | .exchange _ _ dir e => flow.map (· dir) = some e
   | _ => True
 
-private theorem erase_one (root : S.Node) (flow : Option (Direction → Exchange S))
+private theorem erase_one (root : S.Node) (flow : Option (Direction → Port S))
     {op : Op} {step : GlobalStep S}
     (h : bindStep root flow op = .ok step) : step.erase = op ∧ selected flow step := by
   cases op <;> cases flow <;> simp [bindStep, pure, Except.pure, throw, throwThe] at h <;>
     subst step <;> exact ⟨rfl, by first | exact True.intro | rfl⟩
 
-private theorem erase_many (root : S.Node) (flow : Option (Direction → Exchange S))
+private theorem erase_many (root : S.Node) (flow : Option (Direction → Port S))
     (ops : List Op) {steps : List (GlobalStep S)}
     (h : ops.mapM (bindStep root flow) = .ok steps) :
     steps.map Step.erase = ops ∧ ∀ x ∈ steps, selected flow x := by
@@ -418,12 +464,28 @@ private theorem erase_resolve (ops : List Op) (hn : 0 < n) (layout : Layout)
     split at ok
     · rename_i hm
       let m := (Layout.ring count).size n
-      let flow := fun dir : Direction => ringExchange m dir.side
+      let flow := fun dir : Direction => (ringExchange m dir.side).port
       cases hs : ops.mapM (bindStep (S := .ring m) (⟨0, hm⟩ : Fin m) (some flow)) with
       | error => rw [hs] at ok; contradiction
       | ok steps =>
         rw [hs] at ok
         have eq : Plan.mk ((Direct.ring m n hn).configure rank policy) steps = p := Except.ok.inj ok
+        rw [← eq]
+        exact erase_many _ _ _ hs
+    · contradiction
+  | grid rows cols pr pc =>
+    unfold resolve at ok
+    dsimp only at ok
+    split at ok
+    · rename_i valid
+      let root : Fin rows × Fin cols := (⟨0, valid.1⟩, ⟨0, valid.2⟩)
+      let flow := gridPort rows cols pr pc
+      cases hs : ops.mapM (bindStep (S := FinSystem.grid rows cols pr pc) root (some flow)) with
+      | error => rw [hs] at ok; contradiction
+      | ok steps =>
+        rw [hs] at ok
+        have eq : Plan.mk (.byPid (FinSystem.grid rows cols pr pc) gridPid gridPid_injective
+          rank policy.windows) steps = p := Except.ok.inj ok
         rw [← eq]
         exact erase_many _ _ _ hs
     · contradiction

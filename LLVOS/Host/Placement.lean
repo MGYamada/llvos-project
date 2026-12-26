@@ -161,10 +161,11 @@ def Placement.locate (h : Placement domains observed) {S : FinSystem}
   (h.hosts (d.placement.node x)).boot
 
 theorem Placement.remote (h : Placement domains observed) {S : FinSystem}
-    (d : Protocol.Direct S n) (flow : FinSystem.Exchange S) (x : S.Node)
-    (ne : h.locate d x ≠ h.locate d (flow.target x)) :
-    (d.channel flow x).sendRank = some (d.rank (flow.target x)) ∧
-    (d.channel flow (flow.target x)).recvRank = some (d.rank x) := by
-  exact d.remote flow x (fun eq => ne (congrArg (fun r => (h.hosts r).boot) eq))
+    (d : Protocol.Direct S n) (flow : FinSystem.Port S) (x y : S.Node)
+    (sent : flow.target x = some y)
+    (ne : h.locate d x ≠ h.locate d y) :
+    (d.channel flow x).sendRank = some (d.rank y) ∧
+    (d.channel flow y).recvRank = some (d.rank x) := by
+  exact d.remote flow x y sent (fun eq => ne (congrArg (fun r => (h.hosts r).boot) eq))
 
 end LLVOS.Host

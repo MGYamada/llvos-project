@@ -105,6 +105,38 @@ theorem sources (p : Port S) :
   intro x
   simp [List.mem_filterMap, S.nodes.complete, Option.isSome_iff_exists, p.matched]
 
+private theorem pad {α β : Type} (f : α → Option α) (xs : List α) (z : β) (v : α → β) :
+    (xs.map fun x => (f x).elim z v).Perm
+      ((xs.filterMap f).map v ++ List.replicate (xs.length - (xs.filterMap f).length) z) := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    cases hx : f x with
+    | some y => simpa [hx] using ih.cons (v y)
+    | none =>
+      have le := List.length_filterMap_le f xs
+      have len : xs.length + 1 - (xs.filterMap f).length =
+          xs.length - (xs.filterMap f).length + 1 := by omega
+      simpa [hx, len, List.replicate_succ] using List.perm_cons_append_cons z ih
+
+/-- A shift retains exactly the values of nodes with outgoing edges.
+    Fill the remaining slots with the boundary value. -/
+theorem filled {α : Type} (p : Port S) (z : α) (v : S.Node → α) :
+    ((S.nodes.list ()).map fun y => (p.source y).elim z v).Perm
+      ((S.nodes.list ()).map fun x => if (p.target x).isSome then v x else z) := by
+  let keep := fun x => (p.target x).isSome
+  have a := pad p.source (S.nodes.list ()) z v
+  have b := pad (Option.guard keep) (S.nodes.list ()) z v
+  rw [List.filterMap_eq_filter] at b
+  rw [p.sources.length_eq] at a
+  have eq : (fun x => (Option.guard keep x).elim z v) =
+      fun x => if (p.target x).isSome then v x else z := by
+    funext x
+    unfold Option.guard keep
+    split <;> rfl
+  rw [eq] at b
+  exact a.trans (((p.sources.map v).append_right _).trans b.symm)
+
 def sends [DecidableEq T.Node] (p : Port S) (φ : Placement S T) (a b : T.Node) :=
   (φ.fiber a).filter fun x => decide ((p.target x).map φ.node = some b)
 

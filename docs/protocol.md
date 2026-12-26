@@ -55,11 +55,20 @@ The versioned image stores the numeric IR without Lean proof terms.
 ### Logical protocol and physical placement
 
 `Protocol.bind p n` checks launch bounds and returns a plan indexed by
-`Protocol.system n p.program.layout`. A [FinSystem exchange](../FinSystem/Protocol.lean)
-chooses a labeled outgoing edge for every source. Its destination function
-and incoming-source function are inverses. This models a permutation
-exchange, including self-loops and parallel ports. The ring constructors
-provide the proofs for either direction.
+`Protocol.system n p.program.layout`. Each [FinSystem port](../FinSystem/Port.lean)
+has two partial functions, `target` and `source`. Each defined target has
+an edge witness. PID x sends to y exactly when y receives from x. A
+[permutation exchange](../FinSystem/Protocol.lean) embeds as a port with
+all endpoints present. Each grid direction lifts one axis of the box
+product. An open boundary can remove a send, a receive or both.
+
+`to neighbors` expands in north, south, west, east order. The four
+instructions have distinct tickets even for identical peers or self-loops.
+`llvos --emit-protocol examples/grid.llo 3 0` shows the optional logical
+endpoints as a PID or `null`. An absent peer rank with a present source
+means a local copy. An absent source supplies zero. A missing destination
+produces no send. [Grid semantics](llo.md#grid-neighbors) also specify the
+result and the limits of participation.
 
 [LLVOS.Protocol](../LLVOS/Protocol.lean) interprets this global sequence
 through a placement into `flat n`. A `Direct` placement carries an injective
@@ -69,7 +78,8 @@ placements supply these proofs without enumerating Flat edges. The optional
 `Program.checkLaunch` validates a complete optional [PID table](llo.md#launch-policy).
 The interpreter and `Direct.byPid` consume the same rank lookup. Projection
 derives the root of a sum from the physical location of PID 0.
-Default Flat and ring jobs retain identity and cyclic inverse fibers.
+Default Flat jobs have identity fibers. Rings and row-major grids have
+cyclic inverse fibers.
 An explicit table is indexed in one pass. `Placement.buckets_eq` proves
 that each bucket equals the logical node list filtered by rank, in order.
 
@@ -112,15 +122,17 @@ flags, the image length and the global image in bounded chunks. Each rank compar
 bytes against its own image after applying the launch policy. A mismatch causes coordinated exit
 with status 2 before user code. Ranks still check readiness after local ORC
 preparation. All participants must speak the same startup protocol.
-Image and adapter revision 3 carry the absolute numeric instruction
+Image and adapter revision 4 carry the absolute numeric instruction
 position into JIT callbacks for exchange, wait, reduction and memory.
-Each exchange descriptor also carries the direction and destination PID.
+Each exchange carries the direction and one five-word row per local PID
+in the order PID, source PID, destination PID, receive rank, send rank.
+An absent endpoint or remote rank is encoded as the all-ones i64 word.
 When [process](protocol-traces.md), [Window](window-traces.md),
 [lifetime](lifetime-traces.md) or [host](multihost.md) recording is enabled,
 ranks agree on a common run identifier before user code.
 
 The [adapter](../native/Runtime.cpp) uses World tag 0 and one unsigned
-64-bit element per ring message. Both ends post in increasing logical source
+64-bit element per shift message. Both ends post in increasing logical source
 order within an exchange. The global issue order distinguishes exchanges
 sharing a tag. A join and a reduction each contribute one unsigned 64-bit
 value per physical rank. The projection supplies the owner rank of PID 0
@@ -134,16 +146,16 @@ for reduction.
 | `Ownership.compile_ownership` | Every source prefix has an exact ownership partition, compatible loans and a matching numeric replay. |
 | `Ownership.compile_rank_prefix` | Each projected rank prefix of a compiled and bound program comes from a source cut satisfying the invariant. |
 | `Ownership.Numeric.checked_prefix` | Numeric validation alone gives allocation agreement, bounded loans and exclusion at every numeric cut. |
-| `FinSystem.Exchange.unique_source`, `peer_fifo` | Every receiver has one source. Ordered peer queues agree for arbitrary placements. |
+| `FinSystem.Port.sources`, `filled`, `peer_fifo` | Active senders appear once. Filling missing slots preserves the active values with padding. Ordered peer queues agree for arbitrary placements. |
 | `Direct.route_eq`, `endpoints`, `channel_fifo` | Endpoint-based delivery respects the selected short path. Projected rows agree on peers and logical sources. |
 | `Plan.partition`, `unique_pids` | All fibers together contain every logical PID exactly once. |
 | `Plan.fifo`, `accepted_fifo` | The full ordered sequences of exchange ticket, input, direction and source match between distinct ranks, including overlapping exchanges. |
 | `Plan.agreement`, `accepted_agreement` | World joins, reduction inputs and roots, and logical memory operations occur in the same order on every rank. |
 | `erase_project`, `accepted_shutdown` | Erasing routing metadata recovers the original numeric instructions. Accepted projections retain the closed abstract lifecycle. |
-| `exchange_bind`, `CheckedTrace.exchange` | The requested port determines the logical permutation. Local copies and completed receives together deliver one value to each PID. |
+| `exchange_bind`, `CheckedTrace.exchange`, `active_count` | The selected port determines the active senders. Each PID gets exactly one local copy, completed receive or boundary zero. |
 | `Aligned.fifo`, `Aligned.delivery`, `Aligned.agreement` | Observed requests agree with the projected queues and World order. All completed packets, including their payloads, match the sends. |
 | `CheckedTrace.wait`, `CheckedTrace.reduce` | Recorded memberships and partials cover the intended PIDs. Only the owner of PID zero publishes the logical sum. |
-| `CheckedTrace.exchange_reduce` | The terms in a reduction of an exchanged field preserve the entire input multiset and its modular sum. |
+| `CheckedTrace.exchange_reduce`, `exchangeValues_full` | Reduction uses every active source once and pads absent slots with zeros. Total ports preserve the entire input multiset and its modular sum. |
 
 See the [axiom audit](../proofs/Audit.lean), [Lean tests](../Tests.lean) and
 [MPI tests](../tests/native.py). The latter compare JSON projections and LLVM

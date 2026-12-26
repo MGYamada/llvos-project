@@ -132,8 +132,8 @@ abbrev Env := Array Slot
     target p members
     argument env members arg
     fresh env ticket (.group members)
-  | .exchange ticket src _ =>
-    if let .flat := p.layout then throw "ring exchange needs a ring topology"
+  | .exchange ticket src dir =>
+    unless p.layout.directions.contains dir do throw "direction outside system topology"
     unless (← field env src).1 == .all do throw "exchange needs a full field"
     fresh (← access env src .borrowRead) ticket (.exchange src)
   | .wait ticket members dest =>
@@ -165,6 +165,8 @@ private def operand (limit : Nat) (x : Operand) : Except String Unit := do
 private def header (p : Program) : Except String Unit := do
   if let .ring (.fixed m) := p.layout then
     unless m > 0 && m ≤ 2147483647 do throw "invalid ring size"
+  if let .grid rows cols .. := p.layout then
+    unless 0 < rows * cols && rows * cols ≤ 2147483647 do throw "invalid grid size"
   for worker in p.workers do
     for binding in worker.body, i in [:worker.body.size] do
       operand (i+1) binding.lhs
@@ -256,12 +258,15 @@ def configure (p : CheckedProgram) (placement hostLimit disabled : Option String
   ({ p.program with launch? := some policy } : Program).check
 
 /-- Bump on changes to the embedded program or native adapter ABI. -/
-def imageVersion : Nat := 3
+def imageVersion : Nat := 4
 
 private def encodeAt (p : CheckedProgram) (version : Nat) : String :=
   (Json.mkObj [("version", toJson version), ("program", toJson p.program)]).compress
 
 def encode (p : CheckedProgram) : String := p.encodeAt imageVersion
+
+/-- Only used to compare archived, pre-grid captures. -/
+def imageV3 (p : CheckedProgram) : String := p.encodeAt 3
 
 /-- The Window records and numeric program schema of adapter 2 are
     unchanged. Old images are supported only for offline Window replay. -/

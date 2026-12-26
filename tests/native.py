@@ -869,7 +869,7 @@ define llo @boot() {
             for path in (traces / f"{name}-3").glob(f"*{suffix}"):
                 lines = path.read_text().splitlines()
                 image = json.loads(lines[2])
-                check(image["version"] == 3, "expected ABI 3")
+                check(image["version"] == 4, "expected ABI 4")
                 # Reconstruct exactly the three fields of adapter 2 even if
                 # the current Program schema acquires more optional fields.
                 old = {k: image["program"][k] for k in ("layout", "workers", "ops")}
@@ -886,6 +886,20 @@ define llo @boot() {
         _, error = run([compiler, "--check-protocol-trace", directory / "protocol.llo", 3, legacy],
                        success=False)
         check("different program image" in error, error)
+
+        # A full pre-grid run can be replayed. Keeping the run identifier
+        # while changing only one family to ABI 4 must fail.
+        archived = directory / "abi3"
+        archived.mkdir()
+        for path in (traces / "mixed-3").glob("*.llv*"):
+            payload = path.read_text().replace('"version":4}', '"version":3}')
+            (archived / path.name).write_text(payload)
+        replay = [compiler, "--check-traces", directory / "mixed.llo", 3, archived, "--lifetime"]
+        run(replay)
+        for path in (traces / "mixed-3").glob("*.llvtrace"):
+            shutil.copyfile(path, archived / path.name)
+        _, error = run(replay, success=False)
+        check("different runs" in error, error)
 
         # The allocation needs 64 bytes in total. Each rank may hold only 32.
         def check_rejection(name, n, capture, expected_votes, failure="local votes"):

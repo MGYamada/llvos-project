@@ -196,6 +196,15 @@ import LLVOS.Specialize
 #print axioms LLVOS.CheckedProgram.recheck
 #print axioms FinSystem.neighbor_inverse
 #print axioms FinSystem.Exchange.unique_source
+#print axioms FinSystem.Port.nodup_sources
+#print axioms FinSystem.Port.sources
+#print axioms FinSystem.Port.filled
+#print axioms FinSystem.Port.peer_perm
+#print axioms FinSystem.Port.peer_fifo
+#print axioms LLVOS.Protocol.gridPid_injective
+#print axioms LLVOS.Protocol.Direct.boundary
+#print axioms LLVOS.Protocol.Native.active_count
+#print axioms LLVOS.Protocol.Native.exchangeValues_full
 #print axioms FinSystem.Exchange.peer_perm
 #print axioms FinSystem.Exchange.peer_fifo
 #print axioms LLVOS.Protocol.Direct.route_eq
