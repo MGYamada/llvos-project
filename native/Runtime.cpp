@@ -355,7 +355,7 @@ static Bits calculate(Bits x, Bits y, Word op) {
     return bits;
 }
 
-static Word fieldOp(Word x, Word y, Word type, Word op) {
+Word fieldOp(Word x, Word y, Word type, Word op) {
     if (type == 0) return x + y;
     if (type == f32) {
         checkBits(type, x);
@@ -524,16 +524,48 @@ static void reduce(Runtime *rt, Word step, Word dest, Word src, Word root, Word 
     });
 }
 
-static void memoryOp(Runtime *rt, Word step, const Word *args, Word size, Worker worker) {
+// The preceding reduction has already rounded the root. Broadcast its
+// representation to every rank (including empty ones) without arithmetic.
+static void broadcast(Runtime *rt, Word step, Word dest, Word src, Word root, Word type,
+                      const Word *pids, Word count) {
+    guarded([&] {
+        rt->advance(step);
+        require(type <= f64 && root < static_cast<Word>(rt->world.size), "invalid broadcast");
+        const auto &source = *rt->fields.at(src);
+        const bool owner = rt->world.rank == static_cast<int>(root);
+        require(source.size() == (owner ? 1u : 0u), "invalid broadcast source");
+        Word value = owner ? source.at(0) : 0;
+        checkBits(type, value);
+        rt->world.lifetimeTrace.event("broadcast", step, dest, src, root, type);
+        if (type == f32) {
+            auto bits = static_cast<uint32_t>(value);
+            mpi(MPI_Bcast(&bits, 1, MPI_UINT32_T, static_cast<int>(root), MPI_COMM_WORLD));
+            value = bits;
+        } else {
+            mpi(MPI_Bcast(&value, 1, MPI_UINT64_T, static_cast<int>(root), MPI_COMM_WORLD));
+        }
+        const auto &trace = rt->world.protocolTrace;
+        trace.event("broadcast", step, dest, src, root, type, value);
+        auto field = std::make_shared<Field>();
+        for (Word i = 0; i < count; ++i) field->emplace_hint(field->end(), pids[i], value);
+        require(field->size() == count, "duplicate broadcast PID");
+        rt->publish(step, dest, std::move(field));
+        if (trace)
+            for (const auto &[pid, bits] : *rt->fields.at(dest))
+                trace.event("published", step, dest, pid, bits);
+    });
+}
+
+static void memoryOp(Runtime *rt, Word step, const Word *args, Word size, Worker worker, RangeWorker range) {
     guarded([&] {
         rt->advance(step);
         if (args && size >= 2) rt->world.protocolTrace.event("memory", step, args[1], args[0]);
-        rt->memory->execute(step, args, size, worker);
+        rt->memory->execute(step, args, size, worker, range);
     });
 }
 
 void Runtime::execute(Entry entry) {
-    entry(this, spawn, wait, exchange, reduce, show, release, memoryOp, fieldAdd);
+    entry(this, spawn, wait, exchange, reduce, show, release, memoryOp, fieldAdd, broadcast);
     const auto &life = world.lifetimeTrace;
     life.event("drain", 0, 0, pending.size(), memory->taskCount(), memory->windowCount(),
                memory->arenaCount(), fields.size());

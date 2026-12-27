@@ -114,7 +114,7 @@ also gives the preconditions of the selected memory operation, including
 the correct open mode for `sum`, `put` and `add`. Reconstructing a particular
 named partition from such an image would be ambiguous.
 
-`Safe.byte_owner` and `Safe.byte_overlap` apply at any byte inside an i64.
+`Safe.byte_owner` and `Safe.byte_overlap` apply at any byte inside a 64-bit storage slot.
 For any nonempty FinSystem and placement into MPI ranks,
 [`Safe.placed`](../LLVOS/Ownership/Placement.lean) gives an in-bounds
 rank and word offset with exactly one source owner. A physical cell is

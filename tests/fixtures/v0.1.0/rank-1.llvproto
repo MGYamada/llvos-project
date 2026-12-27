@@ -1,0 +1,46 @@
+LLVOS_PROTOCOL_TRACE 1 2 1 1798370190640075
+[]
+{"program":{"layout":{"ring":{"count":{"fixed":{"n":5}}}},"ops":[{"spawn":{"arg":"pid","target":"all","ticket":0,"worker":0}},{"wait":{"dest":0,"target":"all","ticket":0}},{"exchange":{"dir":"next","src":0,"ticket":1}},{"exchange":{"dir":"prev","src":0,"ticket":2}},{"memory":{"action":{"alloc":{"view":{"count":6,"first":0,"region":3,"shared":false,"total":6}}}}},{"memory":{"action":{"borrow":{"id":4,"window":{"right":{"accumulate":{"group":4}},"route":"auto","user":"all","view":{"count":6,"first":0,"region":3,"shared":false,"total":6}}}}}},{"wait":{"dest":2,"target":"all","ticket":2}},{"memory":{"action":{"add":{"contributors":"all","id":4,"value":{"field":{"id":2}}}}}},{"reduce":{"dest":5,"src":2}},{"memory":{"action":{"close":{"commit":true,"id":4}}}},{"wait":{"dest":1,"target":"all","ticket":1}},{"release":{"field":0}},{"reduce":{"dest":6,"src":1}},{"memory":{"action":{"borrow":{"id":7,"window":{"right":"read","route":"auto","user":{"one":{"pid":3}},"view":{"count":6,"first":0,"region":3,"shared":false,"total":6}}}}}},{"memory":{"action":{"sum":{"dest":8,"id":7}}}},{"memory":{"action":{"close":{"commit":true,"id":7}}}},{"print":{"field":8}},{"print":{"field":5}},{"memory":{"action":{"free":{"region":3}}}}],"workers":[{"body":[],"result":{"reg":{"id":0}}},{"body":[{"lhs":{"reg":{"id":0}},"op":"mul","rhs":{"reg":{"id":0}}}],"result":{"reg":{"id":1}}},{"body":[],"result":{"reg":{"id":0}}}]},"version":4}
+wait 1 0 5 0
+join 1 0 5 0 2 5
+published 1 0 1 1
+published 1 0 3 3
+exchange 2 1 0 0 2
+irecv 2 1 0 0 0 1 0 0 1
+irecv 2 1 0 0 2 3 0 0 1
+isend 2 1 0 0 1 2 0 0 1 1
+isend 2 1 0 0 3 4 0 0 1 3
+exchange 3 2 0 1 2
+irecv 3 2 0 1 2 1 0 0 1
+irecv 3 2 0 1 4 3 0 0 1
+isend 3 2 0 1 1 0 0 0 1 1
+isend 3 2 0 1 3 2 0 0 1 3
+memory 4 3 0
+memory 5 4 3
+wait 6 2 5 0
+completed 6 2 3 4
+received 6 2 0 1 2 1 0 0 1 2 3
+received 6 2 0 1 4 3 0 0 1 4 3
+join 6 2 5 0 2 5
+published 6 2 1 2
+published 6 2 3 4
+memory 7 4 6
+term 8 5 2 1 2 2
+term 8 5 2 3 4 6
+reduce 8 5 2 0 1 6
+memory 9 4 7
+wait 10 1 5 0
+completed 10 1 2 4
+received 10 1 0 0 0 1 0 0 1 0 2
+received 10 1 0 0 2 3 0 0 1 2 2
+join 10 1 5 0 2 5
+published 10 1 1 0
+published 10 1 3 2
+term 12 6 1 1 0 0
+term 12 6 1 3 2 2
+reduce 12 6 1 0 1 2
+memory 13 7 3
+memory 14 7 4
+memory 15 7 7
+memory 18 3 8
+end

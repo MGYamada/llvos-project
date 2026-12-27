@@ -76,7 +76,6 @@ private theorem Sound.close (h : Sound env m) {commit}
     split at ok
     next notLast =>
       cases ok
-      rw [Env.consume_set]
       refine ⟨h.replace live rfl (by simp [Slot.loan]), w, hit, ?_⟩
       have deferred : commit = false := by cases commit <;> simp_all
       rw [deferred]
@@ -119,7 +118,7 @@ private theorem Sound.close (h : Sound env m) {commit}
     ∃ w g, env.slots[i]? = some (.window w) ∧ w.right = .accumulate g ∧ w.user = users
   | .memory (.awaitTask i) => ∃ v, env.slots[i]? = some (.task v)
   | .memory (.close i _) => ∃ w, env.slots[i]? = some (.window w)
-  | .memory (.free i) => ∃ n shared, Admits env ⟨⟨i, n, 0, n, shared⟩, .write⟩
+  | .memory (.free i) => ∃ n shared, Admits env ⟨⟨i, n, 0, n, shared, none⟩, .write⟩
   | _ => True
 
 theorem Sound.memory (h : Sound env m) {a : MemoryOp}
@@ -294,7 +293,7 @@ theorem Sound.transition (h : Sound env m) {o : Op} (ok : Check.step p env o = .
     obtain ⟨_, _, ok⟩ := bind_ok.mp ok
     split at ok <;> try contradiction
     exact ⟨h.passive ok rfl rfl, trivial, sites_passive ok rfl⟩
-  | reduce | fpReduce =>
+  | reduce | fpReduce | broadcast =>
     obtain ⟨_, _, ok⟩ := bind_ok.mp ok
     split at ok <;> try contradiction
     exact ⟨h.passive ok rfl rfl, trivial, sites_passive ok rfl⟩

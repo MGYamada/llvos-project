@@ -37,18 +37,14 @@ def Owns (c : Context) (name : String) (r i : Nat) : Prop :=
 def Bounded (m : Heap) (v : Slice) : Prop :=
   m v.region = some (v.total, v.shared) ∧ 0 < v.count ∧ v.stop ≤ v.total
 
-/-- Active keys are unique. All binding data comes from the SSA map. -/
+/-- Active keys are unique and their bindings agree with the SSA map. -/
 def Distinct (c : Context) : Prop := c.env.active.Nodup
 
 theorem Distinct.set {c} (_h : Distinct c) (k : String) (b : Binding) : Distinct (c.set k b) :=
   (c.set k b).env.distinct
 
 theorem Distinct.lookup {c a b} (_h : Distinct c) (mem : (a, b) ∈ c.env.loans) :
-    c.env.lookup a = some b := by
-  obtain ⟨k, _, found⟩ := List.mem_filterMap.mp mem
-  obtain ⟨v, h, eq⟩ := Option.map_eq_some_iff.mp found
-  cases eq
-  exact h
+    c.env.lookup a = some b := (c.env.agrees mem).1
 
 /-- No element enumeration. Coverage and uniqueness concern every word of
     each live allocation, independently of the number of names in scope. -/
@@ -103,7 +99,9 @@ theorem compatible_comm (x y : Loan) : x.compatible y = y.compatible x := by
 
 theorem lookup_mem {k : String} {e : Environment} {b}
     (h : e.lookup k = some b) (loan : b.loan.isSome) : (k, b) ∈ e.loans :=
-  List.mem_filterMap.mpr ⟨k, Environment.active_of_loan h loan, by simp [h]⟩
+  by
+    obtain ⟨⟨i, v⟩, found, rfl⟩ := Option.map_eq_some_iff.mp h
+    exact e.covers found loan
 
 theorem available (ok : c.available x = .ok ()) (l : Held c a y) :
     x.compatible y = true := by

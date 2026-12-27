@@ -8,13 +8,17 @@ rank that owns PID zero?
 ## Capture and check
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and rebuild the program with adapter ABI 6. Use a fresh private directory
+and rebuild the program with adapter ABI 7. Use a fresh private directory
 visible to all ranks. Files contain the checked image and application values.
-For offline integer replay, the checker accepts complete version 5 images
+For offline integer replay, the checker accepts complete version 6 and 5 images
 and programs expressible in version 4 or, for Flat and ring layouts,
 version 3. Every rank and trace kind in one run must agree on the image
 revision, run ID and placement. Any floating worker signature or operation
-requires version 6, including an identity worker with an empty body.
+requires at least version 6, including an identity worker with an empty body.
+Floating regions and `reduce.add … on all` require version 7. For a
+replicated sum, the trace records the ordinary root, a `broadcast` on
+every rank and one `published` value per local PID. Replay checks every
+copy against the observed root, along with the rank and scalar type.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol

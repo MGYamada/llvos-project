@@ -1,16 +1,18 @@
 # LLVOS
 
 LLVOS is an experimental Lean, LLVM and MPI runtime for distributed memory.
-The long-term goal is to pool the memory of many GPUs. **v0.1.1 runs on
+The long-term goal is to pool the memory of many GPUs. **The current runtime runs on
 CPUs.** A program owns logical regions and lends ranges to tasks and windows.
 FinSystem places the logical processes and shards on the MPI ranks available
 at launch.
 
 The [v0.1.1 release notes](docs/v0.1.1-release-notes.md) cover floating-point
 workers, deterministic distributed sums, bulk stencils and source diagnostics.
-**Rebuild linked programs** when upgrading from
-[v0.1.0](docs/v0.1.0-candidate.md). The image and adapter ABI changed from
-4 to 6. Use the exact Git revision when comparing test results.
+The development branch adds [replicated sums](docs/llo.md#floating-point-reduction-order)
+and [floating-point stencils](examples/jacobi-f64.llo). **Rebuild the runtime
+and relink programs** when upgrading to image and adapter ABI 7. The last
+release used ABI 6. Offline replay accepts its captures. Use the exact Git
+revision when comparing test results.
 
 LLVOS compiles one `.llo` file into one native executable.
 The launcher reads the world size and rank from MPI, calls the embedded Lean
@@ -44,6 +46,7 @@ llvos --version
 llvos --check examples/memory.llo
 llvos --run-ref examples/memory.llo 2
 llvos --run-ref examples/floating.llo 3
+llvos --run-ref examples/jacobi-f64.llo 3
 llvos --emit-protocol examples/protocol.llo 2 0
 llvos --emit-windows examples/epochs.llo 3 1
 llvos --emit-llvm examples/memory.llo 2 1
@@ -141,7 +144,7 @@ llvos --check-window-trace examples/memory.llo 3 "$trace"
 For [exchange and reduction](docs/protocol-traces.md), capture two
 overlapping exchanges that share tag 0 and wait in reverse order. Lean
 checks all 14 deliveries and both sums, including intermediate values.
-Rebuild existing executables for image and adapter ABI 6.
+Rebuild existing executables for image and adapter ABI 7.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -263,7 +266,7 @@ llvos examples/mixed.llo -o build/mixed
   track real request slots, windows and communicators through shutdown.
 * [The reference interpreter](LLVOS/Reference.lean) gives small
   programs sequential semantics. It materializes complete test regions.
-* [The native runtime](native/Runtime.cpp) runs short spawns inline and uses
+* [The native runtime](native/Runtime.cpp) runs short spawns and launches inline and uses
   two CPU threads per rank for longer jobs. Only the initializing thread
   calls MPI. The runtime supports nonblocking ring and grid shifts, reduction,
   [shared mappings and RMA](native/Memory.cpp),

@@ -107,7 +107,7 @@ static bool unanimous(bool local) {
 // LLVM modules. A mismatching rank still participates in every broadcast.
 static bool sameImage(const World &world, const std::string &image, bool windows,
                       bool protocol, bool lifetime, bool hosts) {
-    constexpr Word adapterVersion = 6;
+    constexpr Word adapterVersion = 7;
     const Word flags = static_cast<Word>(llvos_shared) | (windows ? 2 : 0) |
                        (protocol ? 4 : 0) | (lifetime ? 8 : 0) | (hosts ? 16 : 0);
     const std::array<Word, 3> local = {adapterVersion, flags, image.size()};

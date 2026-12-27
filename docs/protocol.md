@@ -54,7 +54,9 @@ The versioned image stores the numeric IR without Lean proof terms.
 [Scalar validation](../LLVOS/Types.lean) checks the worker registers,
 input and result types, and the high bits of `f32` literals. It reserves
 the result type of each ticket at issue time. Waiting out of order
-preserves site types. The memory instructions require `i64`.
+preserves site types. A typed region's allocation, views, workers and
+one-word loads must agree. Additive windows and shard operations require
+`i64`.
 
 ### Logical protocol and physical placement
 
@@ -127,7 +129,11 @@ flags, the image length and the global image in bounded chunks. Each rank compar
 bytes against its own image after applying the launch policy. A mismatch causes coordinated exit
 with status 2 before user code. Ranks still check readiness after local ORC
 preparation. All participants must speak the same startup protocol.
-Image and adapter revision 6 carry worker signatures and typed calculations.
+Revision 7 adds a broadcast callback and compiled range workers to
+revision 6's typed scalar callbacks. The JIT splits long entry points into
+ordered functions of at most 512 projected steps. The same callback table
+and runtime state pass through every part. The optimization pipeline inlines
+the scalar worker into range loops and enables target-specific vectorization.
 JIT callbacks receive the scalar code where needed, with `0` for `i64`,
 `1` for `f32` and `2` for `f64`. The worker ABI still passes one 64-bit word
 each way. A floating result in a field has the same bits as the worker
@@ -138,6 +144,13 @@ An absent endpoint or remote rank is encoded as the all-ones i64 word.
 When [process](protocol-traces.md), [Window](window-traces.md),
 [lifetime](lifetime-traces.md) or [host](multihost.md) recording is enabled,
 ranks agree on a common run identifier before user code.
+
+With `reduce.add … on all`, the ordinary reduction publishes a temporary
+at PID 0. Its owner broadcasts the result with `MPI_Bcast` on World
+using `MPI_UINT32_T` for `f32` and `MPI_UINT64_T` otherwise. The adapter
+copies the bits to each member of its local PID table and releases the
+temporary. [CheckedTrace.broadcast](../LLVOS/Protocol/VerifyTrace.lean)
+relates each observed publication to the observed root value.
 
 The [adapter](../native/Runtime.cpp) uses World tag 0 and one unsigned
 element per shift message, `MPI_UINT32_T` for `f32` and `MPI_UINT64_T` for
@@ -186,11 +199,12 @@ remain outstanding while these stages run. Its tag and buffers are separate.
 | `Direct.route_eq`, `endpoints`, `channel_fifo` | Endpoint-based delivery respects the selected short path. Projected rows agree on peers and logical sources. |
 | `Plan.partition`, `unique_pids` | All fibers together contain every logical PID exactly once. |
 | `Plan.fifo`, `accepted_fifo` | The full ordered sequences of exchange ticket, input, direction and source match between distinct ranks, including overlapping exchanges. |
-| `Plan.agreement`, `accepted_agreement` | World joins, integer reduction inputs and roots, and logical memory operations occur in the same order on every rank. |
+| `Plan.agreement`, `accepted_agreement` | World joins, integer reductions, broadcasts and logical memory operations occur in the same order on every rank. |
 | `erase_project`, `accepted_shutdown` | Erasing routing metadata recovers the original numeric instructions. Accepted projections retain the closed abstract lifecycle. |
 | `exchange_bind`, `CheckedTrace.exchange`, `active_count` | The selected port determines the active senders. Each PID gets exactly one local copy, completed receive or boundary zero. |
 | `Aligned.fifo`, `Aligned.delivery`, `Aligned.agreement` | Observed requests agree with the projected queues and World order. All completed packets, including their payloads, match the sends. |
-| `CheckedTrace.wait`, `CheckedTrace.reduce` | Recorded memberships and partials cover the intended PIDs. Only the owner of PID zero publishes the logical sum. |
+| `CheckedTrace.wait`, `CheckedTrace.reduce` | Recorded memberships and partials cover the intended PIDs. The owner of PID zero publishes the root sum. |
+| `CheckedTrace.broadcast` | Every PID receives the exact observed root bits. |
 | `CheckedTrace.exchange_reduce`, `exchangeValues_full` | Reduction uses every active source once and pads absent slots with zeros. Total ports preserve the entire input multiset and its modular sum. |
 | `Butterfly.leaves_interval`, `leaves_once`, `Execution.pair`, `Execution.carry` | Each ordered subtree contains each of its leaves once. Paired and unpaired survivors have the specified values for an arbitrary binary operation. |
 | `Aligned.fpStatuses`, `fpReceiveFits`, `exchangeReceiveFits` | Packet headers agree across peers and received words fit their checked widths. |

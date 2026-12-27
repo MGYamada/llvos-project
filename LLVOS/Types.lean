@@ -73,14 +73,39 @@ private def appendType (types : Array ScalarType) (id : Nat) (ty : ScalarType) :
 private def memoryTypes (p : Program) (types : Array ScalarType) (op : MemoryOp) :
     Except String (Array ScalarType) := do
   match op with
-  | .launch id _ k _ | .stencil id _ _ k =>
+  | .alloc v =>
+    if v.element? == some .i64 then throw "noncanonical i64 allocation"
+    appendType types v.region v.ty
+  | .launch id v k arg =>
     let w ← workerAt p k
-    unless w.input == .i64 && w.output == .i64 do
-      throw "memory worker must use i64 input and output"
+    requireType (← site types v.region) v.ty
+    requireType v.ty w.output
+    unless arg.isNone && w.input == .i64 do requireType v.ty w.input
+    if let some value := arg then literal w.input value
+    appendType types id v.ty
+  | .startRead id v =>
+    requireType (← site types v.region) v.ty
+    appendType types id v.ty
+  | .stencil id v src k =>
+    let w ← workerAt p k
+    requireType (← site types v.region) v.ty
+    requireType v.ty (← site types src)
+    requireType v.ty w.input
+    requireType v.ty w.output
+    appendType types id v.ty
+  | .borrow id w =>
+    requireType (← site types w.view.region) w.view.ty
+    if w.view.ty.isFloat && (w.right != .read || w.view.count != 1) then
+      throw "floating windows require a one-word read"
+    appendType types id w.view.ty
+  | .sum handle id => appendType types id (← site types handle)
+  | .shardSum v id =>
+    requireType .i64 (← site types v.region)
+    requireType .i64 v.ty
     appendType types id .i64
-  | .alloc v => appendType types v.region .i64
-  | .startRead id _ | .borrow id _ | .sum _ id | .shardSum _ id => appendType types id .i64
-  | .shardFill _ field =>
+  | .shardFill v field =>
+    requireType .i64 (← site types v.region)
+    requireType .i64 v.ty
     requireType .i64 (← site types field)
     return types
   | .add _ _ value =>
@@ -95,7 +120,7 @@ private def siteStep (p : Program) (types : Array ScalarType) (op : Op) :
     let w ← workerAt p k
     argType types w.input arg
     appendType types ticket w.output
-  | .exchange ticket src _ => appendType types ticket (← site types src)
+  | .broadcast ticket src | .exchange ticket src _ => appendType types ticket (← site types src)
   | .wait ticket _ dest =>
     let _ ← site types ticket
     if let some id := dest then
@@ -126,7 +151,7 @@ end Check
 
 /-- A ticket reserves its result site at issue. A wait publishes at exactly
     that site, so reverse waits cannot reorder or change the result types.
-    Memory sites use i64. Liveness and membership are checked by Check.run. -/
+    Liveness and membership are checked by Check.run. -/
 def Program.siteTypes (p : Program) : Except String (Array ScalarType) := do
   let mut types := #[]
   for op in p.ops, i in [:p.ops.size] do

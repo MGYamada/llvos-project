@@ -57,7 +57,7 @@ structure Diagnostic where
 
 def diagnostic (code : DiagnosticCode) (reason : String) (names : List String := [])
     (suggestion first : Option String := none) : Diagnostic :=
-  { code, reason, names, suggestion, first }
+  { code, reason, names := names.filter (·.startsWith "%"), suggestion, first }
 
 /-- Keep the full plain message available to JSON clients. A suggestion can
     explain a repair even when there is no single statement to insert. -/

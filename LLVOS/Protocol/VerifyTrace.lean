@@ -74,7 +74,7 @@ theorem CheckedTrace.wait (run : CheckedTrace p actual)
       cases he
       have hs := List.mem_of_getElem? hx
       exact ⟨run.accounted.members hs, run.accounted.join_sum hs⟩
-    | sum => cases he
+    | sum | broadcast => cases he
   | _ => cases he
 
 /-- At each pointwise addition, each physical rank publishes exactly its
@@ -151,12 +151,25 @@ theorem CheckedTrace.reduce (run : CheckedTrace p actual) {step dest src : Nat}
   cases x with
   | world c =>
     cases c with
-    | join => cases he
+    | join | broadcast => cases he
     | sum _ _ root =>
       cases he
       have hs := List.mem_of_getElem? hx
       obtain ⟨observed, reference, zero⟩ := run.accounted.reduction hs
       exact ⟨root, hx, zero, run.accounted.once hs, observed, reference⟩
+  | _ => cases he
+
+theorem CheckedTrace.broadcast (run : CheckedTrace p actual) {step dest src : Nat}
+    (op : p.program.ops[step]? = some (.broadcast dest src)) :
+    ∃ root, replicated run.plan run.inputs actual dest src root := by
+  obtain ⟨x, hx, he⟩ := run.atStep op
+  cases x with
+  | world c =>
+    cases c with
+    | broadcast _ _ root =>
+      cases he
+      exact ⟨root, run.accounted.steps _ (List.mem_of_getElem? hx)⟩
+    | _ => cases he
   | _ => cases he
 
 /-- A checked reduction of an exchange folds each real sender and one

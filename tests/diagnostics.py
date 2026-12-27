@@ -26,7 +26,7 @@ def report(status, *args):
     items = obj["diagnostics"]
     check(isinstance(items, list) and bool(items) != ok, obj)
     for d in items:
-        check(isinstance(d["names"], list) and all(isinstance(n, str) for n in d["names"]), d)
+        check(isinstance(d["names"], list) and all(isinstance(n, str) and n.startswith("%") for n in d["names"]), d)
         check(isinstance(d["message"], str) and d["message"], d)
         if "suggestion" in d:
             check(d["suggestion"] and d["suggestion"] in d["message"], d)
@@ -70,7 +70,7 @@ def floating(path):
     xs = ["%j = spawn @fp(f32 0.1) on all", "%xs = wait %j"]
     for op, hint in [("print f64 %xs", "print f32 %xs"), ("%s = reduce.add i64 %xs", "reduce.add f32"),
                      ("%e = iexchange f64 %xs to next", "iexchange f32"), ("%r = field.add f64 %xs, %xs", "fpext"),
-                     ("%k = spawn @identity(i64 %xs) on all", "i64"), ("%a = alloc f32 8 across all", "i64")]:
+                     ("%k = spawn @identity(i64 %xs) on all", "i64"), ("%a = alloc f16 8 across all", "f32")]:
         problem(source(*xs, op), 8, hint)
     for op in ["shard.fill i64 %xs to %a", "%k = launch @fp(i64 %index) write %a"]:
         problem(source(*xs, ALLOC, op), 9, "i64")
@@ -78,6 +78,18 @@ def floating(path):
                    "%k = launch @fp(i64 neighbors %a) write %b"), 10, "i64")
     problem(source(*xs, ALLOC, "%w = borrow.window add %a on all", "window.add i64 %xs to %w"), 10, "i64")
     problem(boot(*FIELD, "%x = field.mul i64 %v, %v"), 5, "uitofp")
+    region = "%x = alloc f32 4 across all"
+    for op, hint in [("%k = launch @identity(i64 %index) write %x", "f32"),
+                     ("%k = launch @fp(f64 1.0) write %x", "f32"),
+                     ("%w = borrow.window add %x on 0", "window.load"),
+                     ("%w = borrow.window read %x on 0", "count 1"),
+                     ("%s = shard.sum i64 %x", "window.load")]:
+        problem(source(region, op), 7, hint)
+    problem(source(region, "%a = alloc f64 4 across all",
+                   "%j = launch @fp(f32 neighbors %a) write %x"), 8, "alloc f32")
+    for op in ["%s = window.load f64 %w", "%s = window.sum i64 %w"]:
+        problem(source(region, "%w = borrow.window read %x from 1 count 1 on 0", op), 8,
+                "window.load f32")
 
 
 def cases(path):
@@ -109,6 +121,29 @@ def cases(path):
     ]:
         d, = reject(path, text)
         check((d["code"], d["line"]) == (code, line) and "first" not in d, (text, d))
+
+    for k in [8, 9, 2**60 - 1, 2**60, "1_0"]:
+        code = "invalid-number" if k in [2**60, "1_0"] else "invalid-range"
+        for op in [f"%l, %r = split %a at {k}",
+                   f"%w = borrow.window read %a from {k} count 1 on 0",
+                   f"%w = borrow.window read %a from 1 count {k} on 0"]:
+            d, = reject(path, boot(ALLOC, op))
+            check((d["code"], d["line"]) == (code, 4), d)
+    for op in ["shard.fill i64 3 to %a", "print i64 3", "%s = field.add i64 %v, 1"]:
+        d, = reject(path, boot(ALLOC, *FIELD, op))
+        check((d["code"], d["names"]) == ("invalid-reference", []), d)
+
+    d, = reject(path, boot(SPAWN, "%s = reduce.add i64 %g"))
+    check("pending ticket" in d["message"] and "= wait %g" in d["suggestion"], d)
+    d, = reject(path, boot(ALLOC, "%j = launch @fill(i64 1) write %a", "print i64 %j"))
+    check("wait %j" in d["suggestion"] and "= wait" not in d["suggestion"], d)
+    d, = reject(path, boot("print i64 %unknown"))
+    check(d["message"] == "expected a live field, got %unknown", d)
+    for op in ["wait %w", "print i64 %w", "release %w", "close %w",
+               "%s = window.sum i64 %w", "window.put i64 1 to %w", "window.add i64 1 to %w"]:
+        d, = reject(path, boot(ALLOC, "%w = borrow.window read %a on 0", "close %w", op))
+        check(d["code"] == "consumed-name" and "%w was closed on line 5" in d["message"], d)
+        check(("open window" in d["message"]) == ("window." in op or op == "close %w"), d)
 
     epoch = [ALLOC, "%d = borrow.window add %a from 0 count 4 on 0",
              "%e = borrow.window add %a from 4 count 4 on 1"]
@@ -176,6 +211,9 @@ if __name__ == "__main__":
             if args and args[0] == file:
                 out, err = run([CLI, "--check", *args], success=False, expected_exit=1)
                 check(not out and err == f"llvos: {error['message']}\n", (out, err))
+        for args in [["--chekc"], ["--check"], ["--chekc", "-o", "out"]]:
+            out, err = run([CLI, *args], cwd=directory, success=False, expected_exit=1)
+            check(not out and args[0] in err.splitlines()[0] and "llvos FILE.llo" in err, err)
         cases(file)
         floating(file)
     print("Verified --check JSON, source locations, repair hints and plain output")

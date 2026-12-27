@@ -74,6 +74,20 @@ class Campaign:
         self.count += 1
 
 
+def long_program(c):
+    # The ticket issued at step 511 crosses the first function boundary.
+    body = ["%first = spawn @identity(i64 %pid) on all"]
+    for i in range(512):
+        body.extend([f"%g{i} = spawn @identity(i64 {i}) on 0", f"%v{i} = wait %g{i}"])
+    body.extend(["%values = wait %first", "%s = reduce.add i64 %values", "print i64 %s"])
+    program = "\n".join(["system @s = ring 3", "define llo @boot() {", *body, "ret void", "}"])
+    image = c.build("long", program)
+    ir, _ = run([c.compiler, "--emit-llvm", image[0], 2, 0], env=c.env)
+    check(ir.count("define internal void @part") == 3 and ir.count("call void @part") == 3, ir[-1500:])
+    out, _, _ = c.launch(image, 2)
+    check(rows(out) == {(0, 0): [(513, 3)]}, out)
+
+
 def placements(c):
     source = (ROOT / "examples/mixed.llo").read_text().replace(
         "  ret void", "  %where = spawn @identity(i64 %rank) on all\n  wait %where\n  ret void")
@@ -166,13 +180,13 @@ define llo @boot() {
     check(log.count("owner=0 elements=1 route=rma") == 2, log)
 
     # Adapter 4 chose RMA on this same unqualified source. Replay the
-    # forced run with its original auto program and all three image revisions.
+    # forced run with its original auto program and all four image revisions.
     header = (chosen / "rank-0.llvtrace").read_text().splitlines()[2]
     replay = [c.compiler, "--check-traces", auto[0], 2, forced, "--lifetime"]
-    for version in (4, 5, 6):
+    for version in (4, 5, 6, 7):
         for path in forced.glob("*.llv*"):
             lines = path.read_text().splitlines()
-            lines[2] = header.replace('"version":6}', '"version":%d}' % version)
+            lines[2] = header.replace('"version":7}', '"version":%d}' % version)
             path.write_text("\n".join(lines) + "\n")
         run(replay, env=c.env, success=version == 4)
 
@@ -257,6 +271,7 @@ def admission(c):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="llvos-launch-") as tmp:
         campaign = Campaign(Path(tmp), *map(Path, sys.argv[1:]))
+        long_program(campaign)
         placements(campaign)
         large_group(campaign)
         limits(campaign)

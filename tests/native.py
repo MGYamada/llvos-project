@@ -400,6 +400,11 @@ def main():
     mpi_env.pop("LLVOS_PROTOCOL_TRACE", None)
     mpi_env.pop("LLVOS_LIFETIME_TRACE", None)
     mpi_env.pop("LLVOS_HOST_TRACE", None)
+    # Frozen bytes from the release, independent of the current encoder.
+    fixture = ROOT / "tests/fixtures/v0.1.0"
+    report, _ = run([compiler, "--check-traces", ROOT / "examples/mixed.llo", 2,
+                     fixture, "--lifetime"], env=mpi_env)
+    check("verified both protocols and lifetimes on 2 ranks" in report, report)
     count = 0
     totals = [0] * 4
     protocols = [0] * 7
@@ -872,7 +877,7 @@ define llo @boot() {
             for path in (traces / f"{name}-3").glob(f"*{suffix}"):
                 lines = path.read_text().splitlines()
                 image = json.loads(lines[2])
-                check(image["version"] == 6, "expected ABI 6")
+                check(image["version"] == 7, "expected ABI 7")
                 # Reconstruct exactly the three fields of adapter 2 even if
                 # the current Program schema acquires more optional fields.
                 old = {k: image["program"][k] for k in ("layout", "workers", "ops")}
@@ -891,12 +896,12 @@ define llo @boot() {
         check("different program image" in error, error)
 
         # A full pre-grid run can be replayed. Keeping the run identifier
-        # while changing only one family to ABI 6 must fail. lifetime.llo
+        # while changing only one family to ABI 7 must fail. lifetime.llo
         # forces RMA so its routes also match the older policy.
         archived = directory / "abi3"
         archived.mkdir()
         for path in (traces / "lifetime-3").glob("*.llv*"):
-            payload = path.read_text().replace('"version":6}', '"version":3}')
+            payload = path.read_text().replace('"version":7}', '"version":3}')
             (archived / path.name).write_text(payload)
         replay = [compiler, "--check-traces", directory / "lifetime.llo", 3, archived, "--lifetime"]
         run(replay)

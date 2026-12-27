@@ -35,8 +35,40 @@ def program(kind, lines):
     yield "}"
 
 
+def outstanding(root, samples):
+    for kind in ("read", "add", "unjoined"):
+        path = root / f"{kind}.llo"
+        for n in (2000, 4000):
+            lines = ["system @s = ring 4", "define llo @boot() {"]
+            if kind == "unjoined":
+                for i in range(n):
+                    lines.extend([f"%g{i} = spawn @fill(i64 1) on all", f"%v{i} = wait %g{i}",
+                                  f"%t{i} = iexchange i64 %v{i} to next"])
+            else:
+                lines.append(f"%x = alloc i64 {n} across all")
+                lines.extend(f"%w{i} = borrow.window {kind} %x from {i} count 1 on 0" for i in range(n))
+                lines.extend(f"close %w{i}" for i in range(n))
+                lines.append("release %x")
+            path.write_text("\n".join(lines + ["ret void", "}"]))
+            times = []
+            for _ in range(samples):
+                start = perf_counter()
+                out, err = run([CLI, "--check", path, "--json"], success=kind != "unjoined",
+                               expected_exit=int(kind == "unjoined"))
+                times.append(perf_counter() - start)
+                items = json.loads(out)["diagnostics"]
+                check(not err and len(items) == (2 * n if kind == "unjoined" else 0), len(items))
+                if items:
+                    for i in range(n):
+                        ticket, field = items[2*(n-i-1):2*(n-i)]
+                        check((ticket["names"], ticket["line"], field["names"], field["line"]) ==
+                              ([f"%t{i}"], 5+3*i, [f"%v{i}", f"%t{i}"], 4+3*i), (ticket, field))
+            print(f"{kind} {n} outstanding, median {median(times):.3f} s", flush=True)
+
+
 def exercise(root, samples):
     run([CLI, "--version"])
+    outstanding(root, samples)
     for kind in ("exchange", "window"):
         path = root / f"{kind}.llo"
         for lines in (20_000, 40_000):

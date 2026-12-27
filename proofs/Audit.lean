@@ -202,6 +202,7 @@ import LLVOS.Specialize
 #print axioms LLVOS.Protocol.Native.CheckedTrace.wait
 #print axioms LLVOS.Protocol.Native.CheckedTrace.fieldAdd
 #print axioms LLVOS.Protocol.Native.CheckedTrace.reduce
+#print axioms LLVOS.Protocol.Native.CheckedTrace.broadcast
 #print axioms LLVOS.Protocol.Native.CheckedTrace.fpField
 #print axioms LLVOS.Protocol.Native.CheckedTrace.fpReduce
 #print axioms LLVOS.Protocol.Native.CheckedTrace.fpReduce_eq

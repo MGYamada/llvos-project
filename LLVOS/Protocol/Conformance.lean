@@ -16,12 +16,14 @@ variable {S : FinSystem} {n : Nat}
 inductive Call where
   | join (ticket count discard : Nat)
   | reduce (site input root : Nat)
+  | broadcast (site input root : Nat)
   | memory (id code : Nat)
   deriving DecidableEq, Repr
 
 def signature (m : Nat) : Obligation → Call
   | .world (.join ticket members dest) => .join ticket (members.count m) (if dest.isNone then 1 else 0)
   | .world (.sum site input root) => .reduce site input root
+  | .world (.broadcast site input root) => .broadcast site input root
   | .memory op => .memory (memoryKey op).1 (memoryKey op).2
 
 def calls (t : Trace) : List Call :=
@@ -29,6 +31,7 @@ def calls (t : Trace) : List Call :=
     match e.kind, e.args.toList with
     | "join", [count, discard, _, _] => some (.join e.handle count discard)
     | "reduce", [input, root, 1, _] => some (.reduce e.handle input root)
+    | "broadcast", [input, root, _, _] => some (.broadcast e.handle input root)
     | "memory", [code] => some (.memory e.handle code)
     | _, _ => none
 

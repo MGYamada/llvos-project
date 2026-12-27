@@ -3,6 +3,8 @@
 #include <llvm-c/Core.h>
 #include <llvm-c/IRReader.h>
 #include <llvm-c/Target.h>
+#include <llvm-c/Transforms/PassBuilder.h>
+#include <string_view>
 #include <cstdio>
 
 namespace llvos {
@@ -16,6 +18,44 @@ static std::string describe(LLVMErrorRef error) {
 
 static void check(LLVMErrorRef error) {
     if (error) throw std::runtime_error(describe(error));
+}
+
+// Keep the optimization pipeline off the orchestration code. Only span
+// loops need worker inlining and target-specific vectorization.
+static void optimizeRanges(LLVMModuleRef module) {
+    std::vector<LLVMValueRef> loops;
+    for (auto f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
+        const std::string_view name(LLVMGetValueName(f));
+        if (name.find("range") == 0 || name.find("stencil") == 0) loops.push_back(f);
+    }
+    if (loops.empty()) return;
+
+    LLVMTargetRef target;
+    const auto triple = LLVMGetTarget(module);
+    char *error = nullptr;
+    if (LLVMGetTargetFromTriple(triple, &target, &error)) {
+        const std::string reason(error);
+        LLVMDisposeMessage(error);
+        throw std::runtime_error(reason);
+    }
+    auto cpu = LLVMGetHostCPUName();
+    auto features = LLVMGetHostCPUFeatures();
+    auto machine = LLVMCreateTargetMachine(target, triple, cpu, features,
+        LLVMCodeGenLevelDefault, LLVMRelocDefault, LLVMCodeModelJITDefault);
+    LLVMDisposeMessage(cpu);
+    LLVMDisposeMessage(features);
+    if (!machine) throw std::runtime_error("cannot create range optimization target");
+    auto options = LLVMCreatePassBuilderOptions();
+    auto failure = LLVMRunPasses(module, "always-inline", machine, options);
+    for (auto loop : loops) {
+        if (failure) break;
+        failure = LLVMRunPassesOnFunction(loop,
+            "instcombine,simplifycfg,loop-simplify,loop-vectorize,instcombine,simplifycfg",
+            machine, options);
+    }
+    LLVMDisposePassBuilderOptions(options);
+    LLVMDisposeTargetMachine(machine);
+    check(failure);
 }
 
 Jit::~Jit() { dispose(); }
@@ -54,6 +94,13 @@ Entry Jit::prepare(const std::string &ir) {
         throw std::runtime_error(reason);
     }
     LLVMDisposeMessage(message);
+    try {
+        optimizeRanges(module);
+    } catch (...) {
+        LLVMDisposeModule(module);
+        LLVMContextDispose(context);
+        throw;
+    }
     auto safe = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(context);
     auto owned = LLVMOrcCreateNewThreadSafeModule(module, safe);
     LLVMOrcDisposeThreadSafeContext(safe);

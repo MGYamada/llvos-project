@@ -208,7 +208,14 @@ private def bootLines (lines : List Line) : List Line := Id.run do
   let mut out := #[]
   for line in lines do
     match line.words with
-    | [job, "=", "launch", _, "(", "i64", "neighbors", src, ")", "write", _] =>
+    | [dst, "=", "reduce.add", ty, src, "on", "all"] =>
+      -- The root field is internal. Preserve the ordinary reduction and
+      -- release the temporary as soon as all PIDs have its exact bits.
+      let root := "root " ++ dst
+      out := out.push { line with words := [root, "=", "reduce.add", ty, src] }
+      out := out.push { line with words := ["broadcast root", dst, root] }
+      out := out.push { line with words := ["release", root] }
+    | [job, "=", "launch", _, "(", _, "neighbors", src, ")", "write", _] =>
       jobs := jobs.insert job
       out := out.push { line with words := ["stencil input", job, src] }
       out := out.push line

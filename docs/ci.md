@@ -38,7 +38,9 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   lines, repair suggestions and exit status without MPI. The
   [scaling test](../tests/scaling.py) generates 20,000 and 40,000 instructions
   with exchanges or a mix of Windows and workers. CI checks the result and
-  the diagnostic for reusing an early ticket. To compare median times
+  the diagnostic for reusing an early ticket. It also checks thousands of
+  simultaneous windows and the precise order of missing-wait diagnostics.
+  To compare median times
   locally, run `python3 -B tests/scaling.py 3` on an idle machine.
 * `INCOMPATIBLE_MPICC` must report a different MPI **standard** version.
   Only the project's exact-version diagnostic counts as a successful
@@ -55,7 +57,8 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   [Life](../tests/life.py), [shard operations](../tests/shard_ops.py) and
   [Jacobi halos](../tests/stencil.py). The [same check](../scripts/check_ctest.py)
   reads host and guest CTest XML and rejects missing, duplicate, failed
-  or skipped tests. [Synthetic tests](../scripts/test_qualification.py)
+  or skipped tests. The native suite replays the [frozen v0.1.0 capture](../tests/fixtures/v0.1.0/)
+  with all three trace families. [Synthetic tests](../scripts/test_qualification.py)
   exercise this check, private archive comparison and binary identity. The
   [lifetime probe](../tests/lifetime_probe.c) changes just rank 1's
   `MPI_Get_version` reply to 5.1 in a two-rank MPI 5.0 job.

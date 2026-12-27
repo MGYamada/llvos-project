@@ -10,7 +10,7 @@ open Verify
 variable {c t : Context} {m : Heap} {a b : String} {x y : Loan} {v : Slice}
 
 theorem initial_safe : Safe initial.context (heap initial) := by
-  constructor <;> simp [Owner, Owns, Held, initial, heap, empty, Distinct, Environment.lookup]
+  constructor <;> simp [Owner, Owns, Held, initial, heap, empty, Distinct, Environment.active, Environment.lookup]
 
 /-- Changes to scalar fields and execution state can leave the partition
     alone and remove loans. They cannot silently install a new owner. -/
@@ -77,8 +77,8 @@ theorem Safe.lend (h : Safe c m) {val : Binding} (unused : c.env.lookup a = none
     · exact h.compatible left right different
 
 theorem Safe.alloc (h : Safe c m) (unused : c.env.lookup a = none)
-    {n : Nat} (pos : 0 < n) (shared : Bool) :
-    let v := Slice.mk c.next n 0 n shared
+    {n : Nat} (pos : 0 < n) (shared : Bool) (element : Option ScalarType) :
+    let v := Slice.mk c.next n 0 n shared element
     Safe { c.set a (.view v) with next := c.next + 1 } (update m (.memory (.alloc v))) := by
   intro v
   let t := { c.set a (.view v) with next := c.next + 1 }

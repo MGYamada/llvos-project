@@ -35,7 +35,7 @@ already closed. The read on line 10 needs the epoch to commit. Move
 
 Use `status` and `code` for decisions. The English wording can change.
 Each diagnostic has a one-based `line` or `null` if no location applies,
-an array of relevant source `names` (possibly empty) and a `message`.
+an array of relevant `%`-prefixed source `names` (possibly empty) and a `message`.
 The message matches the plain text after the file and line prefix.
 When present, `suggestion` gives just the repair advice from that message.
 

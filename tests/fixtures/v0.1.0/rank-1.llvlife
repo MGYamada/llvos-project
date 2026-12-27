@@ -1,0 +1,67 @@
+LLVOS_LIFETIME_TRACE 1 2 1 1798370190640075
+[]
+{"program":{"layout":{"ring":{"count":{"fixed":{"n":5}}}},"ops":[{"spawn":{"arg":"pid","target":"all","ticket":0,"worker":0}},{"wait":{"dest":0,"target":"all","ticket":0}},{"exchange":{"dir":"next","src":0,"ticket":1}},{"exchange":{"dir":"prev","src":0,"ticket":2}},{"memory":{"action":{"alloc":{"view":{"count":6,"first":0,"region":3,"shared":false,"total":6}}}}},{"memory":{"action":{"borrow":{"id":4,"window":{"right":{"accumulate":{"group":4}},"route":"auto","user":"all","view":{"count":6,"first":0,"region":3,"shared":false,"total":6}}}}}},{"wait":{"dest":2,"target":"all","ticket":2}},{"memory":{"action":{"add":{"contributors":"all","id":4,"value":{"field":{"id":2}}}}}},{"reduce":{"dest":5,"src":2}},{"memory":{"action":{"close":{"commit":true,"id":4}}}},{"wait":{"dest":1,"target":"all","ticket":1}},{"release":{"field":0}},{"reduce":{"dest":6,"src":1}},{"memory":{"action":{"borrow":{"id":7,"window":{"right":"read","route":"auto","user":{"one":{"pid":3}},"view":{"count":6,"first":0,"region":3,"shared":false,"total":6}}}}}},{"memory":{"action":{"sum":{"dest":8,"id":7}}}},{"memory":{"action":{"close":{"commit":true,"id":7}}}},{"print":{"field":8}},{"print":{"field":5}},{"memory":{"action":{"free":{"region":3}}}}],"workers":[{"body":[],"result":{"reg":{"id":0}}},{"body":[{"lhs":{"reg":{"id":0}},"op":"mul","rhs":{"reg":{"id":0}}}],"result":{"reg":{"id":1}}},{"body":[],"result":{"reg":{"id":0}}}]},"version":4}
+init 0 0 5 0 1 1 1
+jit-open 0 0
+ready 0 0 1 1
+workers 0 0 2
+group 0 0
+job 0 0 1
+job 0 0 3
+waiting 1 0
+job-done 1 0 1
+job-done 1 0 3
+field 1 0 2
+waited 1 0
+read-loan 2 1 0 1
+request 2 1 0 0 0
+request 2 1 1 0 0
+request 2 1 2 1 0
+request 2 1 3 1 0
+read-loan 3 2 0 2
+request 3 2 0 0 0
+request 3 2 1 0 0
+request 3 2 2 1 0
+request 3 2 3 1 0
+arena 4 3 2 0
+window 5 4 3 2 4
+waiting 6 2
+retired 6 2 4 1 4
+field 6 2 2
+read-return 6 2 0 1
+waited 6 2
+field 8 5 0
+committed 9 4 1 2 5
+unwindow 9 4
+closed-window 9 4 1
+waiting 10 1
+retired 10 1 4 1 4
+field 10 1 2
+read-return 10 1 0 0
+waited 10 1
+drop 11 0 0
+field 12 6 0
+window 13 7 3 0 0
+rma-open 13 7 0 8
+epoch-start 14 7 0 0 2
+epoch-end 14 7 0 0 2
+epoch-start 14 7 0 2 1
+epoch-end 14 7 0 2 1
+epoch-start 14 7 0 3 1
+epoch-end 14 7 0 3 1
+field 14 8 1
+rma-free 15 7 1
+unwindow 15 7
+closed-window 15 7 1
+arena-free 18 3
+drain 0 0 0 0 0 0 5
+drop 19 1 2
+drop 19 2 2
+drop 19 5 2
+drop 19 6 2
+drop 19 8 2
+joined 0 0 2 0
+finalize 0 0 1 1 1
+finalized 0 0 1
+jit-free 0 0
+end

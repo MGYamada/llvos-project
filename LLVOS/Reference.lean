@@ -98,14 +98,16 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
     return ({ h with regions := (v.region, Array.replicate v.total 0) :: h.regions }, env)
   | .launch _ v k value =>
     let some w := p.workers[k]? | throw s!"unknown worker {k}"
-    return (← h.update v fun i _ => w.eval (value.getD i.toUInt64), env)
+    return (← h.update v fun i _ =>
+      let index := if w.input.isFloat then castWord .i64 w.input i.toUInt64 else i.toUInt64
+      w.eval (value.getD index), env)
   | .stencil _ v source k =>
     let some w := p.workers[k]? | throw s!"unknown worker {k}"
     let xs ← h.region source
     let result ← h.update v fun i _ => do
       let left := if i == 0 then 0 else xs[i-1]!
       let right := xs[i+1]?.getD 0
-      w.eval (left + right)
+      w.eval (if v.ty.isFloat then FPOp.add.eval v.ty left right else left + right)
     return (result, env)
   | .startRead .. | .finishRead .. | .awaitTask _ => return (h, env)
   | .borrow id w => return ({ h with windows := (id, w, 0) :: h.windows }, env)
@@ -135,7 +137,7 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
     for i in [w.view.first:w.view.stop] do total := total + xs[i]!
     let .one user := w.user | throw "invalid reader"
     let values := (Array.replicate (user+1) 0).set! user total
-    return (h, (dest, ⟨w.user, values, .i64⟩) :: env)
+    return (h, (dest, ⟨w.user, values, w.view.ty⟩) :: env)
   | .put id x =>
     let (w, _) ← h.window id
     return (← h.update w.view fun _ _ => pure x, env)
@@ -258,6 +260,11 @@ private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
       let values := left.values.zipWith (op.eval ty) right.values
       if capture == .protocol then fields := fields.insert site values
       env := (site, ⟨.all, values, ty⟩) :: env
+    | .broadcast site src =>
+      let f ← lookup env src
+      let values := Array.replicate m f.values[0]!
+      if capture == .protocol then fields := fields.insert site values
+      env := (site, ⟨.all, values, f.ty⟩) :: env
     | .fpReduce site src ty =>
       let f ← lookup env src
       let some sum := Butterfly.reduce (FieldOp.add.eval ty) f.values

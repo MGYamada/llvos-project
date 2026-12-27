@@ -72,6 +72,7 @@ def changesOf (t : Trace) (e : Record) : List Change :=
   | "waiting", [] => [.use (.group k)]
   | "read-return", [src, _] => [.use (.field src), .give (.reader k)]
   | "waited", [] => [.give (.group k)]
+  | "broadcast", [src, _, _] => [.use (.field src)]
   | "field-add", [a, b] => [.use (.field a), .use (.field b)]
   | "fp-field", [a, b, _, _] => [.use (.field a), .use (.field b)]
   | "fp-begin", [src, _] => [.use (.field src)]
