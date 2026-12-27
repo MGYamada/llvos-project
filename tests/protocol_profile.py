@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Compare adapter observations with independent PMPI calls on real ranks."""
 
+from collections import Counter
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 
@@ -34,6 +36,181 @@ def expected_calls(events):
             continue
         calls.append(" ".join([kind] + args))
     return calls
+
+
+FP_SOURCE = """system @links = ring 31
+
+define f32 @single(i64 %i) {
+  %x = uitofp i64 %i to f32
+  ret f32 %x
+}
+
+define f64 @double(i64 %i) {
+  %j = add i64 %i, 100
+  %x = uitofp i64 %j to f64
+  ret f64 %x
+}
+
+define llo @boot() {
+  %a = spawn @single(i64 %pid) on all
+  %b = spawn @double(i64 %pid) on all
+  %x = wait %a
+  %y = wait %b
+  %tmp = alloc i64 1048576 across all
+  %first = iexchange f32 %x to next
+  %second = iexchange f64 %y to next
+  %busy = launch @fill(i64 %index) write %tmp
+  wait %busy
+  release %tmp
+  %right = wait %second
+  %left = wait %first
+  %sum1 = reduce.add f32 %left
+  %sum2 = reduce.add f64 %right
+  print f32 %sum1
+  print f64 %sum2
+  ret void
+}
+"""
+
+
+def events(path):
+    for line in path.read_text().splitlines()[3:-1]:
+        kind, *fields = line.split()
+        yield (kind, *map(int, fields))
+
+
+def fp_calls(protocol, lifetime):
+    """Use protocol records for payloads and lifetime records for MPI timing.
+
+    A slot belongs to one (ticket, stride) vector. Stride zero identifies
+    an exchange. MPI_Testall may complete that vector during the CPU wait,
+    well before the protocol publishes its statuses at the explicit wait.
+    """
+    posts, results, completions, joins = {}, {}, {}, {}
+    issued, received = Counter(), Counter()
+    for kind, step, ticket, *args in protocol:
+        if kind in ("irecv", "isend", "received", "fp-irecv", "fp-isend", "fp-received"):
+            if kind.startswith("fp-"):
+                kind = kind[3:]
+                stride, left, right, peer, tag, count, ty, index, *payload = args
+                check(tag == 4 and right == left + stride, args)
+            else:
+                _, _, left, right, peer, tag, count, *payload, ty = args
+                stride, index = 0, None
+                check(tag == 0, args)
+                if kind == "received":
+                    payload.pop()  # issue step
+            width = {1: 32, 2: 64}[ty]
+            key = ticket, stride
+            slot = (received if kind == "received" else issued)[key]
+            check(index is None or index == slot, (ticket, args))
+            wire = f"{peer} {tag} {count} {width}"
+            if kind == "received":
+                ordinal, post = posts[key, slot]
+                check(post == f"irecv {wire}", (post, args))
+                bits, = payload
+                results[key, slot] = f"received {ordinal} {wire} {bits}"
+                received[key] += 1
+            else:
+                post = f"{kind} {wire}"
+                if kind == "isend":
+                    bits, = payload
+                    post += f" {bits}"
+                    results[key, slot] = f"sent {len(posts)}"
+                posts[key, slot] = len(posts), post
+                issued[key] += 1
+        elif kind in ("completed", "fp-completed"):
+            key = ticket, args[0] if kind == "fp-completed" else 0
+            check(key not in completions and issued[key] == args[1], (key, args))
+            completions[key] = args[1]
+        elif kind == "join":
+            joins[step, ticket] = f"join {args[2]} {args[3]}"
+
+    calls = []
+    posted = 0
+    for kind, step, ticket, *args in lifetime:
+        if kind in ("request", "fp-request"):
+            stride, slot = args[:2] if kind == "fp-request" else (0, args[0])
+            ordinal, post = posts[(ticket, stride), slot]
+            check(ordinal == posted, (ticket, args))
+            calls.append(post)
+            posted += 1
+        elif kind in ("retired", "fp-retired"):
+            if kind == "fp-retired":
+                stride, count, cleared = args
+                blocking = 1
+            else:
+                count, blocking, cleared = args
+                stride = 0
+            key = ticket, stride
+            check(completions.pop(key) == count == cleared, (key, args))
+            calls.append(f"completed {count} {blocking}")
+            calls.extend(results[key, i] for i in range(count))
+        elif kind == "field" and (step, ticket) in joins:
+            calls.append(joins.pop((step, ticket)))
+        elif kind == "task-done":
+            calls.append(f"join {args[0]} {args[1]}")
+    check(not joins and not completions and posted == len(posts), (joins, completions, posted))
+    return calls
+
+
+def expected_sends(rank, ranks):
+    """Independent ring and tree oracle. These integer sums fit both precisions."""
+    calls = []
+    size = len(ranks)
+
+    def send(src, dst, tag, width, value):
+        if ranks[src] == rank and ranks[dst] != rank:
+            bits = int.from_bytes(struct.pack(">f" if width == 32 else ">d", value), "big")
+            calls.append(f"isend {ranks[dst]} {tag} 1 {width} {bits}")
+
+    for width, bias in [(32, 0), (64, 100)]:
+        for pid in range(size):
+            send(pid, (pid + 1) % size, 0, width, pid + bias)
+    for width, bias in [(32, 0), (64, 100)]:
+        values = [(pid - 1) % size + bias for pid in range(size)]
+        stride = 1
+        while stride < size:
+            for left in range(0, size - stride, 2 * stride):
+                right = left + stride
+                send(right, left, 4, width, values[right])
+                values[left] += values[right]
+            stride *= 2
+    return calls
+
+
+def floating(compiler, launcher, directory, env):
+    source, exe = directory / "fp.llo", directory / "fp"
+    source.write_text(FP_SOURCE)
+    run([compiler, source, "-o", exe], env=env)
+    # Alternation gives 15 incoming messages per exchange on each rank.
+    # Parity of the PID's set bits puts every tree pair on different ranks
+    # at every stride. Rank 1 is idle and rank 2 owns the root.
+    for n, ranks in [(2, [i % 2 for i in range(31)]),
+                     (3, [2 if bin(i).count("1") % 2 == 0 else 0 for i in range(31)])]:
+        capture = directory / f"fp-{n}"
+        capture.mkdir()
+        job = dict(env, LLVOS_TEST_PROTOCOL="fp", LLVOS_PLACEMENT=",".join(map(str, ranks)),
+                   LLVOS_PROTOCOL_TRACE=str(capture), LLVOS_WINDOW_TRACE=str(capture),
+                   LLVOS_LIFETIME_TRACE=str(capture))
+        reference, _ = run([compiler, "--run-ref", source, n], env=job)
+        out, _ = run([launcher, "-np", n, exe], cwd=directory, env=job)
+        check(rows(out) == rows(reference), (out, reference))
+        run([compiler, "--check-traces", source, n, capture, "--lifetime"], env=job)
+        early = 0
+        for rank in range(n):
+            protocol = list(events(capture / f"rank-{rank}.llvproto"))
+            stages = [e[4:6] for e in protocol if e[0] == "fp-stage"]
+            check(stages == [(ty, 1 << i) for ty in (1, 2) for i in range(5)], stages)
+            expected = fp_calls(protocol, events(capture / f"rank-{rank}.llvlife"))
+            actual = (capture / f"rank-{rank}.pmpi").read_text().splitlines()
+            check(actual == expected, (rank, actual, expected))
+            sends = [line for line in actual if line.startswith("isend ")]
+            wanted = expected_sends(rank, ranks)
+            check(sends == wanted, (rank, sends, wanted))
+            early += sum(line.startswith("completed ") and line.endswith(" 0") for line in actual)
+        print(f"PMPI matched f32/f64 exchanges and five reduction stages at N={n}, "
+              f"{early} early completions", flush=True)
 
 
 def main(launcher, config, probe):
@@ -102,6 +279,7 @@ def main(launcher, config, probe):
                 check("rank 0 event" in error and "root step=11 site=5" in error and
                       "value expected 721, got 722" in error, error)
                 print(f"Unprinted sum mismatch detected. {error.strip()}", flush=True)
+        floating(compiler, launcher, directory, env)
 
 
 if __name__ == "__main__":

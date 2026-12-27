@@ -38,7 +38,7 @@ def check(condition, why):
 
 
 RECORD = re.compile(r"rank=(0|[1-9][0-9]*) pid=(0|[1-9][0-9]*) "
-                    r"site=(0|[1-9][0-9]*) result=(0|[1-9][0-9]*)")
+                    r"site=(0|[1-9][0-9]*) result=(0|[1-9][0-9]*|f0x[0-9a-f]{8}(?:[0-9a-f]{8})?)")
 
 
 def rows(text):
@@ -47,8 +47,11 @@ def rows(text):
     for line in text.splitlines():
         match = RECORD.fullmatch(line)
         check(match, f"malformed LLVOS output: {line!r}")
-        rank, pid, site, value = map(int, match.groups())
-        check(value < 2**64, f"result outside unsigned i64: {line}")
+        rank, pid, site = map(int, match.group(1, 2, 3))
+        value = match.group(4)
+        if not value.startswith("f0x"):
+            value = int(value)
+            check(value < 2**64, f"result outside unsigned i64: {line}")
         streams.setdefault((rank, pid), []).append((site, value))
     return streams
 
@@ -869,7 +872,7 @@ define llo @boot() {
             for path in (traces / f"{name}-3").glob(f"*{suffix}"):
                 lines = path.read_text().splitlines()
                 image = json.loads(lines[2])
-                check(image["version"] == 5, "expected ABI 5")
+                check(image["version"] == 6, "expected ABI 6")
                 # Reconstruct exactly the three fields of adapter 2 even if
                 # the current Program schema acquires more optional fields.
                 old = {k: image["program"][k] for k in ("layout", "workers", "ops")}
@@ -888,12 +891,12 @@ define llo @boot() {
         check("different program image" in error, error)
 
         # A full pre-grid run can be replayed. Keeping the run identifier
-        # while changing only one family to ABI 5 must fail. lifetime.llo
+        # while changing only one family to ABI 6 must fail. lifetime.llo
         # forces RMA so its routes also match the older policy.
         archived = directory / "abi3"
         archived.mkdir()
         for path in (traces / "lifetime-3").glob("*.llv*"):
-            payload = path.read_text().replace('"version":5}', '"version":3}')
+            payload = path.read_text().replace('"version":6}', '"version":3}')
             (archived / path.name).write_text(payload)
         replay = [compiler, "--check-traces", directory / "lifetime.llo", 3, archived, "--lifetime"]
         run(replay)

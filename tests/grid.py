@@ -132,7 +132,7 @@ def damage(c, image, capture, periodic):
             _, err = run([c.compiler, "--check-traces", image[0], 2, capture, "--lifetime"],
                          env=c.env, success=False)
             check("rank 0" in err and "event" in err, err)
-        path.write_text("\n".join(lines).replace('"version":5}', '"version":3}') + "\n")
+        path.write_text("\n".join(lines).replace('"version":6}', '"version":3}') + "\n")
         _, err = run([c.compiler, "--check-protocol-trace", image[0], 2, capture], env=c.env,
                      success=False)
         check("different program image" in err, err)

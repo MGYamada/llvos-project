@@ -11,6 +11,8 @@ public import LLVOS.Lifetime.Fields
 
 namespace LLVOS.Lifetime
 
+/-- Exchange requests can retire during CPU progress. A butterfly always
+    retires its requests inside the issuing stage, so keep `fp-retired`. -/
 def stable (t : Trace) : Trace := t.filter (·.kind != "retired")
 
 /-- The events on either side of a sequence of retirements identify
@@ -71,6 +73,18 @@ def changesOf (t : Trace) (e : Record) : List Change :=
   | "read-return", [src, _] => [.use (.field src), .give (.reader k)]
   | "waited", [] => [.give (.group k)]
   | "field-add", [a, b] => [.use (.field a), .use (.field b)]
+  | "fp-field", [a, b, _, _] => [.use (.field a), .use (.field b)]
+  | "fp-begin", [src, _] => [.use (.field src)]
+  -- Each stage owns fresh send and receive buffers. A slot may be
+  -- reused at the next stride only after its own Waitall has cleared it.
+  | "fp-stage", [stride, _, _] => [.take (.fpBuffers k stride) [.workers]]
+  | "fp-request", [stride, slot, _, _] =>
+    [.take (.fpRequest k stride slot) [.fpBuffers k stride]]
+  | "fp-retired", [stride, count, cleared] =>
+    if 0 < count && count ≤ t.size && count == cleared then
+      (List.range count).map fun i => .give (.fpRequest k stride i)
+    else [.invalid]
+  | "fp-end", [stride] => [.give (.fpBuffers k stride)]
   | "field", [_] => [.take (.field k) [.workers]]
   | "drop", [_] => [.give (.field k)]
   | "arena", [_, _] => [.take (.arena k) [.workers]]

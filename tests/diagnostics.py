@@ -40,6 +40,46 @@ def reject(path, text):
     return report("rejected", path)
 
 
+def floating(path):
+    def source(*lines, ty="f32"):
+        worker = f"define {ty} @fp({ty} %x) {{\nret {ty} %x\n}}\n"
+        return boot(*lines).replace("define llo", worker + "define llo")
+
+    def problem(text, line, hint, code="type-mismatch"):
+        d, = reject(path, text)
+        check((d["line"], d["code"]) == (line, code) and hint in d.get("suggestion", ""), d)
+
+    for ty, digits, invalid in [
+        ("f32", 8, ("1.2.3", "1e-", "1_1", "-inf", "f0x1234567z", "f0x0000000000000000",
+                    "1e-80", "3.5e38", "1e99999999999999999999")),
+        ("f64", 16, ("f0x00000000", "f0x10000000000000000", "-1e-400", "1e309")),
+    ]:
+        for literal in invalid:
+            problem(source(f"%j = spawn @fp({ty} {literal}) on all", ty=ty),
+                    6, f"{digits} hexadecimal digits", "invalid-number")
+    for op, hint in [("fadd f64 %x, 1.0", "fpext"), ("add f32 %x, 1.0", "fadd"),
+                     ("uitofp f32 %x to f64", "uitofp i64"), ("fpext f64 %x to f32", "fptrunc"),
+                     ("fptrunc f32 %x to f64", "fpext")]:
+        problem(source().replace("ret f32 %x", f"%v = {op}\nret f32 %x"), 3, hint)
+    problem(source().replace("ret f32 %x", "%v = fptoui f32 %x to i64\nret f32 %x"),
+            3, "unavailable", "unknown-instruction")
+    for flag in ("reassoc", "contract", "fast"):
+        problem(source().replace("ret f32 %x", f"%v = fadd {flag} f32 %x, %x\nret f32 %v"),
+                3, flag, "malformed-instruction")
+    problem(source("%j = spawn @fp(f32 %pid) on all"), 6, "uitofp")
+    xs = ["%j = spawn @fp(f32 0.1) on all", "%xs = wait %j"]
+    for op, hint in [("print f64 %xs", "print f32 %xs"), ("%s = reduce.add i64 %xs", "reduce.add f32"),
+                     ("%e = iexchange f64 %xs to next", "iexchange f32"), ("%r = field.add f64 %xs, %xs", "fpext"),
+                     ("%k = spawn @identity(i64 %xs) on all", "i64"), ("%a = alloc f32 8 across all", "i64")]:
+        problem(source(*xs, op), 8, hint)
+    for op in ["shard.fill i64 %xs to %a", "%k = launch @fp(i64 %index) write %a"]:
+        problem(source(*xs, ALLOC, op), 9, "i64")
+    problem(source(*xs, ALLOC, "%b = alloc i64 8 across all",
+                   "%k = launch @fp(i64 neighbors %a) write %b"), 10, "i64")
+    problem(source(*xs, ALLOC, "%w = borrow.window add %a on all", "window.add i64 %xs to %w"), 10, "i64")
+    problem(boot(*FIELD, "%x = field.mul i64 %v, %v"), 5, "uitofp")
+
+
 def cases(path):
     # Keep the identification tests independent of the wording tested by Lake.
     for code, line, text in [
@@ -137,4 +177,5 @@ if __name__ == "__main__":
                 out, err = run([CLI, "--check", *args], success=False, expected_exit=1)
                 check(not out and err == f"llvos: {error['message']}\n", (out, err))
         cases(file)
+        floating(file)
     print("Verified --check JSON, source locations, repair hints and plain output")

@@ -66,7 +66,8 @@ only the first diagnostic on stderr. Lean callers can use
 | --- | --- |
 | `syntax` | Invalid declaration, definition boundary or return. |
 | `invalid-identifier` | Invalid identifier spelling or sigil. |
-| `invalid-number` | A number is malformed or exceeds its limit. |
+| `invalid-number` | A number is malformed or exceeds its limit. A floating bit literal has the wrong width, or a nonzero decimal rounds to zero or infinity. |
+| `type-mismatch` | A scalar type, operand, worker signature or cast is incompatible with the instruction. Use an explicit [worker conversion](llo.md#floating-point-values) when changing precision. |
 | `duplicate-name` | A declaration reuses a name or binds a reserved name. |
 | `unknown-worker` | No worker has that name. |
 | `unknown-instruction` | Unknown process or worker operation. |

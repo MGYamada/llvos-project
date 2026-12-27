@@ -166,13 +166,13 @@ define llo @boot() {
     check(log.count("owner=0 elements=1 route=rma") == 2, log)
 
     # Adapter 4 chose RMA on this same unqualified source. Replay the
-    # forced run with its original auto program and both image revisions.
+    # forced run with its original auto program and all three image revisions.
     header = (chosen / "rank-0.llvtrace").read_text().splitlines()[2]
     replay = [c.compiler, "--check-traces", auto[0], 2, forced, "--lifetime"]
-    for version in (4, 5):
+    for version in (4, 5, 6):
         for path in forced.glob("*.llv*"):
             lines = path.read_text().splitlines()
-            lines[2] = header.replace('"version":5}', '"version":%d}' % version)
+            lines[2] = header.replace('"version":6}', '"version":%d}' % version)
             path.write_text("\n".join(lines) + "\n")
         run(replay, env=c.env, success=version == 4)
 

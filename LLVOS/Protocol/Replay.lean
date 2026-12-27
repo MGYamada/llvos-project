@@ -44,9 +44,12 @@ private structure Pending where
   count : Nat
   receipts : Array (Array Nat)
 
-private def issue (inputs : Inputs) (step ticket src : Nat) (dir : Direction)
+private def issue (inputs : Inputs) (step ticket src : Nat) (dir : Direction) (ty : ScalarType)
     (rows : List Channel) (events : Trace) : Except String (Trace × Pending) := do
-  let mut out := events.push ⟨"exchange", step, ticket, #[src, dir.code, rows.length]⟩
+  -- Integer captures retain the old layout. The type follows the complete
+  -- event, including the issue index of a potentially out-of-order receipt.
+  let typed := fun (a : Array Nat) => if ty == .i64 then a else a.push ty.code
+  let mut out := events.push ⟨"exchange", step, ticket, typed #[src, dir.code, rows.length]⟩
   let mut receipts := #[]
   let mut count := 0
   for c in rows do
@@ -62,16 +65,65 @@ private def issue (inputs : Inputs) (step ticket src : Nat) (dir : Direction)
     let some peer := c.recvRank | throw "missing receive peer"
     let some fromPid := c.source | throw "missing receive source"
     let header := #[src, dir.code, fromPid, c.pid, peer, 0, 1]
-    out := out.push ⟨"irecv", step, ticket, header⟩
-    receipts := receipts.push (header ++ #[← value inputs ticket c.pid, step])
+    out := out.push ⟨"irecv", step, ticket, typed header⟩
+    receipts := receipts.push (typed (header ++ #[← value inputs ticket c.pid, step]))
     count := count + 1
   for c in (rows.filter (·.sendRank.isSome)).mergeSort (·.pid ≤ ·.pid) do
     let some peer := c.sendRank | throw "missing send peer"
     let some toPid := c.destination | throw "missing send destination"
     out := out.push ⟨"isend", step, ticket,
-      #[src, dir.code, c.pid, toPid, peer, 0, 1, ← value inputs src c.pid]⟩
+      typed #[src, dir.code, c.pid, toPid, peer, 0, 1, ← value inputs src c.pid]⟩
     count := count + 1
   return (out, ⟨step, count, receipts⟩)
+
+private def partialAt (xs : Array UInt64) (stride pid : Nat) : Except String Nat := do
+  let some v := xs[pid / stride]? | throw s!"missing partial for PID {pid} at stride {stride}"
+  return v.toNat
+
+/-- A row holds just the surviving partials, in logical order. Advancing
+    once per stage performs one addition per internal node. Only pairs
+    involving this rank give rise to observations. -/
+private def pairwise (inputs : Inputs) (projection : Projection) (pids : List Nat)
+    (rank step dest src : Nat) (ty : ScalarType) (events : Trace) : Except String Trace := do
+  let some initial := inputs.fields[src]? | throw s!"missing reduction input {src}"
+  unless projection.rounds.size == Butterfly.height initial.size do
+    throw "incorrect number of pairwise reduction stages"
+  let mut row := initial
+  let mut stride := 1
+  let mut out := events
+  for pid in pids do
+    out := out.push ⟨"fp-term", step, dest, #[src, pid, ← value inputs src pid]⟩
+  for pairs in projection.rounds do
+    let recv := pairs.filter fun p => p.leftRank == rank && p.rightRank != rank
+    let send := pairs.filter fun p => p.leftRank != rank && p.rightRank == rank
+    let requests := recv.size + send.size
+    out := out.push ⟨"fp-stage", step, dest,
+      #[src, ty.code, stride, recv.size, send.size, pairs.size - requests]⟩
+    for p in recv, j in [:recv.size] do
+      out := out.push ⟨"fp-irecv", step, dest,
+        #[stride, p.left, p.right, p.rightRank, 4, 1, ty.code, j]⟩
+    for p in send, j in [:send.size] do
+      out := out.push ⟨"fp-isend", step, dest,
+        #[stride, p.left, p.right, p.leftRank, 4, 1, ty.code, recv.size + j,
+          ← partialAt row stride p.right]⟩
+    if requests != 0 then
+      out := out.push ⟨"fp-completed", step, dest, #[stride, requests]⟩
+      for p in recv, j in [:recv.size] do
+        out := out.push ⟨"fp-received", step, dest,
+          #[stride, p.left, p.right, p.rightRank, 4, 1, ty.code, j, ← partialAt row stride p.right]⟩
+    let next := Butterfly.round (FieldOp.add.eval ty) row
+    for p in pairs do
+      if p.leftRank == rank then
+        out := out.push ⟨"fp-add", step, dest, #[stride, p.left, p.right,
+          ← partialAt row stride p.left, ← partialAt row stride p.right,
+          ← partialAt next (2 * stride) p.left]⟩
+    row := next
+    stride := 2 * stride
+  if pids.contains 0 then
+    let root ← partialAt row stride 0
+    unless root == (← value inputs dest 0) do throw "pairwise reduction disagrees with the reference"
+    out := out.push ⟨"root", step, dest, #[0, root]⟩
+  return out
 
 /-- The outer traversal follows source order. Within a wait and a
     reduction the adapter visits its PID-indexed map in increasing order. -/
@@ -84,7 +136,7 @@ def expected (plan : Plan S n) (inputs : Inputs) (r : Fin n) : Except String Tra
   for op in projection.steps, i in [:projection.steps.length] do
     match op with
     | .exchange ticket src dir rows =>
-      let (events, issued) ← issue inputs i ticket src dir rows out
+      let (events, issued) ← issue inputs i ticket src dir (projection.ty src) rows out
       out := events
       pending := pending.insert ticket issued
     | .world (.join ticket members dest) =>
@@ -101,9 +153,11 @@ def expected (plan : Plan S n) (inputs : Inputs) (r : Fin n) : Except String Tra
       out := out.push ⟨"join", i, ticket, #[total, discard, owners.length, total]⟩
       for pid in owners do
         out := out.push ⟨"published", i, ticket, #[pid, ← value inputs ticket pid]⟩
-    | .fieldAdd dest _ _ =>
+    | .fieldAdd dest _ _ | .fpField dest .. =>
       for pid in pids do
         out := out.push ⟨"published", i, dest, #[pid, ← value inputs dest pid]⟩
+    | .fpReduce dest src ty =>
+      out ← pairwise inputs projection pids r.val i dest src ty out
     | .world (.sum dest src root) =>
       let mut sum : UInt64 := 0
       for pid in pids do

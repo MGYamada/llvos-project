@@ -68,6 +68,35 @@ theorem Safe.release (h : Safe p result t) {pre post : List Change} {k : Key}
     ∃ s, replay [] pre = some s ∧ k ∈ keys s ∧ ∀ x ∈ s, k ∉ x.needs :=
   release_safe (cut ▸ h.clean)
 
+/-- Issuing a request requires a fresh slot and live buffers for this
+    destination and stride, even when other stages use the same slot. -/
+theorem Safe.fpPost (h : Safe p result t) {pre post : List Record}
+    {step dest stride slot send peer : Nat}
+    (cut : t.toList = pre ++ ⟨"fp-request", step, dest, #[stride, slot, send, peer]⟩ :: post) :
+    ∃ s, replay [] (pre.flatMap (changesOf t)) = some s ∧
+      .fpRequest dest stride slot ∉ keys s ∧ .fpBuffers dest stride ∈ keys s := by
+  have ok := h.clean
+  rw [changes, cut, List.flatMap_append, List.flatMap_cons] at ok
+  change replay [] (pre.flatMap (changesOf t) ++
+    .take (.fpRequest dest stride slot) [.fpBuffers dest stride] ::
+    post.flatMap (changesOf t)) = some [] at ok
+  obtain ⟨s, _, run, _, issued, _⟩ := at_change ok
+  simp only [advance, canTake_iff] at issued
+  split at issued
+  · rename_i use
+    exact ⟨s, run, use.1, use.2 _ (by simp)⟩
+  · contradiction
+
+/-- At the end of a butterfly stage its buffers still exist and no live
+    lease, including a request from any slot, depends on them. -/
+theorem Safe.fpEnd (h : Safe p result t) {pre post : List Record} {step dest stride : Nat}
+    (cut : t.toList = pre ++ ⟨"fp-end", step, dest, #[stride]⟩ :: post) :
+    ∃ s, replay [] (pre.flatMap (changesOf t)) = some s ∧
+      .fpBuffers dest stride ∈ keys s ∧ ∀ x ∈ s, .fpBuffers dest stride ∉ x.needs := by
+  apply h.release (post := post.flatMap (changesOf t))
+  rw [changes, cut, List.flatMap_append, List.flatMap_cons]
+  rfl
+
 /-- The pending count at every record boundary is exactly the number of
     distinct unresolved logical tickets. These include windows until their
     own close and exchanges until their wait returns, regardless of polling. -/

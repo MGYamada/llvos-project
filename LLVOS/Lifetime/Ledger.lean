@@ -18,6 +18,8 @@ inductive Key where
   | job (ticket pid : Nat)
   | reader (ticket : Nat)
   | request (ticket slot : Nat)
+  | fpBuffers (dest stride : Nat)
+  | fpRequest (dest stride slot : Nat)
   | arena (region : Nat)
   | mapping (region : Nat)
   | lock (region : Nat)

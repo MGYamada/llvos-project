@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.Checked
+public import LLVOS.Butterfly
 public import Std.Data.HashMap.Basic
 
 public section
@@ -20,9 +21,11 @@ private def Operand.read (env : Array UInt64) : Operand → Except String UInt64
 def Worker.eval (worker : Worker) (x : UInt64) : Except String UInt64 := do
   let mut env := #[x]
   for step in worker.body do
-    let a ← step.lhs.read env
-    let b ← step.rhs.read env
-    env := env.push (step.op.eval a b)
+    let result ← match step with
+      | .binary op x y => do pure (op.eval (← x.read env) (← y.read env))
+      | .fp op ty x y => do pure (op.eval ty (← x.read env) (← y.read env))
+      | .cast src dst x => do pure (castWord src dst (← x.read env))
+    env := env.push result
   worker.result.read env
 
 structure Output where
@@ -30,16 +33,18 @@ structure Output where
   pid : Nat
   site : Nat
   result : UInt64
+  ty : ScalarType
   deriving DecidableEq, Repr
 
 instance : ToString Output where
-  toString x := s!"rank={x.rank} pid={x.pid} site={x.site} result={x.result}"
+  toString x := s!"rank={x.rank} pid={x.pid} site={x.site} result={x.ty.format x.result}"
 
 namespace Reference
 
 private structure Field where
   target : Target
   values : Array UInt64
+  ty : ScalarType
 
 private abbrev Store := List (Nat × Field)
 
@@ -60,7 +65,7 @@ private def argument (env : Store) (n m pid : Nat) (rank : Nat → Fin n) : Arg 
 private def outputs (n site : Nat) (rank : Nat → Fin n) (f : Field) : Array Output := Id.run do
   let mut out := #[]
   for i in [:f.values.size] do
-    if f.target.includes i then out := out.push ⟨(rank i).val, i, site, f.values[i]!⟩
+    if f.target.includes i then out := out.push ⟨(rank i).val, i, site, f.values[i]!, f.ty⟩
   return out
 
 private structure Heap where
@@ -113,7 +118,7 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
       let mut total := 0
       for j in [first:stop] do total := total + xs[j]!
       values := values.push total
-    return (h, (dest, ⟨.all, values⟩) :: env)
+    return (h, (dest, ⟨.all, values, .i64⟩) :: env)
   | .shardFill v src =>
     let m := p.layout.size n
     let f ← lookup env src
@@ -130,7 +135,7 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
     for i in [w.view.first:w.view.stop] do total := total + xs[i]!
     let .one user := w.user | throw "invalid reader"
     let values := (Array.replicate (user+1) 0).set! user total
-    return (h, (dest, ⟨w.user, values⟩) :: env)
+    return (h, (dest, ⟨w.user, values, .i64⟩) :: env)
   | .put id x =>
     let (w, _) ← h.window id
     return (← h.update w.view fun _ _ => pure x, env)
@@ -227,14 +232,14 @@ private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
         if t.includes pid then
           values := values.push (← w.eval (← argument env n m pid rank a))
         else values := values.push 0
-      env := (site, ⟨t, values⟩) :: env
+      env := (site, ⟨t, values, w.output⟩) :: env
     | .exchange site src dir =>
       let f ← lookup env src
       let mut values := #[]
       for pid in [:m] do
         let value := (predecessor p.layout m pid dir).elim 0 (fun j => f.values[j]!)
         values := values.push value
-      env := (site, ⟨.all, values⟩) :: env
+      env := (site, ⟨.all, values, f.ty⟩) :: env
     | .wait site _ dest =>
       let f ← lookup env site
       if capture == .protocol then fields := fields.insert site f.values
@@ -246,12 +251,25 @@ private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
       let right ← lookup env b
       let values := left.values.zipWith (· + ·) right.values
       if capture == .protocol then fields := fields.insert site values
-      env := (site, ⟨.all, values⟩) :: env
+      env := (site, ⟨.all, values, .i64⟩) :: env
+    | .fpField site a b ty op =>
+      let left ← lookup env a
+      let right ← lookup env b
+      let values := left.values.zipWith (op.eval ty) right.values
+      if capture == .protocol then fields := fields.insert site values
+      env := (site, ⟨.all, values, ty⟩) :: env
+    | .fpReduce site src ty =>
+      let f ← lookup env src
+      let some sum := Butterfly.reduce (FieldOp.add.eval ty) f.values
+        | throw "empty floating-point reduction"
+      let values := #[sum]
+      if capture == .protocol then fields := fields.insert site values
+      env := (site, ⟨.one 0, values, ty⟩) :: env
     | .reduce site src =>
       let f ← lookup env src
       let value := #[f.values.foldl (· + ·) 0]
       if capture == .protocol then fields := fields.insert site value
-      env := (site, ⟨.one 0, value⟩) :: env
+      env := (site, ⟨.one 0, value, .i64⟩) :: env
     | .print site => out := out ++ outputs n site rank (← lookup env site)
     | .release site => env := env.eraseP (·.1 == site)
     | .memory action =>

@@ -11,28 +11,45 @@ int main(int argc, char **argv) {
     mpi(MPI_Comm_size(MPI_COMM_WORLD, &size));
     require(size == 2 && provided >= MPI_THREAD_FUNNELED, "expected two FUNNELED ranks");
     int peer = 1 - rank;
-    for (bool blocking : {false, true}) {
-        const Word x = 100 + rank;
-        Word y = 0;
+    for (Word type : {Word{0}, f32, f64}) for (bool blocking : {false, true}) {
+        const auto datatype = type == f32 ? MPI_UINT32_T : MPI_UINT64_T;
+        // Use a noncanonical signaling NaN so arithmetic or sign extension
+        // during an early completion would be observable.
+        const Word base = type == f32 ? UINT32_C(0xff801234) :
+                          type == f64 ? UINT64_C(0xfff0000000001234) : 100;
+        const Word x = base + rank;
         Pending group;
         group.capture = std::make_unique<ExchangeCapture>();
-        group.capture->statuses.resize(2);
+        auto &capture = *group.capture;
+        capture.type = type;
+        capture.receives.push_back({Word(peer), Word(rank), peer});
+        capture.statuses.resize(2);
+        auto &y = (*group.result)[rank];
+        void *receive = &y;
+        const void *send = &x;
+        if (type == f32) {
+            capture.wire32 = {0, static_cast<uint32_t>(x)};
+            receive = &capture.wire32[0];
+            send = &capture.wire32[1];
+        }
         group.requests.resize(2, MPI_REQUEST_NULL);
-        mpi(MPI_Irecv(&y, 1, MPI_UINT64_T, peer, 0, MPI_COMM_WORLD, &group.requests[0]));
+        mpi(MPI_Irecv(receive, 1, datatype, peer, 0, MPI_COMM_WORLD, &group.requests[0]));
         group.progress(false);
         require(!group.completed, "completed before send");
         mpi(MPI_Barrier(MPI_COMM_WORLD));
-        mpi(MPI_Isend(&x, 1, MPI_UINT64_T, peer, 0, MPI_COMM_WORLD, &group.requests[1]));
+        mpi(MPI_Isend(send, 1, datatype, peer, 0, MPI_COMM_WORLD, &group.requests[1]));
         do group.progress(blocking); while (!group.completed);
+        require(y == base + peer, "payload unavailable after first completion");
+        if (type == f32) capture.wire32[0] = 0;
         // Simulate further polling during an unrelated task and the
         // eventual wait. Both must leave the original status intact.
         group.progress(false);
         group.progress(true);
-        const auto &status = group.capture->statuses[0];
+        const auto &status = capture.statuses[0];
         int count;
-        mpi(MPI_Get_count(&status, MPI_UINT64_T, &count));
+        mpi(MPI_Get_count(&status, datatype, &count));
         require(status.MPI_SOURCE == peer && status.MPI_TAG == 0 && count == 1 &&
-                y == static_cast<Word>(100 + peer), "lost receive status or payload");
+                y == base + peer, "lost receive status or payload");
     }
     return MPI_Finalize() != MPI_SUCCESS;
 }

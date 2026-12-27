@@ -1,14 +1,25 @@
 #include "Runtime.hpp"
 #include "Memory.hpp"
 #include <algorithm>
+#include <cfenv>
 #include <chrono>
 #include <cinttypes>
 #include <climits>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <limits>
+
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+#error "LLVOS floating-point operations require strict IEEE arithmetic"
+#endif
 
 namespace llvos {
 
 Pool::Pool() {
+    // Establish round-to-nearest and gradual underflow for this thread
+    // and for both worker threads, which inherit its floating environment.
+    require(std::fesetenv(FE_DFL_ENV) == 0, "cannot initialize the floating-point environment");
     // At most two background tasks can run concurrently on one rank.
     for (int i = 0; i < 2; ++i) workers.emplace_back([this] { run(); });
 }
@@ -120,23 +131,32 @@ static void spawn(Runtime *rt, Word step, Word site, Worker worker, const Word *
     });
 }
 
-static void printField(Runtime *rt, Word site) {
+static void checkBits(Word type, Word bits) {
+    require(type != f32 || bits <= UINT32_MAX, "f32 payload exceeds 32 bits");
+}
+
+static void printField(Runtime *rt, Word site, Word type) {
     guarded([&] {
+        require(type <= f64, "invalid print type");
         const auto &values = *rt->fields.at(site);
         if (values.empty()) return;
         require(rt->world.stdoutOpen, "cannot write results to closed stdout");
         for (auto [pid, value] : values) {
-            const int written = std::printf("rank=%d pid=%" PRIu64 " site=%" PRIu64 " result=%" PRIu64 "\n",
-                                            rt->world.rank, pid, site, value);
+            checkBits(type, value);
+            const int written = type == 0
+                ? std::printf("rank=%d pid=%" PRIu64 " site=%" PRIu64 " result=%" PRIu64 "\n",
+                              rt->world.rank, pid, site, value)
+                : std::printf("rank=%d pid=%" PRIu64 " site=%" PRIu64 " result=f0x%0*" PRIx64 "\n",
+                              rt->world.rank, pid, site, type == f32 ? 8 : 16, value);
             require(written >= 0, "failed to write result to stdout");
         }
         require(std::fflush(stdout) == 0, "failed to flush results to stdout");
     });
 }
 
-static void show(Runtime *rt, Word site) {
+static void show(Runtime *rt, Word site, Word type) {
     ++rt->pc;
-    printField(rt, site);
+    printField(rt, site, type);
 }
 
 static void drop(Runtime *rt, Word step, Word site, Word reason) {
@@ -152,10 +172,20 @@ static void release(Runtime *rt, Word site) {
     });
 }
 
-static void wait(Runtime *rt, Word step, Word site, Word expected, Word print) {
+// The integer trace schema predates the type suffix.
+template<class... Args>
+static void exchangeEvent(const RankTrace &trace, Word type, const char *kind, Args... args) {
+    if (type) trace.event(kind, args..., type);
+    else trace.event(kind, args...);
+}
+
+static void wait(Runtime *rt, Word step, Word site, Word expected, Word print, Word type) {
     guarded([&] {
         rt->advance(step);
         auto &group = rt->pending.at(site);
+        require(type <= f64, "invalid wait type");
+        if (group.loan)
+            require(type == (group.capture ? group.capture->type : 0), "exchange type mismatch");
         const auto &life = rt->world.lifetimeTrace;
         const auto &trace = rt->world.protocolTrace;
         trace.event("wait", step, site, expected, print);
@@ -177,11 +207,11 @@ static void wait(Runtime *rt, Word step, Word site, Word expected, Word print) {
             for (size_t i = 0; i < obs.receives.size(); ++i) {
                 const auto &slot = obs.receives[i];
                 const auto &status = obs.statuses[i];
-                int count = 0;
-                mpi(MPI_Get_count(&status, MPI_UINT64_T, &count));
-                trace.event("received", step, site, group.source, obs.direction, slot.source,
-                            slot.destination, status.MPI_SOURCE, status.MPI_TAG, count,
-                            group.result->at(slot.destination), obs.issued);
+                const int count = receivedOne(status, type == f32 ? MPI_UINT32_T : MPI_UINT64_T,
+                                              slot.peer, 0);
+                exchangeEvent(trace, type, "received", step, site, group.source, obs.direction,
+                              slot.source, slot.destination, status.MPI_SOURCE, status.MPI_TAG,
+                              count, group.result->at(slot.destination), obs.issued);
             }
         }
         const Word local = group.result->size();
@@ -196,9 +226,11 @@ static void wait(Runtime *rt, Word step, Word site, Word expected, Word print) {
             require(total == expected, "logical group membership mismatch");
         }
         rt->publish(step, site, std::move(group.result));
-        if (trace)
-            for (const auto &[pid, value] : *rt->fields.at(site))
+        if (trace || type == f32)
+            for (const auto &[pid, value] : *rt->fields.at(site)) {
+                checkBits(type, value);
                 trace.event("published", step, site, pid, value);
+            }
         if (group.loan) {
             const auto &source = rt->fields.at(group.source);
             require(source == group.loan, "exchange read loan changed source");
@@ -208,27 +240,28 @@ static void wait(Runtime *rt, Word step, Word site, Word expected, Word print) {
         rt->pending.erase(site);
         life.event("waited", step, site);
         if (print) {
-            printField(rt, site);
+            printField(rt, site, type);
             drop(rt, step, site, 1);
         }
     });
 }
 
 static void exchange(Runtime *rt, Word step, Word site, Word src, Word direction,
-                     const Word *table, Word count) {
+                     const Word *table, Word count, Word type) {
     guarded([&] {
         require(count <= INT_MAX / 2, "MPI request count exceeds the native limit");
-        require(direction <= 5 && (table || !count), "invalid exchange descriptor");
+        require(type <= f64 && direction <= 5 && (table || !count), "invalid exchange descriptor");
         rt->advance(step);
         require(rt->pending.try_emplace(site).second, "duplicate exchange");
         auto &group = rt->pending.at(site);
         const auto &life = rt->world.lifetimeTrace;
         const auto &trace = rt->world.protocolTrace;
-        if (trace) {
-            trace.event("exchange", step, site, src, direction, count);
+        if (trace || type) {
+            exchangeEvent(trace, type, "exchange", step, site, src, direction, count);
             group.capture = std::make_unique<ExchangeCapture>();
             group.capture->issued = step;
             group.capture->direction = direction;
+            group.capture->type = type;
         }
         group.source = src;
         group.loan = rt->fields.at(src);
@@ -259,49 +292,94 @@ static void exchange(Runtime *rt, Word step, Word site, Word src, Word direction
                 trace.event("no-send", step, site, src, direction, row[0]);
             } else if (row[4] != local) sends.push_back(row);
         }
+        const auto datatype = type == f32 ? MPI_UINT32_T : MPI_UINT64_T;
+        if (type == f32) group.capture->wire32.resize(receives.size() + sends.size());
         std::sort(receives.begin(), receives.end(), [](auto a, auto b) { return a[1] < b[1]; });
         for (const auto row : receives) {
             auto [it, ok] = group.result->emplace(row[0], 0);
             require(ok, "duplicate exchange destination");
+            require(row[3] < static_cast<Word>(rt->world.size), "invalid receive rank");
             const int peer = static_cast<int>(row[3]);
+            void *buffer = &it->second;
+            if (type == f32) buffer = &group.capture->wire32[group.requests.size()];
             group.requests.push_back(MPI_REQUEST_NULL);
-            mpi(MPI_Irecv(&it->second, words, MPI_UINT64_T, peer, tag,
+            mpi(MPI_Irecv(buffer, words, datatype, peer, tag,
                           MPI_COMM_WORLD, &group.requests.back()));
             life.event("request", step, site, group.requests.size() - 1, 0, peer);
-            if (trace) {
-                group.capture->receives.push_back({row[1], row[0]});
-                trace.event("irecv", step, site, src, direction, row[1], row[0], peer, tag, words);
-            }
+            if (group.capture) group.capture->receives.push_back({row[1], row[0], peer});
+            exchangeEvent(trace, type, "irecv", step, site, src, direction, row[1], row[0],
+                          peer, tag, words);
         }
         // Match Protocol.Plan.fifo even if a placement enumerates a fiber
         // in an order other than increasing PID.
         std::sort(sends.begin(), sends.end(), [](auto a, auto b) { return a[0] < b[0]; });
         for (const auto row : sends) {
+            require(row[4] < static_cast<Word>(rt->world.size), "invalid send rank");
             const int peer = static_cast<int>(row[4]);
-            const Word *buffer = &group.loan->at(row[0]);
-            const Word snapshot = trace ? *buffer : 0;
+            const Word &value = group.loan->at(row[0]);
+            const Word snapshot = trace ? value : 0;
+            const void *buffer = &value;
+            if (type == f32) {
+                checkBits(type, value);
+                auto &bits = group.capture->wire32[group.requests.size()];
+                bits = static_cast<uint32_t>(value);
+                buffer = &bits;
+            }
             group.requests.push_back(MPI_REQUEST_NULL);
-            mpi(MPI_Isend(buffer, words, MPI_UINT64_T, peer, tag,
+            mpi(MPI_Isend(buffer, words, datatype, peer, tag,
                           MPI_COMM_WORLD, &group.requests.back()));
             life.event("request", step, site, group.requests.size() - 1, 1, peer);
-            trace.event("isend", step, site, src, direction, row[0], row[2], peer, tag, words, snapshot);
+            exchangeEvent(trace, type, "isend", step, site, src, direction, row[0], row[2],
+                          peer, tag, words, snapshot);
         }
-        if (trace) group.capture->statuses.resize(group.requests.size());
+        if (group.capture) group.capture->statuses.resize(group.requests.size());
     });
 }
 
-static void fieldAdd(Runtime *rt, Word step, Word dest, Word left, Word right) {
+// C++17 bit copies keep the field representation independent of byte order.
+// Each operation rounds once at its own precision. Only arithmetic results
+// canonicalize NaNs, so identity, transport and unpaired leaves preserve bits.
+template<class Float, class Bits>
+static Bits calculate(Bits x, Bits y, Word op) {
+    static_assert(sizeof(Float) == sizeof(Bits) && std::numeric_limits<Float>::is_iec559);
+    Float a, b;
+    std::memcpy(&a, &x, sizeof(a));
+    std::memcpy(&b, &y, sizeof(b));
+    const Float result = op == 0 ? a + b : a * b;
+    if (std::isnan(result)) {
+        if constexpr (sizeof(Bits) == 4) return UINT32_C(0x7fc00000);
+        else return UINT64_C(0x7ff8000000000000);
+    }
+    Bits bits;
+    std::memcpy(&bits, &result, sizeof(bits));
+    return bits;
+}
+
+static Word fieldOp(Word x, Word y, Word type, Word op) {
+    if (type == 0) return x + y;
+    if (type == f32) {
+        checkBits(type, x);
+        checkBits(type, y);
+        return calculate<float>(static_cast<uint32_t>(x), static_cast<uint32_t>(y), op);
+    }
+    return calculate<double>(x, y, op);
+}
+
+static void fieldAdd(Runtime *rt, Word step, Word dest, Word left, Word right, Word type, Word op) {
     guarded([&] {
         rt->advance(step);
-        rt->world.lifetimeTrace.event("field-add", step, dest, left, right);
+        require(type <= f64 && (op == 0 || (type && op == 1)), "invalid field operation");
+        const auto &life = rt->world.lifetimeTrace;
+        if (type) life.event("fp-field", step, dest, left, right, type, op);
+        else life.event("field-add", step, dest, left, right);
         const auto &a = *rt->fields.at(left);
         const auto &b = *rt->fields.at(right);
-        require(a.size() == b.size(), "field.add membership mismatch");
+        require(a.size() == b.size(), "field membership mismatch");
         auto field = std::make_shared<Field>();
         auto y = b.begin();
         for (const auto &[pid, x] : a) {
-            require(pid == y->first, "field.add PID mismatch");
-            field->emplace_hint(field->end(), pid, x + y->second);
+            require(pid == y->first, "field PID mismatch");
+            field->emplace_hint(field->end(), pid, fieldOp(x, y->second, type, op));
             ++y;
         }
         rt->publish(step, dest, std::move(field));
@@ -312,10 +390,122 @@ static void fieldAdd(Runtime *rt, Word step, Word dest, Word left, Word right) {
     });
 }
 
-static void reduce(Runtime *rt, Word step, Word dest, Word src, Word root) {
+// Both endpoints post edges for a peer in increasing left PID order.
+// Tag 4 is independent of in-flight exchanges, Windows and stencil halos,
+// and is reused after each stage's Waitall.
+struct TreePair {
+    Word left, right;
+    int leftRank, rightRank;
+};
+
+template<class Bits>
+static void fpReduce(Runtime *rt, Word step, Word dest, Word src, Word root, Word type,
+                     const Word *table, Word stages) {
+    const auto &trace = rt->world.protocolTrace;
+    const auto &life = rt->world.lifetimeTrace;
+    const int rank = rt->world.rank;
+    const Word size = rt->world.size;
+    const auto datatype = sizeof(Bits) == 4 ? MPI_UINT32_T : MPI_UINT64_T;
+    constexpr int tag = 4;
+    require(stages <= 64 && (stages != 0) == (table != nullptr), "invalid reduction stages");
+    // Never mutate the input field: another exchange can still hold a loan.
+    auto partials = std::make_shared<Field>(*rt->fields.at(src));
+    for (const auto &[pid, value] : *partials) {
+        checkBits(type, value);
+        trace.event("fp-term", step, dest, src, pid, value);
+    }
+    life.event("fp-begin", step, dest, src, type);
+    for (Word k = 0; k < stages; ++k) {
+        const Word stride = Word{1} << k;
+        // Left PIDs are multiples of twice the stride. Build the mask
+        // without doubling the largest representable power of two.
+        const Word lowBits = stride | (stride - 1);
+        const Word n = *table++;
+        require(n <= partials->size(), "too many pairs in reduction stage");
+        std::vector<TreePair> pairs;
+        pairs.reserve(n);
+        size_t receives = 0, sends = 0;
+        for (Word i = 0; i < n; ++i, table += 4) {
+            const Word left = table[0], right = table[1];
+            require(right > left && right - left == stride && (left & lowBits) == 0 &&
+                    (!i || left > pairs.back().left), "invalid reduction pair");
+            require(table[2] < size && table[3] < size, "invalid reduction rank");
+            const int a = static_cast<int>(table[2]), b = static_cast<int>(table[3]);
+            require(a == rank || b == rank, "nonlocal reduction pair");
+            pairs.push_back({left, right, a, b});
+            if (a != rank) ++sends;
+            if (b != rank) ++receives;
+        }
+        const auto requests = receives + sends;
+        require(requests <= INT_MAX, "too many reduction requests");
+        trace.event("fp-stage", step, dest, src, type, stride, receives, sends, n - requests);
+        life.event("fp-stage", step, dest, stride, receives, sends);
+        std::vector<Bits> wire(requests);
+        if (requests) {
+            std::vector<MPI_Request> active(requests, MPI_REQUEST_NULL);
+            std::vector<MPI_Status> statuses(requests);
+            size_t i = 0;
+            for (const auto &[left, right, a, b] : pairs) {
+                if (b == rank) continue;
+                mpi(MPI_Irecv(&wire[i], 1, datatype, b, tag, MPI_COMM_WORLD, &active[i]));
+                trace.event("fp-irecv", step, dest, stride, left, right, b, tag, 1, type, i);
+                life.event("fp-request", step, dest, stride, i, 0, b);
+                ++i;
+            }
+            for (const auto &[left, right, a, b] : pairs) {
+                if (a == rank) continue;
+                const Word bits = partials->at(right);
+                wire[i] = static_cast<Bits>(bits);
+                mpi(MPI_Isend(&wire[i], 1, datatype, a, tag, MPI_COMM_WORLD, &active[i]));
+                trace.event("fp-isend", step, dest, stride, left, right, a, tag, 1, type, i, bits);
+                life.event("fp-request", step, dest, stride, i, 1, a);
+                ++i;
+            }
+            mpi(MPI_Waitall(static_cast<int>(requests), active.data(), statuses.data()));
+            trace.event("fp-completed", step, dest, stride, requests);
+            i = 0;
+            for (const auto &[left, right, a, b] : pairs) {
+                if (b == rank) continue;
+                const auto &status = statuses[i];
+                const int count = receivedOne(status, datatype, b, tag);
+                trace.event("fp-received", step, dest, stride, left, right, status.MPI_SOURCE,
+                            status.MPI_TAG, count, type, i, wire[i]);
+                ++i;
+            }
+            const size_t cleared = std::count(active.begin(), active.end(), MPI_REQUEST_NULL);
+            require(cleared == requests, "reduction request still active");
+            life.event("fp-retired", step, dest, stride, requests, cleared);
+        }
+        // Local pairs and incoming partial sums share one deterministic
+        // addition order. A PID without a partner keeps its exact bit pattern.
+        size_t next = 0;
+        for (const auto &[left, right, a, b] : pairs) {
+            if (a == rank) {
+                auto &lhs = partials->at(left);
+                const Word rhs = b == rank ? partials->at(right) : wire[next++];
+                const Word sum = fieldOp(lhs, rhs, type, 0);
+                trace.event("fp-add", step, dest, stride, left, right, lhs, rhs, sum);
+                lhs = sum;
+            }
+            if (b == rank) require(partials->erase(right) == 1, "missing reduction input");
+        }
+        life.event("fp-end", step, dest, stride);
+    }
+    const bool owner = static_cast<Word>(rank) == root;
+    require(owner ? partials->size() == 1 && partials->count(0) : partials->empty(),
+            "invalid final reduction membership");
+    rt->publish(step, dest, std::move(partials));
+    if (owner) trace.event("root", step, dest, 0, rt->fields.at(dest)->at(0));
+}
+
+static void reduce(Runtime *rt, Word step, Word dest, Word src, Word root, Word type,
+                   const Word *table, Word stages) {
     guarded([&] {
         rt->advance(step);
         require(root < static_cast<Word>(rt->world.size), "invalid reduction root");
+        if (type == f32) return fpReduce<uint32_t>(rt, step, dest, src, root, type, table, stages);
+        if (type == f64) return fpReduce<uint64_t>(rt, step, dest, src, root, type, table, stages);
+        require(type == 0 && !table && !stages, "invalid integer reduction descriptor");
         const auto &trace = rt->world.protocolTrace;
         Word local = 0, total = 0;
         for (const auto &[pid, value] : *rt->fields.at(src)) {

@@ -5,7 +5,7 @@ from xml.etree import ElementTree
 
 
 REQUIRED = {"lean", "version", "native", "launch", "grid", "window_profile",
-            "shards", "stdout", "field_add", "life", "shard_ops", "stencil",
+            "shards", "stdout", "field_add", "floating", "life", "shard_ops", "stencil",
             "protocol_profile", "lifetime_profile", "protocol_progress"}
 
 

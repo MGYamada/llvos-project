@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.Checked
+public import LLVOS.Butterfly
 
 public section
 
@@ -135,6 +136,8 @@ inductive Step (Links Root : Type) where
   | exchange (ticket input : Nat) (dir : Direction) (links : Links)
   | world (call : Collective Root)
   | fieldAdd (dest left right : Nat)
+  | fpField (dest left right : Nat) (ty : ScalarType) (op : FieldOp)
+  | fpReduce (dest src : Nat) (ty : ScalarType)
   | print (field : Nat)
   | release (field : Nat)
   | memory (action : MemoryOp)
@@ -146,11 +149,57 @@ abbrev LocalStep := Step (List Channel) Nat
 structure Plan (S : FinSystem) (n : Nat) where
   transport : Direct S n
   steps : List (GlobalStep S)
+  types : Array ScalarType
+  nodes : Nat
+  owner : Nat → Fin n
+
+/-- Each pair is projected only on its endpoint ranks. When these coincide
+    the rank performs one local addition and issues no MPI request. -/
+structure Pair where
+  left : Nat
+  right : Nat
+  leftRank : Nat
+  rightRank : Nat
+  deriving Repr, DecidableEq, Lean.ToJson, Lean.FromJson
 
 structure Projection where
   pids : List Nat
   steps : List LocalStep
+  types : Array ScalarType
+  rounds : Array (Array Pair)
+  root : Nat
   deriving Repr, DecidableEq, Lean.ToJson, Lean.FromJson
+
+def Plan.ty (p : Plan S n) (site : Nat) : ScalarType := p.types[site]!
+def Projection.ty (p : Projection) (site : Nat) : ScalarType := p.types[site]!
+
+/-- Local survivors are visited in PID order. At each stage a left child
+    stays active, including an unpaired tail. A right child retires after
+    sending its value, or is consumed by the local left child. Avoid building
+    any global PID table, especially for a sparse round-robin allocation. -/
+def pairRounds (nodes : Nat) (owner : Nat → Fin n) (r : Fin n) (pids : List Nat) :
+    Array (Array Pair) := Id.run do
+  let mut active := pids.mergeSort.toArray
+  let mut rounds := #[]
+  let mut stride := 1
+  for _ in [:Butterfly.height nodes] do
+    let mut next := #[]
+    let mut pairs := #[]
+    for pid in active do
+      if pid &&& stride == 0 then
+        next := next.push pid
+        let right := pid + stride
+        if right < nodes then
+          pairs := pairs.push (Pair.mk pid right r.val (owner right).val)
+      else
+        let left := pid - stride
+        let peer := owner left
+        if peer != r then
+          pairs := pairs.push (Pair.mk left pid peer.val r.val)
+    active := next
+    rounds := rounds.push pairs
+    stride := stride * 2
+  return rounds
 
 def Direct.collective (d : Direct S n) : Collective S.Node → Collective Nat
   | .join ticket members dest => .join ticket members dest
@@ -216,13 +265,17 @@ def Direct.projectStep (d : Direct S n) (r : Fin n) : GlobalStep S → LocalStep
     .exchange ticket input dir (d.channels e r)
   | .world c => .world (d.collective c)
   | .fieldAdd dest a b => .fieldAdd dest a b
+  | .fpField dest a b ty op => .fpField dest a b ty op
+  | .fpReduce dest src ty => .fpReduce dest src ty
   | .print site => .print site
   | .release site => .release site
   | .memory action => .memory action
 
 def Plan.project (p : Plan S n) (r : Fin n) : Projection :=
-  ⟨(p.transport.placement.fiber r).map p.transport.index,
-    p.steps.map (p.transport.projectStep r)⟩
+  let pids := (p.transport.placement.fiber r).map p.transport.index
+  let rounds := if p.steps.any (· matches .fpReduce ..) then
+      pairRounds p.nodes p.owner r pids else #[]
+  ⟨pids, p.steps.map (p.transport.projectStep r), p.types, rounds, (p.owner 0).val⟩
 
 /-- Projection neither loses a logical participant nor duplicates one.
     The statement compares identities, not just the size of a group. -/
@@ -334,6 +387,8 @@ private def bindStep (root : S.Node) (exchange : Option (Direction → Port S)) 
     return .exchange id src dir (flow dir)
   | .wait id t dest => .ok (.world (.join id t dest))
   | .fieldAdd id a b => .ok (.fieldAdd id a b)
+  | .fpField id a b ty op => .ok (.fpField id a b ty op)
+  | .fpReduce id src ty => .ok (.fpReduce id src ty)
   | .reduce id src => .ok (.world (.sum id src root))
   | .print id => .ok (.print id)
   | .release id => .ok (.release id)
@@ -361,25 +416,25 @@ theorem gridPid_injective {rows cols : Nat} {x y : Fin rows × Fin cols}
   · have h := congrArg (· % cols) eq
     simpa [gridPid, Nat.mul_add_mod, Nat.mod_eq_of_lt x.2.isLt, Nat.mod_eq_of_lt y.2.isLt] using h
 
-private def resolve (ops : List Op) (n : Nat) (hn : 0 < n)
+private def resolve (types : Array ScalarType) (ops : List Op) (n : Nat) (hn : 0 < n)
     (rank : Nat → Fin n) (policy : Launch) :
     (layout : Layout) → Except String (Plan (system n layout) n)
   | .flat => do
     let steps ← ops.mapM (bindStep (S := .flat n) (⟨0, hn⟩ : Fin n) none)
-    return ⟨(Direct.flat n).configure rank policy, steps⟩
+    return ⟨(Direct.flat n).configure rank policy, steps, types, n, rank⟩
   | .ring count => do
     let m := (Layout.ring count).size n
     if hm : 0 < m then
       let flow := fun dir : Direction => (ringExchange m dir.side).port
       let steps ← ops.mapM (bindStep (S := .ring m) (⟨0, hm⟩ : Fin m) (some flow))
-      return ⟨(Direct.ring m n hn).configure rank policy, steps⟩
+      return ⟨(Direct.ring m n hn).configure rank policy, steps, types, m, rank⟩
     else throw "empty ring"
   | .grid rows cols pr pc => do
     if valid : 0 < rows ∧ 0 < cols then
       let root : Fin rows × Fin cols := (⟨0, valid.1⟩, ⟨0, valid.2⟩)
       let flow := gridPort rows cols pr pc
       let steps ← ops.mapM (bindStep (S := grid rows cols pr pc) root (some flow))
-      return ⟨.byPid (grid rows cols pr pc) gridPid gridPid_injective rank policy.windows, steps⟩
+      return ⟨.byPid (grid rows cols pr pc) gridPid gridPid_injective rank policy.windows, steps, types, rows * cols, rank⟩
     else throw "empty grid"
 
 /-- Static checking deliberately leaves %size unresolved. At launch bind
@@ -387,7 +442,8 @@ private def resolve (ops : List Op) (n : Nat) (hn : 0 < n)
 def bind (p : CheckedProgram) (n : Nat) :
     Except String (Plan (system n p.program.layout) n) := do
   let rank ← p.program.checkLaunch n
-  if hn : 0 < n then resolve p.program.ops.toList n hn rank p.program.policy p.program.layout
+  let types ← p.program.siteTypes
+  if hn : 0 < n then resolve types p.program.ops.toList n hn rank p.program.policy p.program.layout
   else throw "empty world"
 
 /-- Forget physical routing evidence and keep every original operation,
@@ -398,6 +454,8 @@ def bind (p : CheckedProgram) (n : Nat) :
   | .world (.join ticket members dest) => .wait ticket members dest
   | .world (.sum site input _) => .reduce site input
   | .fieldAdd dest a b => .fieldAdd dest a b
+  | .fpField dest a b ty op => .fpField dest a b ty op
+  | .fpReduce dest src ty => .fpReduce dest src ty
   | .print field => .print field
   | .release field => .release field
   | .memory op => .memory op
@@ -448,9 +506,9 @@ private theorem erase_many (root : S.Node) (flow : Option (Direction → Port S)
         · exact matchHead
         · exact matchTail x hx
 
-private theorem erase_resolve (ops : List Op) (hn : 0 < n) (layout : Layout)
+private theorem erase_resolve (types : Array ScalarType) (ops : List Op) (hn : 0 < n) (layout : Layout)
     (rank : Nat → Fin n) (policy : Launch)
-    (p : Plan (system n layout) n) (ok : resolve ops n hn rank policy layout = .ok p) :
+    (p : Plan (system n layout) n) (ok : resolve types ops n hn rank policy layout = .ok p) :
     p.steps.map Step.erase = ops ∧ ∀ x ∈ p.steps, selected (ports n layout) x := by
   cases layout with
   | flat =>
@@ -459,7 +517,7 @@ private theorem erase_resolve (ops : List Op) (hn : 0 < n) (layout : Layout)
     | error => rw [hs] at ok; contradiction
     | ok steps =>
       rw [hs] at ok
-      have eq : Plan.mk ((Direct.flat n).configure rank policy) steps = p := Except.ok.inj ok
+      have eq : Plan.mk ((Direct.flat n).configure rank policy) steps types n rank = p := Except.ok.inj ok
       rw [← eq]
       exact erase_many _ _ _ hs
   | ring count =>
@@ -473,7 +531,7 @@ private theorem erase_resolve (ops : List Op) (hn : 0 < n) (layout : Layout)
       | error => rw [hs] at ok; contradiction
       | ok steps =>
         rw [hs] at ok
-        have eq : Plan.mk ((Direct.ring m n hn).configure rank policy) steps = p := Except.ok.inj ok
+        have eq : Plan.mk ((Direct.ring m n hn).configure rank policy) steps types m rank = p := Except.ok.inj ok
         rw [← eq]
         exact erase_many _ _ _ hs
     · contradiction
@@ -489,7 +547,7 @@ private theorem erase_resolve (ops : List Op) (hn : 0 < n) (layout : Layout)
       | ok steps =>
         rw [hs] at ok
         have eq : Plan.mk (.byPid (FinSystem.grid rows cols pr pc) gridPid gridPid_injective
-          rank policy.windows) steps = p := Except.ok.inj ok
+          rank policy.windows) steps types (rows * cols) rank = p := Except.ok.inj ok
         rw [← eq]
         exact erase_many _ _ _ hs
     · contradiction
@@ -502,12 +560,18 @@ private theorem binding (p : CheckedProgram) (plan : Plan (system n p.program.la
   cases h : p.program.checkLaunch n with
   | error => rw [h] at bound; contradiction
   | ok rank =>
+    obtain ⟨types, typed⟩ := p.typed
     rw [h] at bound
-    change (if hn : 0 < n then resolve p.program.ops.toList n hn rank p.program.policy p.program.layout
+    change (do
+      let types ← p.program.siteTypes
+      if hn : 0 < n then resolve types p.program.ops.toList n hn rank p.program.policy p.program.layout
+      else throw "empty world") = .ok plan at bound
+    rw [typed] at bound
+    change (if hn : 0 < n then resolve types p.program.ops.toList n hn rank p.program.policy p.program.layout
       else .error "empty world") = .ok plan at bound
     split at bound
     · rename_i hn
-      exact erase_resolve _ hn _ _ _ plan bound
+      exact erase_resolve types _ hn _ _ _ plan bound
     · contradiction
 
 theorem erase_bind (p : CheckedProgram) (plan : Plan (system n p.program.layout) n)

@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Compare FP reference, LLVM/MPI and replay against fixed IEEE 754 bit patterns."""
+
+from pathlib import Path
+import re
+import struct
+import sys
+import tempfile
+
+from launch import Campaign
+from native import ROOT, check, rows, run
+
+
+def workers(c, assembler):
+    for bad in ("0.1", "f0x3DCCCCCD", "f0x3dccccd", "f0x03dcccccd", "f0x3dcccccd 0.1"):
+        try:
+            rows(f"rank=0 pid=0 site=0 result={bad}")
+        except AssertionError:
+            continue
+        raise AssertionError(f"malformed FP result accepted: {bad}")
+
+    defs = ["system @one = ring 1"]
+    boot = ["define llo @boot() {"]
+    expected = []
+
+    def case(src, value, bits, *steps, singleton=False):
+        i = len(expected)
+        dst = "f32" if len(bits) == 8 else "f64"
+        defs.append(f"define {dst} @w{i}({src} %x) {{")
+        defs.extend(f"%v{j} = {expr}" for j, expr in enumerate(steps))
+        result = f"%v{len(steps)-1}" if steps else "%x"
+        defs.extend([f"ret {dst} {result}", "}"])
+        boot.append(f"%job{i} = spawn @w{i}({src} {value}) on all")
+        expected.append((i, "f0x" + bits))
+        if singleton:
+            # A one-PID tree performs no arithmetic, even on a signaling NaN.
+            boot.extend([f"%x{i} = wait %job{i}", f"print {dst} %x{i}",
+                         f"%r{i} = reduce.add {dst} %x{i}", f"print {dst} %r{i}"])
+            expected.append((i+1, "f0x" + bits))
+        else:
+            boot.append(f"wait %job{i}")
+
+    # Both inputs lie just above a binary32 halfway point. Rounding via f64
+    # would give the lower neighbor in each case.
+    case("f32", "1.0000000596046447753906250000001", "3f800001")
+    case("f32", "1.000000059604644775390625", "3f800000")
+    case("f32", "1.000000178813934326171875", "3f800002")
+    case("i64", 2**63 + 2**39 + 1, "5f000001", "uitofp i64 %x to f32")
+    case("i64", 2**53 + 2**29 + 1, "5a000001", "uitofp i64 %x to f32")
+    case("i64", 2**53 + 2**29 + 1, "5a000000",
+         "uitofp i64 %x to f64", "fptrunc f64 %v0 to f32")
+    case("i64", 2**64-1, "43f0000000000000", "uitofp i64 %x to f64")
+    case("f64", "1.000000059604644775390625", "3f800000", "fptrunc f64 %x to f32")
+    case("f64", "-0.0", "80000000", "fptrunc f64 %x to f32")
+    case("f32", "f0xffa01234", "7ff8000000000000", "fpext f32 %x to f64")
+    case("f64", "f0xfff0000000001234", "7fc00000", "fptrunc f64 %x to f32")
+    for ty, tiny, tenth, third, nan, canonical, a, b in [
+        ("f32", "1.0e-45", "3dcccccd", "3eaaaaab", "ffa01234", "7fc00000",
+         "3f800001", "3f7ffffe"),
+        ("f64", "5.0e-324", "3fb999999999999a", "3fd5555555555555", "fff0000000001234",
+         "7ff8000000000000", "3ff0000000000001", "3feffffffffffffe"),
+    ]:
+        width = len(tenth)
+        neginf = "ff800000" if ty == "f32" else "fff0000000000000"
+        for literal, bits in [("0.1", tenth), ("-0.0", "8".ljust(width, "0")),
+                              (tiny, "1".zfill(width)), ("f0x" + neginf, neginf)]:
+            case(ty, literal, bits)
+            case(ty, "f0x" + bits, bits)
+        case(ty, "f0x" + nan, nan, singleton=True)
+        case(ty, tiny, "2".zfill(width), f"fadd {ty} %x, %x")
+        case(ty, "-" + tiny, "8".ljust(width, "0"), f"fdiv {ty} %x, 2.0")
+        case(ty, "1.0", third, f"fdiv {ty} %x, 3.0")
+        case(ty, "-0.0", neginf, f"fdiv {ty} 1.0, %x")
+        case(ty, "0.0", canonical, f"fdiv {ty} %x, %x")
+        case(ty, "0.0", canonical, f"fmul {ty} f0x{neginf}, %x")
+        case(ty, "f0x" + neginf, canonical, f"fsub {ty} %x, %x")
+        for op in ("fadd", "fsub", "fmul", "fdiv"):
+            case(ty, "f0x" + nan, canonical, f"{op} {ty} %x, 1.0")
+        for op in ("fadd", "fmul"):
+            case(ty, "f0x" + nan, canonical, f"{op} {ty} 1.0, %x")
+        # (1+epsilon)*(1-epsilon) rounds to one before the subtraction.
+        case(ty, "f0x" + a, "0" * width, f"fmul {ty} %x, f0x{b}", f"fsub {ty} %v0, 1.0")
+
+    # More than 32 instructions take the worker-pool path.
+    chain = ["fadd f64 %x, 1.0"] + [f"fadd f64 %v{i}, 1.0" for i in range(32)]
+    case("f64", "0.5", "4040c00000000000", *chain)
+    image = c.build("workers", "\n".join([*defs, *boot, "ret void", "}", ""]))
+    out, _, _ = c.launch(image, 2)
+    check(rows(out) == {(0, 0): expected}, (out, expected))
+    ir, _ = run([c.compiler, "--emit-llvm", image[0], 2, 0], env=c.env)
+    ll = c.root / "workers.ll"
+    ll.write_text(ir)
+    run([assembler, ll, "-o", c.root / "workers.bc"])
+    check(not re.search(r"\b(fast|reassoc|contract|nnan|ninf|nsz|arcp|afn)\b|llvm\.fm(a|uladd)", ir), ir)
+    for op in ("fadd", "fsub", "fmul", "fdiv", "uitofp", "fpext", "fptrunc"):
+        check(f" {op} " in ir, f"missing {op} in worker IR")
+
+
+def events(capture, rank, kind):
+    lines = (capture / f"rank-{rank}.llvproto").read_text().splitlines()[3:]
+    return [tuple(map(int, s.split()[2:])) for s in lines if s.startswith(kind + " ")]
+
+
+def check_fields(capture, n, owners, fields):
+    # Only exactly representable values are packed by the host.
+    expected = [(site, pid, int.from_bytes(struct.pack(">" + fmt, x), "big"))
+                for site, fmt, xs in fields for pid, x in enumerate(xs)]
+    for rank in range(n):
+        actual = sorted(events(capture, rank, "published"))
+        check(actual == [e for e in expected if owners[e[1]] == rank], (n, rank, actual))
+
+
+def dots(c):
+    image = c.build("dots", (ROOT / "examples/floating.llo").read_text())
+    fields = [(0, "f", [1, 2, 3, 4]), (1, "f", [2, 3, 4, 5]), (2, "f", [5, 2, 3, 4]),
+              (3, "f", [2, 6, 12, 20]), (4, "d", [2, 6, 12, 20]),
+              (6, "f", [5, 4, 9, 16]), (7, "d", [5, 4, 9, 16])]
+    for n in (1, 2, 3, 4):
+        out, _, capture = c.launch(image, n)
+        check(rows(out) == {(0, 0): [(5, "f0x4044000000000000"), (8, "f0x4041000000000000")]}, out)
+        check_fields(capture, n, [pid % n for pid in range(4)], fields)
+
+
+def exchange(c):
+    image = c.build("exchange", """system @mesh = grid 1 2 periodic rows
+define f32 @single(f32 %x) {
+  ret f32 %x
+}
+define f64 @double(f64 %x) {
+  ret f64 %x
+}
+define llo @boot() {
+  %a = spawn @single(f32 f0xffa01234) on all
+  %b = spawn @double(f64 f0xfff0000000001234) on all
+  %x = wait %a
+  %y = wait %b
+  %n, %s, %w, %e = iexchange f32 %x to neighbors via host
+  %d = iexchange f64 %y to east via host
+  wait %d
+  wait %e
+  wait %w
+  wait %s
+  wait %n
+  %sum = field.add f32 %x, %x
+  %prod = field.mul f64 %y, %y
+  print f32 %sum
+  print f64 %prod
+  %root = reduce.add f32 %x
+  print f32 %root
+  ret void
+}
+""")
+    out, _, capture = c.launch(image, 2)
+    nan, zero = "f0xffa01234", "f0x00000000"
+    expected = {(i, i): [(6, "f0xfff0000000001234" if i else "f0x0000000000000000"),
+                         (5, nan if i else zero), (4, zero if i else nan), (3, nan), (2, nan),
+                         (7, "f0x7fc00000"), (8, "f0x7ff8000000000000")] for i in range(2)}
+    expected[0, 0].append((9, "f0x7fc00000"))
+    check(rows(out) == expected, out)
+    issued = [(e[0], e[-1]) for e in events(capture, 0, "isend")]
+    received = [(e[0], e[-1]) for e in events(capture, 1, "received")]
+    check(issued == [(5, 1), (6, 2)] == received[::-1], (issued, received))
+    out, _ = run([c.launcher, "-np", 2, image[1]], env=c.settings(), cwd=c.empty)
+    check(rows(out) == expected, out)
+
+
+def identity_image(c):
+    # Only the worker signature distinguishes this program from the
+    # integer schema. No floating calculation or field operation occurs.
+    image = c.build("identity", """system @one = ring 1
+define f32 @copy(f32 %x) {
+  ret f32 %x
+}
+define llo @boot() {
+  %j = spawn @copy(f32 f0x7f800001) on all
+  wait %j
+  ret void
+}
+""")
+    out, _, capture = c.launch(image, 1)
+    check(rows(out) == {(0, 0): [(0, "f0x7f800001")]}, out)
+    sources = {p: p.read_text() for p in capture.glob("rank-0.llv*")}
+    for version in (5, 4, 3):
+        for trace, text in sources.items():
+            check('"version":6}' in text, text)
+            trace.write_text(text.replace('"version":6}', '"version":%d}' % version))
+        _, err = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"],
+                     env=c.env, success=False)
+        check("different program image" in err, err)
+
+
+def cancellation(ty, large):
+    # [1, large, 1, -large, 0] sums to 0 sequentially, 1 pairwise, and 2
+    # if the even PIDs and odd PIDs are summed on their respective ranks.
+    return f"""define {ty} @terms{ty}(i64 %i) {{
+  %a = eq i64 %i, 1
+  %b = eq i64 %i, 3
+  %c = eq i64 %i, 0
+  %d = eq i64 %i, 2
+  %e = or i64 %c, %d
+  %pos = uitofp i64 %a to {ty}
+  %neg = uitofp i64 %b to {ty}
+  %unit = uitofp i64 %e to {ty}
+  %sign = fsub {ty} %pos, %neg
+  %big = fmul {ty} %sign, {large}.0
+  %term = fadd {ty} %big, %unit
+  ret {ty} %term
+}}
+"""
+
+
+def reject_changes(c, image, capture, env):
+    # Each edit leaves the published root intact.
+    for rank, suffix, kind, index, value in [
+        (0, "llvproto", "fp-isend", 10, 1),      # request index
+        (2, "llvproto", "fp-irecv", 3, 2),       # stride
+        (2, "llvproto", "fp-received", 5, 3),    # right PID
+        (2, "llvproto", "fp-received", 9, 2),    # width
+        (2, "llvproto", "fp-received", 11, 0),   # bits
+        (2, "llvproto", "fp-add", -1, 0),        # rounded partial
+        (2, "llvproto", "fp-completed", None, None),
+        (2, "llvlife", "fp-retired", -1, 0),     # requests cleared
+    ]:
+        trace = capture / f"rank-{rank}.{suffix}"
+        original = trace.read_text()
+        lines = original.splitlines()
+        i = next(i for i, s in enumerate(lines) if s.startswith(kind + " "))
+        if index is None:
+            check(lines[i+1].startswith("fp-received "), lines[i+1])
+            lines[i], lines[i+1] = lines[i+1], lines[i]
+        else:
+            words = lines[i].split()
+            check(words[index] != str(value), lines[i])
+            words[index] = str(value)
+            lines[i] = " ".join(words)
+        trace.write_text("\n".join(lines) + "\n")
+        try:
+            _, err = run([c.compiler, "--check-traces", image[0], 3, capture, "--lifetime"],
+                         env=env, success=False)
+            check(f"rank {rank}" in err, err)
+        finally:
+            trace.write_text(original)
+
+
+def reductions(c):
+    source = ("system @five = ring 5\n" + cancellation("f32", 2**24) + cancellation("f64", 2**53)
+              + """define f64 @minusZero(f64 %x) {
+  ret f64 %x
+}
+define llo @boot() {
+  %a = spawn @termsf32(i64 %pid) on all
+  %b = spawn @termsf64(i64 %pid) on all
+  %c = spawn @minusZero(f64 -0.0) on all
+  %x = wait %a
+  %y = wait %b
+  %z = wait %c
+  %first = reduce.add f32 %x
+  %second = reduce.add f64 %y
+  %third = reduce.add f64 %z
+  print f32 %first
+  print f64 %second
+  print f64 %third
+  %twice = field.add f32 %x, %x
+  %wide = field.add f64 %y, %y
+  %prod = field.mul f64 %wide, %y
+  ret void
+}
+""")
+    image = c.build("reductions", source)
+    # The second placement exchanges in both directions for stride 1 and
+    # has one remote edge at each of strides 2 and 4. Rank 1 is always idle.
+    for table in ("2,0,2,0,2", "2,0,0,2,0"):
+        out, _, capture = c.launch(image, 3, LLVOS_PLACEMENT=table)
+        check(rows(out) == {(2, 0): [(3, "f0x3f800000"), (4, "f0x3ff0000000000000"),
+                                     (5, "f0x8000000000000000")]}, out)
+        # The original fields must remain available after the reduction.
+        x = [1, 2**24, 1, -(2**24), 0]
+        y = [1, 2**53, 1, -(2**53), 0]
+        check_fields(capture, 3, list(map(int, table.split(","))), [
+            (0, "f", x), (1, "d", y), (2, "d", [-0.0] * 5),
+            (6, "f", [2*v for v in x]), (7, "d", [2*v for v in y]), (8, "d", [2*v*v for v in y])])
+        for rank in range(3):
+            stages = events(capture, rank, "fp-stage")
+            check([e[3] for e in stages] == [1, 2, 4] * 3, stages)
+            if rank == 1:
+                check(all(e[4:] == (0, 0, 0) for e in stages), stages)
+        if table == "2,0,2,0,2":
+            reject_changes(c, image, capture, c.settings(LLVOS_PLACEMENT=table))
+
+
+def rounding_order(c):
+    # With epsilon = 2^-23 or 2^-52, the rounded product is 1.
+    # Contracting the multiply with the addition of -1 would give -epsilon^2.
+    kernels, body = [], []
+    for ty, up, down in [("f32", "3f800001", "3f7ffffe"),
+                         ("f64", "3ff0000000000001", "3feffffffffffffe")]:
+        for side, scale, op in [("x", up, "fsub"), ("y", down, "fadd")]:
+            kernels.append(f"""define {ty} @{side}{ty}(i64 %i) {{
+  %zero = eq i64 %i, 0
+  %one = eq i64 %i, 1
+  %a = uitofp i64 %zero to {ty}
+  %b = uitofp i64 %one to {ty}
+  %v = fmul {ty} %a, f0x{scale}
+  %w = {op} {ty} %v, %b
+  ret {ty} %w
+}}""")
+        body.append(f"""  %a{ty} = spawn @x{ty}(i64 %pid) on all
+  %b{ty} = spawn @y{ty}(i64 %pid) on all
+  %x{ty} = wait %a{ty}
+  %y{ty} = wait %b{ty}
+  %p{ty} = field.mul {ty} %x{ty}, %y{ty}
+  %s{ty} = reduce.add {ty} %p{ty}
+  print {ty} %s{ty}""")
+    # [2^24, 1, -2^24, 0] loses the unit in binary32. Widening the
+    # inputs before the first addition preserves it.
+    kernels.append("""define f32 @term(i64 %i) {
+  %a = eq i64 %i, 0
+  %b = eq i64 %i, 1
+  %c = eq i64 %i, 2
+  %x = uitofp i64 %a to f32
+  %y = uitofp i64 %b to f32
+  %z = uitofp i64 %c to f32
+  %sign = fsub f32 %x, %z
+  %power = fmul f32 %sign, 16777216.0
+  %v = fadd f32 %power, %y
+  ret f32 %v
+}
+define f64 @wide(f32 %x) {
+  %d = fpext f32 %x to f64
+  ret f64 %d
+}""")
+    body.append("""  %t = spawn @term(i64 %pid) on all
+  %u = wait %t
+  %g = spawn @wide(f32 %u) on all
+  %v = wait %g
+  %s = reduce.add f32 %u
+  %d = reduce.add f64 %v
+  print f32 %s
+  print f64 %d""")
+    source = "\n".join(["system @s = ring 4", *kernels, "define llo @boot() {", *body, "ret void", "}"])
+    image = c.build("rounding-order", source)
+    for n in (1, 2):
+        out, _, capture = c.launch(image, n)
+        expected = [(3, "f0x00000000"), (7, "f0x0000000000000000"),
+                    (10, "f0x00000000"), (11, "f0x3ff0000000000000")]
+        check(rows(out) == {(0, 0): expected}, out)
+        for site, fmt in [(2, "f"), (6, "d")]:
+            products = sorted((pid, v) for r in range(n) for dest, pid, v in
+                              events(capture, r, "published") if dest == site)
+            wanted = [(pid, int.from_bytes(struct.pack(">" + fmt, v), "big"))
+                      for pid, v in enumerate([1, -1, 0, 0])]
+            check(products == wanted, products)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="llvos-fp-") as tmp:
+        campaign = Campaign(Path(tmp), *map(Path, sys.argv[1:3]))
+        workers(campaign, sys.argv[3])
+        dots(campaign)
+        exchange(campaign)
+        identity_image(campaign)
+        reductions(campaign)
+        rounding_order(campaign)
+        print(f"Passed {campaign.count} traced MPI launches and untraced mixed-width exchange")

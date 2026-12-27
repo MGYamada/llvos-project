@@ -9,8 +9,9 @@ still alive when the initializing thread entered `MPI_Finalize`.
 ## Capture a successful job
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and **relink the program** for JIT callback ABI 5. Replay accepts complete
-version 4 captures and version 3 captures of Flat and ring jobs. The
+and **relink the program** for JIT callback ABI 6. Replay accepts complete
+integer captures from version 5, the version 4 subset, and the version 3
+subset for Flat and ring jobs. Floating-point programs require version 6. The
 image version determines the [Window schedule](window-traces.md) and its
 RMA resource lifetimes. Use a fresh private directory visible to the ranks.
 The files contain the full checked image and the shared-domain map.
@@ -67,8 +68,24 @@ and dependent Window schedule. `ResourceLinks` relates, for each rank,
 * Exchange sources, ordered send and receive posts, peers and waits.
 * The multiset of `(ticket, request count)` consumed by waits and the
   multiset retired by MPI. Their orders can differ.
+* For each floating reduction, the stride, receive and send counts,
+  request slots, peers and completed batch for each stage.
 * Window opens, shared synchronization points, RMA creations, fence
   pairs, frees, owner acknowledgements and logical closes.
+
+The `fp-field` event records both source sites, the type and the operation
+(0 for add, 1 for multiply). A reduction starts with `fp-begin` (input
+and type). At each `fp-stage` (stride, receives, sends), `fp-request`
+records the stride, slot, direction (0 receive, 1 send) and peer. A
+nonempty batch produces `fp-retired` with stride, count and number of null
+requests. Every stage closes with `fp-end` and its stride. The final
+`field` count is one on the root rank and zero elsewhere.
+
+`Safe.fpPost` and `Safe.fpEnd` in the [refinement proofs](../LLVOS/Lifetime/Refinement.lean)
+track requests and buffers by destination and stride. No stage can release
+its buffers while its requests remain live. A pending exchange keeps its
+own reader until its wait, even when a progress poll has already retired
+the requests and widened the received 32-bit words.
 
 A logical close enters the Window stream before the closing operations.
 The lifetime stream observes its return afterwards. The checker compares

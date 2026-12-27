@@ -46,11 +46,12 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
 * The positive build uses `mpicc`, `mpicxx` and `mpiexec` from `MPI_ROOT`,
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
-* [CTest](../CMakeLists.txt) must run all fifteen required suites, including
+* [CTest](../CMakeLists.txt) must run all sixteen required suites, including
   [Lake, CMake and CLI version agreement](../tests/version.py),
   [placement and resource admission](../tests/launch.py),
   [stack use](../tests/shards.py), [stdout failures](../tests/stdout.py),
   [ordered Cartesian exchange](../tests/grid.py), [pointwise sums](../tests/field_add.py),
+  [floating-point arithmetic, exchange and ordered reduction](../tests/floating.py),
   [Life](../tests/life.py), [shard operations](../tests/shard_ops.py) and
   [Jacobi halos](../tests/stencil.py). The [same check](../scripts/check_ctest.py)
   reads host and guest CTest XML and rejects missing, duplicate, failed
