@@ -12,6 +12,10 @@ import LLVOS.Host.VerifyTrace
 import LLVOS.Window.Projection
 import LLVOS.Window.VerifyTrace
 import LLVOS.Specialize
+import LLVOS.SSA.Sound
+import LLVOS.Control.Linear
+import LLVOS.Control.Names
+import LLVOS.Control.Replay
 
 #print axioms FinSystem.Hom.assoc
 #print axioms FinSystem.emptyIsInitial
@@ -321,3 +325,34 @@ import LLVOS.Specialize
 #print axioms LLVOS.Window.Schedule.accepted_fifo
 #print axioms LLVOS.Window.Schedule.accepted_delivery
 #print axioms LLVOS.specialize_certified
+#print axioms LLVOS.SSA.validated
+#print axioms LLVOS.SSA.successor
+#print axioms LLVOS.SSA.predecessor
+#print axioms LLVOS.SSA.phi_input
+#print axioms LLVOS.Control.Edge.rekey_ticket
+#print axioms LLVOS.Control.Edge.conservation
+#print axioms LLVOS.Control.Edge.join
+#print axioms LLVOS.Control.coverage
+#print axioms LLVOS.Control.Checked.transfer
+#print axioms LLVOS.Control.Checked.same_header
+#print axioms LLVOS.Control.Checked.exit
+#print axioms LLVOS.Control.Names.transport
+#print axioms LLVOS.Control.Names.Prefix.step
+#print axioms LLVOS.Control.Names.Prefix.safe
+#print axioms LLVOS.Control.Names.Prefix.unique
+#print axioms LLVOS.Control.Local.alloc_fresh
+#print axioms LLVOS.Control.Local.access
+#print axioms LLVOS.Control.linear_prefix
+#print axioms LLVOS.Control.Reference.Run.linear
+#print axioms LLVOS.Control.Reference.Run.returned
+#print axioms LLVOS.Control.Protocol.consume_iff
+#print axioms LLVOS.Control.Protocol.sequential
+#print axioms LLVOS.Control.Protocol.Route.account
+#print axioms LLVOS.Control.Protocol.projected
+#print axioms LLVOS.Control.Rights.conservation
+#print axioms LLVOS.Control.Rights.complete
+#print axioms LLVOS.Control.Rights.resume_iff
+#print axioms LLVOS.Control.Rights.exactly_once
+#print axioms LLVOS.Control.Rights.reorder
+#print axioms LLVOS.Control.Replay.Matched.agreement
+#print axioms LLVOS.Control.Replay.Matched.private_agreement

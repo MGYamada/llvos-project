@@ -1,0 +1,246 @@
+"""Replayable worker import, including LLVM's simultaneous phi semantics."""
+
+import json
+from pathlib import Path
+from random import Random
+import sys
+import tempfile
+
+from launch import Campaign
+from native import ROOT, check, rows, run
+
+
+def old_adapter(c, config):
+    fixture = ROOT / "tests/fixtures/abi7"
+    path = ROOT / "examples/memory.llo"
+    run([c.compiler, "--check-traces", path, 1, fixture, "--lifetime"], env=c.env)
+    # Isolate the startup check from the archived trace reader. Link the
+    # actual ABI 7 image to the new launcher and require a preparation veto.
+    old = (fixture / "rank-0.llvproto").read_text().splitlines()[2]
+    check(json.loads(old)["version"] == 7, old)
+    source = c.root / "old.c"
+    exe = c.root / "old"
+    source.write_text("const char llvos_image[] = " + json.dumps(old) +
+                      ";\nconst int llvos_shared = 0;\n")
+    cmd, *flags = config.read_text().splitlines()
+    run([cmd, source, *flags, "-o", exe], env=c.env)
+    capture = c.root / "old-traces"
+    capture.mkdir()
+    out, log = run([c.launcher, "-np", 2, exe], env=c.settings(LLVOS_LIFETIME_TRACE=str(capture)),
+                   success=False, expected_exit=2)
+    check(not out and "unsupported LLVOS image version 7" in log, log)
+    for r in range(2):
+        events = (capture / f"rank-{r}.llvlife").read_text().splitlines()[3:]
+        check("ready 0 0 0 0" in events and not any(e.startswith("workers ") for e in events), events)
+    _, fresh = c.build("current", path.read_text())
+    out, log = run([c.launcher, "-n", 1, exe, ":", "-n", 1, fresh], env=c.settings(),
+                   success=False, expected_exit=2)
+    check(not out and "inconsistent global program" in log, log)
+
+
+def dialects(c):
+    text = """source_filename = "first
+define llo @boot() {
+}"
+define i64 @legacy(i64 %x) {
+  %flag = eq i64 %x, 255
+  ret i64 %flag
+}
+define f64 @asDouble(i64 %x) {
+  %d = uitofp i64 %x to f64
+  ret f64 %d
+}
+define i64 @narrow(i64 %x) {
+  %byte = trunc i64 %x to i8
+  %sign = icmp slt i8 %byte, 0
+  %sx = sext i8 %byte to i64
+  %zx = zext i8 %byte to i64
+  %word = select i1 %sign, i64 %sx, i64 %zx
+  %half = ashr i64 %word, 1
+  ret i64 %half
+}
+define llo @boot() {
+entry:
+  %l = spawn @legacy(i64 255) on all
+  wait %l
+  %n = spawn @narrow(i64 255) on all
+  wait %n
+  %p = spawn @narrow(i64 258) on all
+  wait %p
+  %d = spawn @asDouble(i64 1) on all
+  %field = wait %d
+  %total = reduce.add f64 %field on all
+  print f64 %total
+  ret void
+}
+"""
+    out, _, _ = c.launch(c.build("dialects", text), 2)
+    wanted = [(0, 1), (1, 2**64 - 1), (2, 1), (5, "f0x4000000000000000")]
+    check(rows(out) == {(r, r): wanted for r in range(2)}, out)
+
+
+def helpers(c):
+    # A call before a loop and two calls on the back edge all change the
+    # predecessor names seen by the same pair of phi nodes.
+    source = """define i64 @f(i64 %x) {
+entry:
+  %first = call i64 @bump(i64 %x)
+  br label %loop
+loop:
+  %v = phi i64 [ %first, %entry ], [ %next, %loop ]
+  %i = phi i64 [ 2, %entry ], [ %j, %loop ]
+  %t = call i64 @bump(i64 %v)
+  %next = call i64 @bump(i64 %t)
+  %j = sub i64 %i, 1
+  %again = icmp ne i64 %j, 0
+  br i1 %again, label %loop, label %done
+done:
+  ret i64 %next
+}
+define internal i64 @bump(i64 %x) #0 {
+entry:
+  %z = icmp eq i64 %x, 0
+  br i1 %z, label %zero, label %other
+zero:
+  ret i64 10
+other:
+  %v = tail call fastcc i64 @inc(i64 %x)
+  ret i64 %v
+}
+define internal fastcc i64 @inc(i64 %0) {
+  %2 = add i64 %0, 1
+  ret i64 %2
+}
+attributes #0 = { nounwind memory(none) }
+define i32 @main() {
+  %x = call i64 @f(i64 0)
+  %y = trunc i64 %x to i32
+  ret i32 %y
+}
+"""
+    boot = "define llo @boot() {\n%t = spawn @f(i64 %pid) on all\nwait %t\nret void\n}\n"
+    host = c.root / "helpers.ll"
+    host.write_text(source)
+    run([c.compiler, host, "-o", c.root / "host"], env=c.env)
+    run([c.root / "host"], success=False, expected_exit=14)
+    out, _, _ = c.launch(c.build("helpers", source + boot), 3)
+    check(rows(out) == {(0, 0): [(0, 14)], (1, 1): [(0, 6)], (2, 2): [(0, 7)]}, out)
+    for candidate, problem in [
+        (source.replace("nounwind", "noreturn"), "noreturn"),
+        (source.replace("add i64 %0, 1", "call i64 @f(i64 %0)"), "recursive"),
+        ("@state = global i64 0\n" + source.replace("  %2 =", "  store i64 %0, ptr @state\n  %2 ="),
+         "side effects"),
+        (source.replace("add i64 %0, 1", "add nsw i64 %0, 1"), "flags"),
+    ]:
+        host.write_text(candidate)
+        run([c.compiler, "--check", host], env=c.env)
+        host.write_text(candidate + boot)
+        report, _ = run([c.compiler, "--check", host, "--json"], success=False, env=c.env)
+        diag = json.loads(report)["diagnostics"][0]
+        check(problem in diag["message"] and "cannot use @f" in diag["message"] and
+              diag["line"] == len(candidate.splitlines()) + 2, diag)
+
+
+def compare_widths(c, assembler, cc):
+    """Compare the same generated graphs with llc, Lean and native MPI."""
+    rng = Random(287)
+    widths = (1, 2, 3, 5, 7, 8, 9, 16, 17, 31, 32, 33, 47, 63, 64)
+    definitions = ['@fmt = private constant [6 x i8] c"%llu\\0A\\00"\ndeclare i32 @printf(ptr, ...)']
+    host = ["define i32 @main() {"]
+    boot = ["define llo @boot() {"]
+    for i, bits in enumerate(widths * 8):
+        ty = f"i{bits}"
+        op = rng.choice(("add", "sub", "mul", "and", "or", "xor"))
+        pred = rng.choice(("eq", "ne", "ult", "ule", "uge", "ugt", "slt", "sle", "sge", "sgt"))
+        shift = rng.choice(("ashr", "shl", "lshr"))
+        x = rng.getrandbits(64)
+        convert = f"trunc i64 %x to {ty}" if bits < 64 else "add i64 %x, 0"
+        extend = f"{rng.choice(('sext', 'zext'))} {ty} %r to i64" if bits < 64 else "add i64 %r, 0"
+        definitions.append(f"""define i64 @f{i}(i64 %x) {{
+entry:
+  %a = {convert}
+  %b = {op} {ty} %a, {rng.getrandbits(bits)}
+  %c = {shift} {ty} %b, {rng.randrange(bits)}
+  %test = icmp {pred} {ty} %c, {rng.getrandbits(bits)}
+  br i1 %test, label %yes, label %no
+yes:
+  %u = xor {ty} %c, %a
+  br label %done
+no:
+  %v = add {ty} %b, %c
+  br label %done
+done:
+  %r = phi {ty} [ %u, %yes ], [ %v, %no ]
+  %z = {extend}
+  ret i64 %z
+}}""")
+        host.extend([f"%x{i} = call i64 @f{i}(i64 {x})",
+                     f"%p{i} = call i32 (ptr, ...) @printf(ptr @fmt, i64 %x{i})"])
+        boot.extend([f"%t{i} = spawn @f{i}(i64 {x}) on all", f"wait %t{i}"])
+    module = "\n".join(definitions + host + ["ret i32 0", "}", ""])
+    file, obj, reference = (c.root / name for name in ("widths.ll", "widths.o", "reference"))
+    file.write_text(module)
+    run([assembler.with_name("llc"), "-filetype=obj", "-relocation-model=pic", file, "-o", obj])
+    run([cc, obj, "-o", reference])
+    expected = run([reference])
+    run([c.compiler, file, "-o", c.root / "widths-host"], env=c.env)
+    check(run([c.root / "widths-host"]) == expected, "generated host workers")
+    results = list(enumerate(map(int, expected[0].splitlines())))
+    check(len(results) == 120, results)
+    image = c.build("widths", module + "\n".join(boot + ["ret void", "}", ""]))
+    for n in (1, 3):
+        out, _, _ = c.launch(image, n)
+        check(rows(out) == {(r, r): results for r in range(n)}, out)
+    print("Matched 120 worker graphs at 15 integer widths with llc, host, Lean and MPI")
+
+
+def main(launcher, config, assembler):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        c = Campaign(root, launcher, config)
+        old_adapter(c, config)
+        source = (ROOT / "examples/llvm-worker.llo").read_text()
+        pure = root / "standalone.ll"
+        pure.write_text(source.split("define llo ")[0])
+        run([c.compiler, pure, "-o", root / "standalone"], env=c.env)
+        run([root / "standalone"], success=False, expected_exit=10)
+        image = c.build("triangular", source)
+        for n in [1, 3, 5]:
+            ir, _ = run([c.compiler, "--emit-llvm", image[0], n, 0], env=c.env)
+            check("switch i64" in ir and "phi i64" in ir, ir)
+            module = root / "worker.ll"
+            module.write_text(ir)
+            run([assembler, module, "--disable-output"])
+            output, _, capture = c.launch(image, n)
+            wanted = {(r, r): [(0, r * (r+1)//2)] for r in range(n)}
+            wanted[0, 0].append((4, 20))
+            check(rows(output) == wanted, output)
+            if n == 1:
+                for trace in capture.glob("rank-0.llv*"):
+                    trace.write_text(trace.read_text().replace('"version":8}', '"version":7}'))
+                _, err = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"],
+                             env=c.env, success=False)
+                check("different program image" in err, err)
+        # A definition may be accepted as LLVM and forbidden only in a worker call.
+        boot = "define llo @boot() {\n%t = spawn @f(i64 0) on all\nwait %t\nret void\n}\n"
+        for code in ["%y = add nsw i64 %x, 1", "%y = lshr i64 17, %x",
+                     "%y = call i64 @unknown(i64 %x)", "store i64 %x, ptr @global\n%y = add i64 %x, 1"]:
+            func = ("declare i64 @unknown(i64)\n@global = global i64 0\n"
+                    "define i64 @f(i64 %x) {\n" + code + "\nret i64 %y\n}\n")
+            pure.write_text(func)
+            run([c.compiler, "--check", pure], env=c.env)
+            pure.write_text(func + boot)
+            report, _ = run([c.compiler, "--check", pure, "--json"], success=False, env=c.env)
+            diag = json.loads(report)["diagnostics"][0]
+            check("cannot use @f" in diag["message"] and diag["line"] == len(func.splitlines())+2, diag)
+        # A standard @main function is still a worker if the boot entry is present.
+        src = "define i64 @main(i64 %x) { ret i64 %x }\n" + boot.replace("@f", "@main")
+        c.launch(c.build("entry", src), 2)
+        dialects(c)
+        helpers(c)
+        compare_widths(c, assembler, config.with_suffix(".llvm").read_text().splitlines()[1])
+    print("Checked host and worker reuse, CFG projection, forbidden effects, ABI 7 replay")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))

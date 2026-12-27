@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.Memory
+public import LLVOS.SSA
 public import LLVOS.Floating
 public import Lean.Data.Json.Parser
 public import Lean.Data.Json.Printer
@@ -144,11 +145,16 @@ structure Worker where
   result : Operand
   input : ScalarType
   output : ScalarType
+  graph? : Option SSA.Graph := none
   deriving DecidableEq, Repr
+
+def Worker.cost (w : Worker) : Nat :=
+  w.graph?.elim w.body.size (fun g => SSA.registers g g.size)
 
 instance : ToJson Worker where
   toJson w :=
     let fields := [("body", toJson w.body), ("result", toJson w.result)]
+    let fields := w.graph?.elim fields fun g => ("graph", toJson g) :: fields
     if w.input == .i64 && w.output == .i64 then Json.mkObj fields
     else Json.mkObj (("input", toJson w.input) :: ("output", toJson w.output) :: fields)
 
@@ -157,12 +163,13 @@ instance : FromJson Worker where
     let fields ← j.getObj?
     let body ← j.getObjValAs? (Array Calculation) "body"
     let result ← j.getObjValAs? Operand "result"
+    let graph ← if fields.contains "graph" then some <$> j.getObjValAs? SSA.Graph "graph" else pure none
     if !fields.contains "input" && !fields.contains "output" then
-      return ⟨body, result, .i64, .i64⟩
-    return ⟨body, result, ← j.getObjValAs? ScalarType "input", ← j.getObjValAs? ScalarType "output"⟩
+      return ⟨body, result, .i64, .i64, graph⟩
+    return ⟨body, result, ← j.getObjValAs? ScalarType "input", ← j.getObjValAs? ScalarType "output", graph⟩
 
-def Worker.identity : Worker := ⟨#[], .reg 0, .i64, .i64⟩
-def Worker.square : Worker := ⟨#[.binary .mul (.reg 0) (.reg 0)], .reg 1, .i64, .i64⟩
+def Worker.identity : Worker := ⟨#[], .reg 0, .i64, .i64, none⟩
+def Worker.square : Worker := ⟨#[.binary .mul (.reg 0) (.reg 0)], .reg 1, .i64, .i64, none⟩
 
 inductive Arg where
   | rank | size | pid | nodes | lit (value : UInt64) | field (id : Nat)
@@ -260,6 +267,9 @@ structure Launch where
   placement : Option (Array Nat) := none
   hostLimit : Option Nat := none
   windows : WindowSupport := {}
+  /-- A realized CFG path may skip a shared allocation although the
+      launcher already discovered the domains for all possible paths. -/
+  discover? : Option Bool := none
   deriving DecidableEq, Repr, FromJson, ToJson
 
 /-- String.toNat? also accepts separators. External decimal fields allow
@@ -306,7 +316,8 @@ def Program.usesShared (p : Program) : Bool :=
 
 def Program.policy (p : Program) : Launch := p.launch?.getD {}
 
-def Program.needsDomains (p : Program) : Bool := p.usesShared || p.policy.hostLimit.isSome
+def Program.needsDomains (p : Program) : Bool :=
+  p.usesShared || p.policy.hostLimit.isSome || p.policy.discover?.getD false
 
 /-- Return the same total PID lookup to the interpreter and protocol binder.
     Explicit tables must cover exactly the logical system, including PIDs

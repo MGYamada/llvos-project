@@ -48,8 +48,11 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
 * The positive build uses `mpicc`, `mpicxx` and `mpiexec` from `MPI_ROOT`,
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
-* [CTest](../CMakeLists.txt) must run all sixteen required suites, including
+* [CTest](../CMakeLists.txt) must run all nineteen required suites, including
   [Lake, CMake and CLI version agreement](../tests/version.py),
+  [LLVM reader and host parity](../tests/llvm_input.py),
+  [worker import, 120 generated integer graphs and ABI 7 replay](../tests/llvm_worker.py),
+  [control flow, loan transfers, choices and replay](../tests/control.py),
   [placement and resource admission](../tests/launch.py),
   [stack use](../tests/shards.py), [stdout failures](../tests/stdout.py),
   [ordered Cartesian exchange](../tests/grid.py), [pointwise sums](../tests/field_add.py),
@@ -58,7 +61,11 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   [Jacobi halos](../tests/stencil.py). The [same check](../scripts/check_ctest.py)
   reads host and guest CTest XML and rejects missing, duplicate, failed
   or skipped tests. The native suite replays the [frozen v0.1.0 capture](../tests/fixtures/v0.1.0/)
-  with all three trace families. [Synthetic tests](../scripts/test_qualification.py)
+  with all three trace families. A [second frozen capture](../tests/fixtures/abi7/)
+  checks offline replay of ABI 7 and rejection at startup. The
+  [choice probe](../tests/control_probe.c) holds back one receipt until
+  both uninvolved ranks have reached finalization.
+  [Synthetic tests](../scripts/test_qualification.py)
   exercise this check, private archive comparison and binary identity. The
   [lifetime probe](../tests/lifetime_probe.c) changes just rank 1's
   `MPI_Get_version` reply to 5.1 in a two-rank MPI 5.0 job.

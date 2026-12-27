@@ -1,0 +1,192 @@
+module
+
+public import LLVOS.Parser
+public import LLVOS.SSA.Check
+public import Std.Data.HashMap.Basic
+
+public section
+
+namespace LLVOS.SSA.Text
+open Parser (Line)
+
+abbrev Names := Std.HashMap String Nat
+
+structure Block where
+  name : String
+  body : Array Line
+  term : Line
+
+def syntaxAt (l : Line) (s : String) := (diagnostic .syntaxError s).onLine l.number
+
+private def brackets (ws : List String) : List String :=
+  ws.flatMap fun w =>
+    if w.contains '[' || w.contains ']' then
+      (((w.replace "[" " [ ").replace "]" " ] ").splitOn " ").filter (· != "")
+    else [w]
+
+private def finish (name : String) (body : Array Line) (endLine : Nat) : Except Diagnostic Block := do
+  let some term := body.back? |
+    throw <| (diagnostic .syntaxError s!"empty block {name}").onLine endLine
+  unless ["ret", "br", "switch"].contains (term.words.headD "") do
+    throw <| syntaxAt term s!"missing terminator in block {name}"
+  return ⟨name, body.pop, term⟩
+
+def blocks (lines : List Line) (implicitName : String := "%0") : Except Diagnostic (Array Block) := do
+  let mut out := #[]
+  let mut name := none
+  let mut body : Array Line := #[]
+  let mut continued : Option Line := none
+  for l in lines do
+    let mut line := { l with words := brackets l.words }
+    if let some prev := continued then
+      line := { prev with words := prev.words ++ line.words }
+      continued := none
+    let tail := line.words.getLast?
+    let split := line.words.head? == some "br" || line.words[2]? == some "phi"
+    if (line.words.head? == some "switch" && tail != some "]") ||
+        (split && (tail == some "," || tail == some "[")) then
+      continued := some line
+      continue
+    if let [label] := line.words then
+      if label.endsWith ":" then
+        if name.isSome || !body.isEmpty then
+          out := out.push (← finish (name.getD implicitName) body line.number)
+        name := some ("%" ++ (label.dropEnd 1).toString)
+        body := #[]
+        continue
+    if let some prev := body.back? then
+      if ["ret", "br", "switch"].contains (prev.words.headD "") then
+        throw <| syntaxAt line "expected a label after terminator"
+    body := body.push line
+  if let some l := continued then throw <| syntaxAt l "unterminated control instruction"
+  return out.push (← finish (name.getD implicitName) body ((lines.getLast?.map (·.number)).getD 1))
+
+def labels (bs : Array Block) : Except Diagnostic Names := do
+  let mut names : Names := {}
+  for b in bs, i in [:bs.size] do
+    if names.contains b.name || b.name == "%" then
+      throw <| syntaxAt b.term s!"duplicate or empty block label {b.name}"
+    names := names.insert b.name i
+  return names
+
+def width (s : String) : Except Diagnostic Nat := do
+  if s.startsWith "i" then
+    if let some n := decimalNat? (s.drop 1).toString then
+      if validWidth n then return n
+  throw <| diagnostic .typeMismatch s!"expected an integer type i1..i64, got {s}"
+
+def literal (bits : Nat) (s : String) : Except Diagnostic UInt64 := do
+  if bits == 1 && s == "true" then return 1
+  if bits == 1 && s == "false" then return 0
+  let neg := s.startsWith "-"
+  let n ← Parser.number (if neg then (s.drop 1).toString else s)
+    (if neg then 2^(bits-1) else 2^bits-1)
+  return if neg then (2^bits - n).toUInt64 else n.toUInt64
+
+def lookup (names : Names) (s : String) : Except Diagnostic Nat := do
+  let some id := names[s]? | throw <| diagnostic .invalidReference s!"undefined value or label {s}" [s]
+  return id
+
+def value (names : Names) (b : Nat) (s : String) : Except Diagnostic Value := do
+  if s.startsWith "%" then return .reg (← lookup names s)
+  return .lit (← literal b s)
+
+def binary? : String → Option Binary
+  | "add" => some .add | "sub" => some .sub | "mul" => some .mul
+  | "and" => some .band | "or" => some .bor | "xor" => some .bxor
+  | "shl" => some .shl | "lshr" => some .lshr | "ashr" => some .ashr
+  | _ => none
+
+def predicate? : String → Option Predicate
+  | "eq" => some .eq | "ne" => some .ne
+  | "ult" => some .ult | "ule" => some .ule | "ugt" => some .ugt | "uge" => some .uge
+  | "slt" => some .slt | "sle" => some .sle | "sgt" => some .sgt | "sge" => some .sge
+  | _ => none
+
+def scalar (op : String) : Bool :=
+  (binary? op).isSome || ["icmp", "select", "zext", "trunc", "sext"].contains op
+
+def expr (regs : Names) (rhs : List String) : Except Diagnostic Expr := do
+  match rhs with
+  | ["icmp", pred, ty, a, ",", b] =>
+    let some p := predicate? pred | throw <| diagnostic .unknownInstruction s!"unknown icmp predicate {pred}"
+    let t ← width ty
+    return .cmp p t (← value regs t a) (← value regs t b)
+  | ["select", "i1", c, ",", t, x, ",", u, y] =>
+    unless t == u do throw <| diagnostic .typeMismatch "select requires matching types"
+    let b ← width t
+    return .select b (← value regs 1 c) (← value regs b x) (← value regs b y)
+  | [op, ty, a, ",", b] =>
+    let some op := binary? op | throw <| diagnostic .unknownInstruction s!"unsupported computation {op}"
+    let t ← width ty
+    return .binary op t (← value regs t a) (← value regs t b)
+  | [op, ty, arg, "to", out] =>
+    let conv ← match op with
+      | "zext" => pure Cast.zext | "trunc" => pure Cast.trunc | "sext" => pure Cast.sext
+      | _ => throw <| diagnostic .unknownInstruction s!"unsupported cast {op}"
+    let t ← width ty
+    return .cast conv t (← width out) (← value regs t arg)
+  | _ => throw <| diagnostic .malformedInstruction s!"unsupported scalar operation or flags: {String.intercalate " " rhs}"
+
+def incoming (lbl : Names) : List String → Except Diagnostic (List (Nat × String))
+  | ["[", v, ",", pred, "]"] => do return [(← lookup lbl pred, v)]
+  | "[" :: v :: "," :: pred :: "]" :: "," :: rest => do
+    return (← lookup lbl pred, v) :: (← incoming lbl rest)
+  | _ => .error <| diagnostic .syntaxError "expected phi [ VALUE, %predecessor ], ..."
+
+def phi (regs lbl : Names) (dst ty : String) (xs : List String) : Except Diagnostic Phi := do
+  let b ← width ty
+  let inputs ← (← incoming lbl xs).mapM fun (j, x) => do return (j, ← value regs b x)
+  return ⟨← lookup regs dst, b, inputs.toArray⟩
+
+private def casesOf (lbl : Names) (ty : String) (bits : Nat) :
+    List String → Except Diagnostic (List (UInt64 × Nat))
+  | ["]"] => pure []
+  | t :: k :: "," :: "label" :: d :: tail => do
+    unless t == ty do throw <| diagnostic .typeMismatch "switch case type mismatch"
+    return (← literal bits k, ← lookup lbl d) :: (← casesOf lbl ty bits tail)
+  | _ => .error <| diagnostic .syntaxError "expected switch case TYPE VALUE, label %block"
+
+def terminator (regs lbl : Names) (ws : List String) : Except Diagnostic Exit := do
+  match ws with
+  | ["ret", "void"] => return .ret none
+  | ["ret", "i64", x] => return .ret (some (← value regs 64 x))
+  | ["br", "label", d] => return .jump (← lookup lbl d)
+  | ["br", "i1", x, ",", "label", t, ",", "label", f] =>
+    return .branch (← value regs 1 x) (← lookup lbl t) (← lookup lbl f)
+  | "switch" :: ty :: x :: "," :: "label" :: d :: "[" :: cs =>
+    let b ← width ty
+    return .switch b (← value regs b x) (← lookup lbl d) (← casesOf lbl ty b cs).toArray
+  | _ => throw <| diagnostic .malformedInstruction s!"invalid terminator: {String.intercalate " " ws}"
+
+def defineName (regs lbl : Names) (dst : String) : Except Diagnostic Names := do
+  unless dst.startsWith "%" && dst != "%" do throw <| diagnostic .invalidIdentifier s!"expected %name, got {dst}"
+  if regs.contains dst || lbl.contains dst then throw <| diagnostic .duplicateName s!"duplicate SSA name {dst}" [dst]
+  return regs.insert dst regs.size
+
+/-- LLVM has already parsed and verified the containing module. Rebuild
+    only our closed, effect-free set of numeric operations and check it
+    again, so a decoded worker never trusts the optimizer or source text. -/
+def worker (arg : String) (bs : Array Block) : Except Diagnostic Worker := do
+  let lbl ← labels bs
+  let mut regs ← defineName {} lbl arg
+  for b in bs do
+    for l in b.body do
+      let dst :: "=" :: _ := l.words | throw <| syntaxAt l "side effects are not allowed in a worker"
+      regs ← l.check <| defineName regs lbl dst
+  let mut g : Graph := #[]
+  for b in bs do
+    let mut phis := #[]
+    let mut code := #[]
+    for l in b.body do
+      let dst :: "=" :: rhs := l.words | throw <| syntaxAt l "expected computation"
+      if let "phi" :: ty :: xs := rhs then
+        unless code.isEmpty do throw <| syntaxAt l "phi must precede all other instructions"
+        phis := phis.push (← l.check (phi regs lbl dst ty xs))
+      else
+        code := code.push (← lookup regs dst, ← l.check (expr regs rhs))
+    g := g.push ⟨phis, code, ← b.term.check (terminator regs lbl b.term.words)⟩
+  discard <| (validate g).mapError (diagnostic .invalidArgument ·)
+  return { Worker.identity with graph? := some g }
+
+end LLVOS.SSA.Text

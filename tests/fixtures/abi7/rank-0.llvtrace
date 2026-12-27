@@ -1,0 +1,38 @@
+LLVOS_WINDOW_TRACE 1 1 0 1798374562227048
+[]
+{"program":{"layout":{"ring":{"count":{"fixed":{"n":2}}}},"ops":[{"memory":{"action":{"alloc":{"view":{"count":8,"first":0,"region":0,"shared":false,"total":8}}}}},{"memory":{"action":{"launch":{"ticket":1,"value":"2","view":{"count":4,"first":0,"region":0,"shared":false,"total":8},"worker":2}}}},{"memory":{"action":{"launch":{"ticket":2,"value":"5","view":{"count":4,"first":4,"region":0,"shared":false,"total":8},"worker":2}}}},{"memory":{"action":{"awaitTask":{"ticket":1}}}},{"memory":{"action":{"borrow":{"id":3,"window":{"right":"read","route":"auto","user":{"one":{"pid":1}},"view":{"count":4,"first":0,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"sum":{"dest":4,"id":3}}}},{"print":{"field":4}},{"memory":{"action":{"close":{"commit":true,"id":3}}}},{"memory":{"action":{"awaitTask":{"ticket":2}}}},{"memory":{"action":{"borrow":{"id":5,"window":{"right":"read","route":"auto","user":{"one":{"pid":1}},"view":{"count":4,"first":2,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"sum":{"dest":6,"id":5}}}},{"memory":{"action":{"close":{"commit":true,"id":5}}}},{"print":{"field":6}},{"memory":{"action":{"borrow":{"id":7,"window":{"right":{"accumulate":{"group":7}},"route":"auto","user":{"one":{"pid":1}},"view":{"count":4,"first":2,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"add":{"contributors":{"one":{"pid":1}},"id":7,"value":{"lit":{"value":"10"}}}}}},{"memory":{"action":{"add":{"contributors":{"one":{"pid":1}},"id":7,"value":{"lit":{"value":"1"}}}}}},{"memory":{"action":{"close":{"commit":true,"id":7}}}},{"memory":{"action":{"borrow":{"id":8,"window":{"right":"read","route":"auto","user":{"one":{"pid":0}},"view":{"count":8,"first":0,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"sum":{"dest":9,"id":8}}}},{"print":{"field":9}},{"memory":{"action":{"close":{"commit":true,"id":8}}}},{"memory":{"action":{"free":{"region":0}}}}],"workers":[{"body":[],"result":{"reg":{"id":0}}},{"body":[{"lhs":{"reg":{"id":0}},"op":"mul","rhs":{"reg":{"id":0}}}],"result":{"reg":{"id":1}}},{"body":[],"result":{"reg":{"id":0}}}]},"version":7}
+open 4 3 0 1 0 0 0 1 1
+read 5 3 4
+load 5 3 0 0 4
+data 5 3 2 2 2 2
+result 5 3 8
+close 7 3 1
+open 9 5 0 1 0 0 0 1 2
+read 10 5 6
+load 10 5 0 2 2
+data 10 5 2 2
+load 10 5 0 4 2
+data 10 5 5 5
+result 10 5 14
+close 11 5 1
+open 13 7 0 1 0 2 7 1 2
+add 14 7 0 1
+snapshot 14 7 1 10 10
+add 15 7 0 1
+snapshot 15 7 1 1 11
+close 16 7 1
+local-add 16 7 2 2 11
+apply 16 7 0 2 2 11 13
+apply 16 7 0 3 2 11 13
+local-add 16 7 4 2 11
+apply 16 7 0 4 5 11 16
+apply 16 7 0 5 5 11 16
+open 17 8 0 0 0 0 0 1 2
+read 18 8 9
+load 18 8 0 0 4
+data 18 8 2 2 13 13
+load 18 8 0 4 4
+data 18 8 16 16 5 5
+result 18 8 72
+close 20 8 1
+end

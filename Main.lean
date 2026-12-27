@@ -8,6 +8,7 @@ private def usage := version ++ "\n\n" ++
   "  llvos --version\n" ++
   "  llvos --help\n" ++
   "  llvos FILE.llo [-o OUTPUT]\n" ++
+  "  llvos FILE.ll [-o OUTPUT] (host executable, matching LLVM tools)\n" ++
   "  llvos --check FILE.llo [--json]\n" ++
   "  llvos --run-ref FILE.llo SIZE\n" ++
   "  llvos --emit-protocol FILE.llo SIZE RANK\n" ++
@@ -18,7 +19,8 @@ private def usage := version ++ "\n\n" ++
   "  llvos --check-lifetime-trace FILE.llo SIZE DIRECTORY [--rejected]\n" ++
   "  llvos --check-multihost-traces FILE.llo SIZE DIRECTORY [--rejected]\n" ++
   "  llvos --emit-llvm FILE.llo SIZE RANK\n\n" ++
-  "CPU target, MPI standard 5.0. Run the linked executable with mpirun -np SIZE.\n" ++
+  "Plain LLVM IR accepts either .ll or .llo. Run its @main directly.\n" ++
+  "For define llo @boot(), use mpirun -np SIZE (MPI standard 5.0).\n" ++
   "Use the same LLVOS_PLACEMENT, LLVOS_HOST_LIMIT_BYTES and LLVOS_WINDOW_DISABLE\n" ++
   "for launch, reference execution, inspection and replay.\n" ++
   "--run-ref computes logical results without checking arena budgets or transports.\n" ++
@@ -28,9 +30,8 @@ private def usage := version ++ "\n\n" ++
 private def number (s : String) : IO Nat :=
   IO.ofExcept (Parser.number s 2147483647)
 
-private def compileFile (file : String) : IO CheckedProgram := do
-  let text ← IO.FS.readFile file
-  IO.ofExcept ((compile text).mapError (fun e => s!"{file}: {e}"))
+private def readInput (file : String) : IO Input := do
+  IO.ofExcept ((← parseBytes (← IO.FS.readBinFile file)).mapError (fun e => s!"{file}: {e}"))
 
 -- A buffered write can succeed even when flushing the final row fails.
 private def writeStdout (write : IO Unit) : IO Unit := do
@@ -52,44 +53,67 @@ private def report (status : String) (diagnostics : List Diagnostic) : IO UInt32
 private def checkJson (args : List String) : IO UInt32 := do
   let [file, "--json"] := args | return ← report "error" [diagnostic .usageError usage]
   if file == "--json" then return ← report "error" [diagnostic .usageError usage]
-  let text ← try IO.FS.readFile file catch e =>
+  let bytes ← try IO.FS.readBinFile file catch e =>
     return ← report "error" [diagnostic .inputError (toString e)]
-  match compileDetailed text with
+  let parsed ← try parseBytes bytes catch e =>
+    return ← report "error" [diagnostic .inputError (toString e)]
+  match parsed with
   | .ok _ => report "accepted" []
   | .error ds => report "rejected" (ds.primary :: ds.others)
 
-private def loadProgram (file : String) : IO CheckedProgram := do
-  let p ← compileFile file
-  IO.ofExcept (p.configure (← IO.getEnv "LLVOS_PLACEMENT") (← IO.getEnv "LLVOS_HOST_LIMIT_BYTES")
+private def loadInput (file : String) : IO Input := do
+  let input ← readInput file
+  if input matches .llvm .. then return input
+  IO.ofExcept (input.configure (← IO.getEnv "LLVOS_PLACEMENT") (← IO.getEnv "LLVOS_HOST_LIMIT_BYTES")
     (← IO.getEnv "LLVOS_WINDOW_DISABLE"))
 
-private def imageSource (p : CheckedProgram) : String := Id.run do
-  let shared := p.program.usesShared
+private def missingBoot : IO α :=
+  throw <| IO.userError "distributed execution requires a 'define llo @boot()' entry"
+
+private def replay (file size directory : String) (mode : LLVOS.Control.Replay.Mode) : IO Unit := do
+  let n ← number size
+  let result ← match ← loadInput file with
+    | .llvm .. => missingBoot
+    | .control p => LLVOS.Control.Replay.verify p n directory mode
+    | .llo p =>
+      match mode with
+      | .protocol => Protocol.Native.verifyDirectory p n directory
+      | .windows => Window.Native.verifyDirectory p n directory
+      | .both => CombinedTrace.verifyDirectory p n directory
+      | .full => CombinedTrace.verifyFullDirectory p n directory
+      | .lifetime => Lifetime.verifyDirectory p n directory
+      | .rejected => Lifetime.verifyDirectory p n directory .rejected
+      | .hosts => Host.verifyDirectory p n directory
+      | .hostsRejected => Host.verifyRejection p n directory
+  printResult result
+
+private def imageSource (image : String) (shared : Bool) : String := Id.run do
   -- Embed only compiler-allocated numeric registers and enumerated operations.
-  let bytes := p.encode.toUTF8.data.toList.map toString
+  let bytes := image.toUTF8.data.toList.map toString
   return "const char llvos_image[] = {" ++ String.intercalate "," bytes ++
     ",0};\n" ++ s!"const int llvos_shared = {if shared then 1 else 0};\n"
-
-private def linkConfig : IO FilePath := do
-  if let some config ← IO.getEnv "LLVOS_LINK_CONFIG" then return config
-  let bin := (← IO.appPath).parent.getD "."
-  return bin / ".." / ".." / ".." / "build" / "native" / "llvos.link"
 
 private def link (src output : String) : IO Unit := do
   if src.startsWith "-" then
     throw (IO.userError s!"unknown option or missing arguments for '{src}'\n{usage}")
-  let p ← compileFile src
-  let config ← linkConfig
-  unless ← config.pathExists do
-    throw (IO.userError "native runtime missing. Run cmake -S . -B build/native and cmake --build build/native")
   if ← FilePath.pathExists output then
     if (← IO.FS.realPath src) == (← IO.FS.realPath output) then
       throw (IO.userError "refusing to overwrite the input program")
+  let bytes ← IO.FS.readBinFile src
+  let some text := distributedSource bytes | return ← Reader.link bytes output
+  let input ← IO.ofExcept ((← parseDistributed text).mapError (fun e => s!"{src}: {e}"))
+  let imageText := match input with
+    | .llo p => imageSource p.encode p.program.usesShared
+    | .control p => imageSource p.code.encode p.code.usesShared
+    | .llvm .. => unreachable!
+  let config ← Reader.linkConfig
+  unless ← config.pathExists do
+    throw (IO.userError "native runtime missing. Run cmake -S . -B build/native and cmake --build build/native")
   let args := ((← IO.FS.readFile config).splitOn "\n").filter (· != "")
   let compiler :: flags := args | throw (IO.userError s!"empty link configuration {config}")
   IO.FS.withTempDir fun dir => do
     let image := dir / "image.c"
-    IO.FS.writeFile image (imageSource p)
+    IO.FS.writeFile image imageText
     let result ← IO.Process.output {
       cmd := compiler
       args := #[image.toString] ++ flags.toArray ++ #["-o", output]
@@ -102,47 +126,54 @@ private def run (args : List String) : IO Unit := do
   | ["--help"] | ["-h"] => printResult usage
   | ["--version"] => printResult version
   | ["--check", file] =>
-    let _ ← compileFile file
+    let _ ← readInput file
     printResult s!"{file}: OK"
   | ["--run-ref", file, n] =>
-    let p ← loadProgram file
-    let rows ← IO.ofExcept (Reference.run p (← number n))
+    let size ← number n
+    let rows ← match ← loadInput file with
+      | .llo p => IO.ofExcept (Reference.run p size)
+      | .control p => IO.ofExcept ((Control.Reference.run p size).map (·.out))
+      | .llvm .. => missingBoot
     writeStdout do
       for row in rows do IO.println row
   | ["--emit-protocol", file, n, rank] =>
-    let p ← loadProgram file
-    printResult (← IO.ofExcept (Protocol.inspect p (← number n) (← number rank)))
+    let size ← number n
+    let r ← number rank
+    match ← loadInput file with
+    | .llo p => printResult (← IO.ofExcept (Protocol.inspect p size r))
+    | .control p => printResult (← IO.ofExcept (Control.inspect p size r false))
+    | .llvm .. => missingBoot
   | ["--check-protocol-trace", file, n, directory] =>
-    let p ← loadProgram file
-    printResult (← Protocol.Native.verifyDirectory p (← number n) directory)
+    replay file n directory .protocol
   | ["--emit-windows", file, n, rank] =>
-    let p ← loadProgram file
-    printResult (← IO.ofExcept (Window.inspect p (← number n) (← number rank)))
+    let size ← number n
+    let r ← number rank
+    match ← loadInput file with
+    | .llo p => printResult (← IO.ofExcept (Window.inspect p size r))
+    | .control p => printResult (← IO.ofExcept (Control.inspect p size r true))
+    | .llvm .. => missingBoot
   | ["--check-window-trace", file, n, directory] =>
-    let p ← loadProgram file
-    printResult (← Window.Native.verifyDirectory p (← number n) directory)
+    replay file n directory .windows
   | ["--check-traces", file, n, directory] =>
-    let p ← loadProgram file
-    printResult (← CombinedTrace.verifyDirectory p (← number n) directory)
+    replay file n directory .both
   | ["--check-traces", file, n, directory, "--lifetime"] =>
-    let p ← loadProgram file
-    printResult (← CombinedTrace.verifyFullDirectory p (← number n) directory)
+    replay file n directory .full
   | ["--check-lifetime-trace", file, n, directory] =>
-    let p ← loadProgram file
-    printResult (← Lifetime.verifyDirectory p (← number n) directory)
+    replay file n directory .lifetime
   | ["--check-lifetime-trace", file, n, directory, "--rejected"] =>
-    let p ← loadProgram file
-    printResult (← Lifetime.verifyDirectory p (← number n) directory .rejected)
+    replay file n directory .rejected
   | ["--check-multihost-traces", file, n, directory] =>
-    let p ← loadProgram file
-    printResult (← Host.verifyDirectory p (← number n) directory)
+    replay file n directory .hosts
   | ["--check-multihost-traces", file, n, directory, "--rejected"] =>
-    let p ← loadProgram file
-    printResult (← Host.verifyRejection p (← number n) directory)
+    replay file n directory .hostsRejected
   | ["--emit-llvm", file, n, rank] =>
-    let p ← loadProgram file
-    let ir ← IO.ofExcept (emit p (← number n) (← number rank))
-    writeStdout (IO.print ir)
+    let size ← number n
+    let r ← number rank
+    let ir ← match ← loadInput file with
+      | .llvm original => pure original
+      | .llo p => String.toUTF8 <$> IO.ofExcept (emit p size r)
+      | .control p => String.toUTF8 <$> IO.ofExcept (Control.emit p size r)
+    writeStdout do (← IO.getStdout).write ir
   | [file, "-o", output] => link file output
   | [file] => link file "a.out"
   | _ => throw (IO.userError usage)

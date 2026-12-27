@@ -56,6 +56,8 @@ private def integerWorker (worker : Worker) : Bool :=
 
 private def images (p : CheckedProgram) (legacyWindow : Bool) : List (Nat × String) :=
   let newest := [(CheckedProgram.imageVersion, p.encode)]
+  if p.program.workers.any (·.graph?.isSome) then newest else
+  let newest := newest ++ [(7, p.imageV7)]
   let recent := p.program.ops.any fun op => match op with
     | .broadcast .. => true
     | .memory (.alloc v) => v.ty.isFloat
@@ -116,23 +118,25 @@ private def assemble (n : Nat) (captures : Array Capture) : Except String (Famil
     unless c.version == first.version do throw s!"rank {i} has a different image version"
   return ⟨⟨first.run, first.version⟩, first.domains, fun r => (captures[r.val]'(by omega)).events⟩
 
+def readImages (accepted : List (Nat × String)) (n : Nat) (kind : Kind) (directory : System.FilePath)
+    (veto := false) : IO (Family n) := do
+  unless 0 < n && n ≤ 2147483647 do throw (IO.userError "invalid MPI world size")
+  let files := (← directory.readDir).filter (·.fileName.endsWith kind.suffix)
+  unless files.size == n do
+    throw (IO.userError s!"expected {n} rank traces, found {files.size}")
+  let mut captures := #[]
+  for rank in [:n] do
+    let text ← IO.FS.readFile (directory / s!"rank-{rank}{kind.suffix}")
+    let c ← IO.ofExcept ((parseCapture kind accepted n rank text veto).mapError fun why => s!"rank {rank} {why}")
+    captures := captures.push c
+  IO.ofExcept (assemble n captures)
+
 /-- Require a complete family of rank traces for one image and one launch. -/
 def readFamily (p : CheckedProgram) (n : Nat) (kind : Kind) (directory : System.FilePath)
     (allowLegacy := true) : IO (Family n) := do
   -- A coordinated rejection can precede successful layout binding.
-  if kind == .lifetime || kind == .host then
-    unless 0 < n && n ≤ 2147483647 do throw (IO.userError "invalid MPI world size")
-  else discard <| IO.ofExcept (p.program.checkLaunch n)
-  let files := (← directory.readDir).filter (·.fileName.endsWith kind.suffix)
-  unless files.size == n do
-    throw (IO.userError s!"expected {n} rank traces, found {files.size}")
-  let accepted := images p (allowLegacy && kind == .window)
-  let mut captures := #[]
-  for rank in [:n] do
-    let text ← IO.FS.readFile (directory / s!"rank-{rank}{kind.suffix}")
-    let c ← IO.ofExcept ((parseCapture kind accepted n rank text).mapError fun why => s!"rank {rank} {why}")
-    captures := captures.push c
-  IO.ofExcept (assemble n captures)
+  unless kind == .lifetime || kind == .host do discard <| IO.ofExcept (p.program.checkLaunch n)
+  readImages (images p (allowLegacy && kind == .window)) n kind directory
 
 /-- Optional data-plane recorders write just their headers when preparation
     fails. A partial family, another launch or any data event is inconsistent

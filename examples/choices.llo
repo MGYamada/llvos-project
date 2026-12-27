@@ -1,0 +1,39 @@
+; Two overlapping groups, each with its own owner. Rank 1 only needs
+; the second notification. Rank 0 uses the first result to decide it.
+protocol %first = choice i1 from 3 to [0, 2]
+protocol %second = choice i1 from 0 to [1, 2]
+
+define llo @boot() {
+entry:
+  %job = spawn @identity(i64 %rank) on all
+  %ranks = wait %job
+  switch i64 %rank, label %end [
+    i64 3, label %source
+    i64 0, label %relay
+    i64 2, label %both
+    i64 1, label %last
+  ]
+source:
+  %x = extract i64 %ranks on 3
+  %ok = icmp eq i64 %x, 3
+  %start = decide i1 %ok, %first
+  br label %end
+relay:
+  %input = receive i1 %first
+  %sent = decide i1 %input, %second
+  br label %end
+both:
+  %a = receive i1 %first
+  %b = receive i1 %second
+  %agreed = and i1 %a, %b
+  br i1 %agreed, label %show, label %end
+last:
+  %c = receive i1 %second
+  br i1 %c, label %show, label %end
+show:
+  print i64 %ranks
+  br label %end
+end:
+  release %ranks
+  ret void
+}

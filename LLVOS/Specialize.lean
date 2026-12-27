@@ -2,6 +2,7 @@ module
 
 public import LLVOS.Storage
 public import LLVOS.Protocol
+public import LLVOS.SSA.Emit
 
 public section
 
@@ -53,6 +54,7 @@ private def instruction (i : Nat) : Calculation → String
 /-- A worker still takes and returns one word. Arithmetic runs at its
     declared precision. No fast-math, reassociation or contraction flags. -/
 private def kernel (id : Nat) (w : Worker) : String := Id.run do
+  if let some graph := w.graph? then return SSA.kernel id graph
   let param := if w.input == .i64 then "%v0" else "%arg"
   let mut text := s!"define internal i64 @worker{id}(i64 {param}) alwaysinline " ++ "{\n"
   text := text ++ match w.input with
@@ -121,21 +123,24 @@ private def table (site : Nat) (rows : List Protocol.Channel) : String :=
       s!"i64 {slot row.recvRank}, i64 {slot row.sendRank}"
   s!"@routes{site} = private constant [{5*rows.length} x i64] [{String.intercalate ", " data}]\n"
 
-/-- A logical mapping, the physical node and its fiber determine all local
-    process IDs and endpoints before the first instruction executes. -/
-private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
-    (projection : Protocol.Projection) (commands : Array Storage.Command) : Module := Id.run do
-  let p := checked.program
+def params := "(ptr %ctx, ptr %spawn, ptr %wait, ptr %exchange, ptr %reduce, " ++
+  "ptr %print, ptr %release, ptr %memory, ptr %fieldAdd, ptr %broadcast, ptr %control)"
+
+structure Parts where
+  globals : String
+  calls : Array String
+  peak : Nat
+
+def chunkSize := 512
+
+/-- Use the same projected endpoints, descriptors, worker kernels and
+    callback ABI for linear and control-flow code generation. -/
+def parts (p : Program) {n : Nat} (r : Fin n)
+    (projection : Protocol.Projection) (commands : Array Storage.Command) : Parts := Id.run do
   let m := p.layout.size n
   let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n"
-  let params := "(ptr %ctx, ptr %spawn, ptr %wait, ptr %exchange, ptr %reduce, " ++
-    "ptr %print, ptr %release, ptr %memory, ptr %fieldAdd, ptr %broadcast)"
-  let entry := "define void @llvos_entry" ++ params ++ " {\n"
-  -- Bound register allocation and live-interval analysis per function.
-  let chunk := 512
   let size := projection.steps.length
-  let mut calls := entry
-  let mut body := if size > chunk then "" else entry
+  let mut calls := #[]
   let mut ranges : List (Nat × Bool) := []
   if !projection.rounds.isEmpty then globals := globals ++ pairTable projection.rounds
   let localCount := projection.pids.length
@@ -146,11 +151,7 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
   let mut live := 0
   let mut peak := 0
   for op in projection.steps, step in [:size] do
-    if size > chunk && step % chunk == 0 then
-      let name := s!"@part{step / chunk}{params}"
-      calls := calls ++ "  call void " ++ name ++ "\n"
-      if step != 0 then body := body ++ "  ret void\n}\n\n"
-      body := body ++ "define internal void " ++ name ++ " noinline {\n"
+    let mut body := ""
     match op with
     | .spawn site worker a target =>
       -- One projected PID table for all groups. A single-PID target uses
@@ -171,7 +172,7 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
         if !used.contains worker then used := worker :: used
         fn := s!"@worker{worker}"
         members := s!"getelementptr (i64, ptr @pids, i64 {offset})"
-      let pooled := p.workers[worker]?.any fun w => w.body.size > 32
+      let pooled := p.workers[worker]?.any fun w => w.cost > 32
       body := body ++ s!"  call void %spawn(ptr %ctx, i64 {step}, i64 {site}, ptr {fn}, " ++
         s!"ptr {members}, i64 {count}, i64 {kind}, i64 {value}, i64 {pooled.toNat})\n"
     | .exchange site src dir rows =>
@@ -223,12 +224,13 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
         fn := s!"@worker{k}"
         rangeFn := if neighbors then s!"@stencil{k}" else s!"@range{k}"
         if let some w := p.workers[k]? then
-          args := args ++ [w.body.size, w.input.code]
+          args := args ++ [w.cost, w.input.code]
       let data := String.intercalate ", " (args.map fun x => s!"i64 {x}")
       globals := globals ++ s!"@mem{command} = private constant [{args.length} x i64] [{data}]\n"
       body := body ++ s!"  call void %memory(ptr %ctx, i64 {step}, ptr @mem{command}, " ++
         s!"i64 {args.length}, ptr {fn}, ptr {rangeFn})\n"
       command := command + 1
+    calls := calls.push body
   if needPids then
     let pids := String.intercalate ", " (projection.pids.map fun pid => s!"i64 {pid}")
     globals := globals ++ s!"@pids = private constant [{localCount} x i64] [{pids}]\n"
@@ -236,9 +238,25 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
     if used.contains i then globals := globals ++ kernel i w
     for neighbors in [false, true] do
       if ranges.contains (i, neighbors) then globals := globals ++ rangeKernel i neighbors w.input
+  return ⟨globals, calls, peak⟩
+
+private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
+    (projection : Protocol.Projection) (commands : Array Storage.Command) : Module := Id.run do
+  let result := parts checked.program r projection commands
+  let entry := "define void @llvos_entry" ++ params ++ " {\n"
   let finish := "  ret void\n}\n"
-  if size > chunk then body := body ++ finish ++ calls
-  return ⟨globals ++ body ++ finish, peak⟩
+  let chunk := chunkSize
+  let mut calls := entry
+  let mut body := if result.calls.size > chunk then "" else entry
+  for line in result.calls, step in [:result.calls.size] do
+    if result.calls.size > chunk && step % chunk == 0 then
+      let name := s!"@part{step / chunk}{params}"
+      calls := calls ++ "  call void " ++ name ++ "\n"
+      if step != 0 then body := body ++ "  ret void\n}\n\n"
+      body := body ++ "define internal void " ++ name ++ " noinline {\n"
+    body := body ++ line
+  if result.calls.size > chunk then body := body ++ finish ++ calls
+  return ⟨result.globals ++ body ++ finish, result.peak⟩
 
 end LLVM
 
@@ -290,7 +308,6 @@ def emit (p : CheckedProgram) (n rank : Nat) (domains : Array Nat := #[])
   throw s!"rank {rank} outside MPI world of size {n}"
 
 /-- MPI ranks compare this canonical image before domain discovery. -/
-@[export llvos_configure]
 def configureImage (image : String) (placement hostLimit disabled : Option String) : String :=
   let result : Except String CheckedProgram := do
     (← CheckedProgram.decode image).configure placement hostLimit disabled
@@ -300,7 +317,6 @@ def configureImage (image : String) (placement hostLimit disabled : Option Strin
 
 /-- The returned Lean string
     contains either the LLVM module or a diagnostic prefixed with "error: ". -/
-@[export llvos_specialize]
 def specializeImage (image domains : String) (size rank : UInt32) (budget : UInt64) : String :=
   let result : Except String String := do
     let p ← CheckedProgram.decode image

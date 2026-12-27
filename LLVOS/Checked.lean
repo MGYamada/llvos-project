@@ -308,7 +308,7 @@ end Env
   | .release id => access env id .release
   | .memory op => memory p env op
 
-private def header (p : Program) : Except String Unit := do
+def header (p : Program) : Except String Unit := do
   if let .ring (.fixed m) := p.layout then
     unless m > 0 && m ≤ 2147483647 do throw "invalid ring size"
   if let .grid rows cols .. := p.layout then
@@ -428,12 +428,15 @@ def configure (p : CheckedProgram) (placement hostLimit disabled : Option String
   ({ p.program with launch? := some policy } : Program).check
 
 /-- Bump on changes to the embedded program or native adapter ABI. -/
-def imageVersion : Nat := 7
+def imageVersion : Nat := 8
 
 private def encodeAt (p : CheckedProgram) (version : Nat) : String :=
   (Json.mkObj [("version", toJson version), ("program", toJson p.program)]).compress
 
 def encode (p : CheckedProgram) : String := p.encodeAt imageVersion
+
+/-- Before worker and orchestration control flow. Offline replay only. -/
+def imageV7 (p : CheckedProgram) : String := p.encodeAt 7
 
 /-- Before range callbacks and the new language operations. Offline replay only. -/
 def imageV6 (p : CheckedProgram) : String := p.encodeAt 6

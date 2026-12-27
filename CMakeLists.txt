@@ -17,6 +17,16 @@ if(NOT LLVM_VERSION STREQUAL "23.1.7")
   message(FATAL_ERROR "LLVOS currently targets LLVM 23.1.7. Found ${LLVM_VERSION}")
 endif()
 llvm_config(LLVM_INCLUDES --includedir)
+llvm_config(LLVM_BINDIR --bindir)
+# The CLI also works before CMake when llvm-config is on PATH. Keep the
+# host toolchain separate from the MPI/Lean linker command.
+set(host_cc "${CMAKE_C_COMPILER}")
+if(APPLE)
+  # The system driver selects the active SDK outside CMake as well.
+  set(host_cc "/usr/bin/cc")
+endif()
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/llvos.llvm"
+  CONTENT "${LLVM_BINDIR}\n${host_cc}\n")
 option(LLVOS_STATIC_LLVM "Use LLVM component archives in the generated executable" OFF)
 if(LLVOS_STATIC_LLVM)
   llvm_config(archives --link-static --libfiles orcjit native irreader passes)
@@ -52,7 +62,8 @@ add_custom_target(llvos ALL
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" VERBATIM)
 
 add_library(llvos_runtime STATIC
-  native/Launch.cpp native/Jit.cpp native/Runtime.cpp native/Memory.cpp native/Mpi.cpp native/RankTrace.cpp)
+  native/Launch.cpp native/Jit.cpp native/Runtime.cpp native/Control.cpp
+  native/Memory.cpp native/Mpi.cpp native/RankTrace.cpp)
 target_compile_features(llvos_runtime PRIVATE cxx_std_17)
 target_compile_options(llvos_runtime PRIVATE -Wall -Wextra)
 target_include_directories(llvos_runtime SYSTEM PRIVATE "${LLVM_INCLUDES}" "${LEAN_PREFIX}/include")
@@ -107,10 +118,23 @@ message(STATUS "LLVM ${LLVM_VERSION}, MPI ${MPI_C_VERSION}, CPU memory")
 include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  llvm_config(LLVM_BINDIR --bindir)
   add_test(NAME lean COMMAND "${LAKE}" test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
   add_test(NAME version COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/version.py" "${PROJECT_VERSION}")
+  add_test(NAME llvm_input COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/llvm_input.py" "${CMAKE_BINARY_DIR}/llvos.link"
+    "${LLVM_BINDIR}" "${host_cc}")
+  add_test(NAME llvm_worker COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/llvm_worker.py" "${MPIEXEC_EXECUTABLE}"
+    "${CMAKE_BINARY_DIR}/llvos.link" "${LLVM_BINDIR}/llvm-as")
+  set_tests_properties(llvm_worker PROPERTIES TIMEOUT 240)
+  add_library(llvos_control_probe OBJECT tests/control_probe.c)
+  target_link_libraries(llvos_control_probe PRIVATE MPI::MPI_C)
+  target_compile_options(llvos_control_probe PRIVATE -Wall -Wextra)
+  add_test(NAME control COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/control.py" "${MPIEXEC_EXECUTABLE}"
+    "${CMAKE_BINARY_DIR}/llvos.link" "${LLVM_BINDIR}/llvm-as" "$<TARGET_OBJECTS:llvos_control_probe>")
+  set_tests_properties(control PROPERTIES TIMEOUT 360)
   add_test(NAME native COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/native.py"
     --mpiexec "${MPIEXEC_EXECUTABLE}" --llvm-as "${LLVM_BINDIR}/llvm-as"
     --config "${CMAKE_BINARY_DIR}/llvos.link")

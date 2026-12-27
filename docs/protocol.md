@@ -5,6 +5,12 @@ the numeric checks when reading the embedded image. MPI supplies the world
 size at launch. Only then can LLVOS bind a concrete logical system and
 project the program to each physical rank.
 
+For [control graphs](control.md#rank-protocols), a decision also has
+an owner and a set of receiving ranks. The compiler verifies the local
+routes against those declarations, including ranks with an empty PID
+fiber. The examples below describe the data operations in a sequential
+program or on a selected path through a graph.
+
 ## Inspect a projection
 
 [protocol.llo](../examples/protocol.llo) places seven logical processes on a

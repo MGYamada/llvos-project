@@ -48,6 +48,7 @@ if [[ "$action" == install ]]; then
         mkdir /opt/llvm
         zstd -dc --long=30 "$cache/llvm-arm64.tar.zst" | tar -xf - -C /opt/llvm \
             --strip-components=1 --wildcards '*/include/llvm*' '*/lib/libLLVM*.a' \
-            '*/bin/llvm-config' '*/bin/llvm-as' '*/bin/llvm-extract' '*/bin/llvm-link'
+            '*/bin/llvm-config' '*/bin/llvm-as' '*/bin/llvm-dis' '*/bin/llc' \
+            '*/bin/llvm-extract' '*/bin/llvm-link'
     fi
 fi

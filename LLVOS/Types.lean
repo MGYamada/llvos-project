@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.IR
+public import LLVOS.SSA.Check
 
 public section
 
@@ -46,6 +47,11 @@ private def resultType (regs : Array ScalarType) (step : Calculation) : Except S
 /-- Register zero is the parameter. Each calculation adds one register
     and can only refer to the already checked part of the worker. -/
 def workerTypes (w : Worker) : Except String Unit := do
+  if let some graph := w.graph? then
+    unless w.body.isEmpty && w.result == .reg 0 && w.input == .i64 && w.output == .i64 do
+      throw "ambiguous worker graph or invalid signature"
+    discard <| SSA.validate graph
+    return
   let mut regs := #[w.input]
   for step in w.body do
     let ty ← resultType regs step

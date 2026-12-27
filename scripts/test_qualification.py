@@ -23,7 +23,7 @@ class QualificationTests(unittest.TestCase):
             common = dict(partials=1 + writes, updates=4 * (1 + writes))
             rma = Counter(get=3, put=writes, **common)
             messages = Counter(messages=3 + writes, **common)
-            for revision in (3, 4, 5, 6, 7):
+            for revision in (3, 4, 5, 6, 7, 8):
                 good, wrong = (rma, messages) if revision < 5 else (messages, rma)
                 check_short_windows(name, good, revision, None)
                 check_short_windows(name, messages, revision, "rma")

@@ -9,10 +9,13 @@ still alive when the initializing thread entered `MPI_Finalize`.
 ## Capture a successful job
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and **relink the program** for JIT callback ABI 7. Replay accepts complete
-integer captures from versions 6 and 5, the version 4 subset, and the version 3
+and **relink the program** for JIT callback ABI 8. Replay accepts complete
+integer captures from versions 7, 6 and 5, the version 4 subset, and the version 3
 subset for Flat and ring jobs. Floating fields require at least version 6.
-Floating regions and `reduce.add … on all` require version 7. The
+Floating regions and `reduce.add … on all` require at least version 7.
+[Control graphs](control.md#inspection-and-replay) require version 8.
+Use the combined check to correlate private allocations, branch choices and
+receipts with the distributed lifetimes. The
 image version determines the [Window schedule](window-traces.md) and its
 RMA resource lifetimes. Use a fresh private directory visible to the ranks.
 The files contain the full checked image and the shared-domain map.

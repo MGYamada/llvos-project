@@ -148,6 +148,14 @@ private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
   | .close id commit => return (fixed [7, id, if commit then 1 else 0], ← t.close i id commit)
   | .free id => return (fixed [8, id], t)
 
+/-- Control-flow blocks have already checked the incoming handle set and
+    commit decision. Build only the ABI payload here. The concrete path
+    recovers the complete epoch schedule at replay. -/
+def command (d : Protocol.Direct S n) (op : MemoryOp)
+    (domains : Array Nat) : Except String Command := do
+  if let .close id commit := op then return fixed [7, id, if commit then 1 else 0]
+  return (← prepare d {} 0 op domains false).1
+
 /-- The same typed plan supplies the ABI rows and the checked epoch.
     Only compact site lists and fragment descriptors are needed here. -/
 def commands (p : CheckedProgram) (d : Protocol.Direct S n) (domains : Array Nat := #[])

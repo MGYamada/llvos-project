@@ -17,7 +17,7 @@
 extern "C" {
 extern const char llvos_image[];
 extern const int llvos_shared;
-lean_object *runtime_initialize_llvos_LLVOS_Specialize(uint8_t);
+lean_object *runtime_initialize_llvos_LLVOS_Launcher(uint8_t);
 lean_object *llvos_configure(lean_object *, lean_object *, lean_object *, lean_object *);
 lean_object *llvos_specialize(lean_object *, lean_object *, uint32_t, uint32_t, uint64_t);
 }
@@ -60,7 +60,7 @@ static lean_object *option(const char *text) {
 }
 
 static std::string configure(const char *hostLimit) {
-    auto init = runtime_initialize_llvos_LLVOS_Specialize(1);
+    auto init = runtime_initialize_llvos_LLVOS_Launcher(1);
     lean_io_mark_end_initialization();
     if (lean_io_result_is_error(init)) {
         lean_io_result_show_error(init);
@@ -107,7 +107,7 @@ static bool unanimous(bool local) {
 // LLVM modules. A mismatching rank still participates in every broadcast.
 static bool sameImage(const World &world, const std::string &image, bool windows,
                       bool protocol, bool lifetime, bool hosts) {
-    constexpr Word adapterVersion = 7;
+    constexpr Word adapterVersion = 8;
     const Word flags = static_cast<Word>(llvos_shared) | (windows ? 2 : 0) |
                        (protocol ? 4 : 0) | (lifetime ? 8 : 0) | (hosts ? 16 : 0);
     const std::array<Word, 3> local = {adapterVersion, flags, image.size()};

@@ -143,15 +143,16 @@ private def linkRanks (run : Run p n) (life : Lifetime.Run p n .success) (rs : L
       · exact h.down
       · exact tail.down _ ha⟩
 
-def readFullRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO (FullRun p n) := do
-  let run ← readRun p n directory
-  let life ← Lifetime.readRun p n directory
+def withLifetime (run : Run p n) (life : Lifetime.Run p n .success) : IO (FullRun p n) := do
   let .isTrue same := decEq run.protocol.id life.id
     | throw (IO.userError "protocol and lifetime traces belong to different runs")
   let .isTrue domains := decEq run.protocol.domains life.domains
     | throw (IO.userError "protocol and lifetime traces have different domain maps")
   let links ← IO.ofExcept (linkRanks run life (List.finRange n))
   return ⟨run, life, same, domains, fun r => links.down r (List.mem_finRange r)⟩
+
+def readFullRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO (FullRun p n) := do
+  withLifetime (← readRun p n directory) (← Lifetime.readRun p n directory)
 
 def verifyFullDirectory (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO String := do
   let run ← readFullRun p n directory

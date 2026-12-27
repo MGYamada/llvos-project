@@ -70,7 +70,9 @@ Runtime::Runtime(const World &w) : world(w), memory(std::make_unique<Memory>(*th
 }
 Runtime::~Runtime() = default;
 
-void Runtime::advance(Word step) {
+void Runtime::advance(Word &step) {
+    if (flow.active) step = pc;
+    require(step != UINT64_MAX, "operation generation exhausted");
     if (world.lifetimeTrace) require(pc == step, "inconsistent callback position");
     pc = step + 1;
 }
@@ -110,6 +112,11 @@ static void spawn(Runtime *rt, Word step, Word site, Worker worker, const Word *
     guarded([&] {
         require(kind <= 2 && (!count || (members && worker)), "invalid spawn descriptor");
         rt->advance(step);
+        if (rt->flow.active) {
+            if (kind == 0) value = rt->flow.resolve(site, value);
+            if (kind == 2) value = rt->flow.lookup(value);
+            site = rt->flow.issue(site);
+        }
         auto [it, fresh] = rt->pending.try_emplace(site);
         require(fresh, "duplicate group");
         auto &group = it->second;
@@ -168,6 +175,7 @@ static void drop(Runtime *rt, Word step, Word site, Word reason) {
 
 static void release(Runtime *rt, Word site) {
     guarded([&] {
+        if (rt->flow.active) site = rt->flow.lookup(site);
         drop(rt, rt->pc++, site, 0);
     });
 }
@@ -182,6 +190,7 @@ static void exchangeEvent(const RankTrace &trace, Word type, const char *kind, A
 static void wait(Runtime *rt, Word step, Word site, Word expected, Word print, Word type) {
     guarded([&] {
         rt->advance(step);
+        if (rt->flow.active) site = rt->flow.lookup(site);
         auto &group = rt->pending.at(site);
         require(type <= f64, "invalid wait type");
         if (group.loan)
@@ -252,6 +261,10 @@ static void exchange(Runtime *rt, Word step, Word site, Word src, Word direction
         require(count <= INT_MAX / 2, "MPI request count exceeds the native limit");
         require(type <= f64 && direction <= 5 && (table || !count), "invalid exchange descriptor");
         rt->advance(step);
+        if (rt->flow.active) {
+            src = rt->flow.lookup(src);
+            site = rt->flow.issue(site);
+        }
         require(rt->pending.try_emplace(site).second, "duplicate exchange");
         auto &group = rt->pending.at(site);
         const auto &life = rt->world.lifetimeTrace;
@@ -368,6 +381,11 @@ Word fieldOp(Word x, Word y, Word type, Word op) {
 static void fieldAdd(Runtime *rt, Word step, Word dest, Word left, Word right, Word type, Word op) {
     guarded([&] {
         rt->advance(step);
+        if (rt->flow.active) {
+            left = rt->flow.lookup(left);
+            right = rt->flow.lookup(right);
+            dest = rt->flow.issue(dest);
+        }
         require(type <= f64 && (op == 0 || (type && op == 1)), "invalid field operation");
         const auto &life = rt->world.lifetimeTrace;
         if (type) life.event("fp-field", step, dest, left, right, type, op);
@@ -502,6 +520,10 @@ static void reduce(Runtime *rt, Word step, Word dest, Word src, Word root, Word 
                    const Word *table, Word stages) {
     guarded([&] {
         rt->advance(step);
+        if (rt->flow.active) {
+            src = rt->flow.lookup(src);
+            dest = rt->flow.issue(dest);
+        }
         require(root < static_cast<Word>(rt->world.size), "invalid reduction root");
         if (type == f32) return fpReduce<uint32_t>(rt, step, dest, src, root, type, table, stages);
         if (type == f64) return fpReduce<uint64_t>(rt, step, dest, src, root, type, table, stages);
@@ -530,6 +552,10 @@ static void broadcast(Runtime *rt, Word step, Word dest, Word src, Word root, Wo
                       const Word *pids, Word count) {
     guarded([&] {
         rt->advance(step);
+        if (rt->flow.active) {
+            src = rt->flow.lookup(src);
+            dest = rt->flow.issue(dest);
+        }
         require(type <= f64 && root < static_cast<Word>(rt->world.size), "invalid broadcast");
         const auto &source = *rt->fields.at(src);
         const bool owner = rt->world.rank == static_cast<int>(root);
@@ -546,6 +572,7 @@ static void broadcast(Runtime *rt, Word step, Word dest, Word src, Word root, Wo
         }
         const auto &trace = rt->world.protocolTrace;
         trace.event("broadcast", step, dest, src, root, type, value);
+        rt->flow.replica = value; // Also on ranks whose local PID set is empty.
         auto field = std::make_shared<Field>();
         for (Word i = 0; i < count; ++i) field->emplace_hint(field->end(), pids[i], value);
         require(field->size() == count, "duplicate broadcast PID");
@@ -559,13 +586,78 @@ static void broadcast(Runtime *rt, Word step, Word dest, Word src, Word root, Wo
 static void memoryOp(Runtime *rt, Word step, const Word *args, Word size, Worker worker, RangeWorker range) {
     guarded([&] {
         rt->advance(step);
+        std::vector<Word> resolved;
+        if (rt->flow.active) {
+            require(args && size >= 2, "empty control descriptor");
+            resolved.assign(args, args + size);
+            rt->flow.translate(resolved);
+            args = resolved.data();
+        }
         if (args && size >= 2) rt->world.protocolTrace.event("memory", step, args[1], args[0]);
         rt->memory->execute(step, args, size, worker, range);
     });
 }
 
+// The layout is shared with Control.Specialize. Dynamic resource numbers
+// are never reused, even when the JIT executes the same static call again.
+static Word control(Runtime *rt, Word op, Word id, Word value, const Word *data, Word count) {
+    return guarded([&]() -> Word {
+        auto &f = rt->flow;
+        const auto &trace = rt->world.protocolTrace;
+        switch (op) {
+        case 0:
+            if (!f.active) {
+                require(id == 0, "control did not start at entry");
+                f.sites.assign(value, UINT64_MAX);
+                f.active = true;
+            }
+            trace.event("flow-block", rt->pc, id);
+            break;
+        case 1: {
+            trace.event("flow-edge", rt->pc, id, value);
+            if (!count) break;
+            require(data && data[0] < count && (count - data[0] - 1) % 2 == 0, "invalid phi descriptor");
+            for (Word i = 1; i <= data[0]; ++i) release(rt, data[i]);
+            std::vector<Word> inputs;
+            for (Word i = data[0] + 1; i < count; i += 2) inputs.push_back(f.lookup(data[i]));
+            for (Word i = data[0] + 1, j = 0; i < count; i += 2) f.sites.at(data[i+1]) = inputs[j++];
+            break;
+        }
+        case 2:
+            trace.event("flow-ret", rt->pc, id);
+            break;
+        case 3: {
+            const Word site = f.lookup(id);
+            const Word x = value == UINT64_MAX ? f.replica : rt->fields.at(site)->at(value);
+            trace.event("flow-read", rt->pc, site, value, x);
+            return x;
+        }
+        case 4: {
+            const Word site = f.lookup(id);
+            printField(rt, site, value);
+            trace.event("flow-print", rt->pc, site);
+            break;
+        }
+        case 5: case 6:
+            return f.choose(rt->world, rt->pc, op == 5, id, value, data, count);
+        case 7:
+            require(f.argumentSite == UINT64_MAX && id < f.sites.size(), "invalid argument site");
+            f.argumentSite = id;
+            f.argument = value;
+            trace.event("flow-argument", rt->pc, id, value);
+            break;
+        case 8: case 9: case 10: case 11:
+            return f.scratch(rt->world, rt->pc, op, id, count, value);
+        default: throw std::runtime_error("invalid control operation");
+        }
+        return 0;
+    });
+}
+
 void Runtime::execute(Entry entry) {
-    entry(this, spawn, wait, exchange, reduce, show, release, memoryOp, fieldAdd, broadcast);
+    entry(this, spawn, wait, exchange, reduce, show, release, memoryOp, fieldAdd, broadcast, control);
+    require(flow.argumentSite == UINT64_MAX, "argument never consumed");
+    require(flow.buffers.empty(), "rank-private allocation still live");
     const auto &life = world.lifetimeTrace;
     life.event("drain", 0, 0, pending.size(), memory->taskCount(), memory->windowCount(),
                memory->arenaCount(), fields.size());
