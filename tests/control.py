@@ -348,6 +348,50 @@ done:
     print("Exchange readers, stencil-pair phis, returned loans and window phis passed", flush=True)
 
 
+def region_swap(c):
+    source = """define llo @boot() {
+entry:
+  %a = alloc i64 8 across all
+  %b = alloc i64 8 across all
+  br label %l
+l:
+  %x = phi region [ %a, %entry ], [ %y, %l ]
+  %y = phi region [ %b, %entry ], [ %x, %l ]
+  %i = phi i64 [ 0, %entry ], [ %i1, %l ]
+  %j = launch @identity(i64 neighbors %x) write %y
+  wait %j
+  %i1 = add i64 %i, 1
+  %c = icmp ult i64 %i1, 4
+  br i1 %c, label %l, label %d
+d:
+  release %x
+  release %y
+  ret void
+}
+"""
+    seeded = source.replace("  br label %l", "  %seed = launch @identity(i64 %index) write %a\n"
+                           "  wait %seed\n  br label %l").replace("  release %x", """  %w = borrow.window read %y on 0
+  %s = window.sum i64 %w
+  close %w
+  print i64 %s
+  release %x""")
+    for steps in (3, 4):
+        image = c.build(f"swap-{steps}", seeded.replace("%i1, 4", f"%i1, {steps}"))
+        xs = list(range(8))
+        for _ in range(steps):
+            padded = [0, *xs, 0]
+            xs = [padded[i] + padded[i+2] for i in range(8)]
+        for ranks in (1, 3):
+            out, _, _ = c.launch(image, ranks)
+            check(values(out) == [sum(xs)], out)
+    bad(c, source.replace("[ %x, %l ]", "[ %y, %l ]"), "duplicate linear phi input")
+    no_task = source.replace("  %j = launch @identity(i64 neighbors %x) write %y\n  wait %j\n", "")
+    for allocation in ["alloc i64 9", "alloc.shared i64 8", "alloc f64 8"]:
+        bad(c, no_task.replace("%b = alloc i64 8", "%b = " + allocation), "invariant")
+    borrow = no_task.replace("  br label %l", "  %w = borrow.window read %a on 0\n  br label %l")
+    bad(c, borrow.replace("  release %x", "  close %w\n  release %x"), "loan")
+
+
 def launch_locations(c):
     source = """define llo @boot() {
 entry:
@@ -616,6 +660,7 @@ def main(launcher, config, assembler, probe):
         c = Campaign(Path(d), launcher, config)
         entry_blocks(c)
         launch_locations(c)
+        region_swap(c)
         loans(c, assembler)
         switches(c, assembler)
         fields(c)

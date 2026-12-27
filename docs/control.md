@@ -177,7 +177,11 @@ membership, allocation, range, access mode and associated loans are
 required where applicable. An exchange can move together with its
 borrowed field. A stencil's input read travels with its output task.
 A deferred contribution remains charged to its open accumulation group.
-Two distinct allocations of equal length are different owners.
+A group of `phi region` instructions may permute whole allocations with
+the same length, element type and storage kind. Each allocation must
+occur once and have no outstanding loans. The edge transfers the handles
+simultaneously, so a pair of buffers can swap roles without copying data.
+A slice must retain its original allocation.
 
 Only ordinary values may pass through scalar `select` and arithmetic.
 LLO handles cannot escape through an LLVM pointer, memory store or

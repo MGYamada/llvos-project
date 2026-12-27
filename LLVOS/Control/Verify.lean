@@ -67,6 +67,7 @@ private def transfer (syn : Syntax) (idx : SSA.Index) (pred dest : Nat)
   let mut result : Context := { world := ctx.world, next := (expected.map (·.next)).getD ctx.next }
   let mut moves := #[]
   let mut drops := #[]
+  let mut swapped : List (String × String) := []
   for (src, _, b) in ctx.env.table.toList do
     if !alive b then continue
     let name := key src
@@ -90,6 +91,24 @@ private def transfer (syn : Syntax) (idx : SSA.Index) (pred dest : Nat)
       if let some target := expected then
         if ty != target.typeOf id then throw <| mismatch label name
       if ty.isFloat then result := { result with types := result.types.insert id ty }
+    if let .view view := b then
+      if let some (.view target) := prev then
+        if view.region != target.region then
+          unless syn.transfers[dest]!.any (fun p => p.kind == "region" && p.dst == name) &&
+              view.first == 0 && view.count == view.total &&
+              {view with region := target.region} == target do
+            throw <| mismatch label name
+          if ctx.env.table.toList.any (fun p => p.2.2.loan.any (·.view.region == view.region)) then
+            throw <| diagnostic .resourceState s!"region {src} still has a loan at {label}" [src]
+          -- The runtime swaps the handles. For the ownership proof match
+          -- each physical allocation to its unchanged owner in the header.
+          let some header := expected | throw <| mismatch label name
+          let some (physical, _, _) := header.env.table.toList.find? (fun p => p.2.2 == b) |
+            throw <| mismatch label name
+          swapped := (src, physical) :: swapped
+          moves := moves.push (view.region, target.region)
+          result := result.set name (.view target)
+          continue
     let v := relocate b id key
     if expected.isSome && prev != some v then throw <| mismatch label name
     result := result.set name v
@@ -97,10 +116,12 @@ private def transfer (syn : Syntax) (idx : SSA.Index) (pred dest : Nat)
     for (name, _) in target.env.table.toList do
       unless (result.env.lookup name).isSome do throw <| mismatch label name
     unless target.world == result.world do throw <| mismatch label "pending operations"
-  let reversed := names.map Prod.swap
+  let owners := swapped ++ names.filter (fun pair => (swapped.lookup pair.1).isNone)
+  let ownerKey := fun name => (owners.lookup name).getD name
+  let reversed := owners.map Prod.swap
   let undo := fun name => (reversed.lookup name).getD name
   let target := expected.getD result
-  unless Names.check ctx target key undo && Names.check target ctx undo key do
+  unless Names.check ctx target ownerKey undo && Names.check target ctx undo ownerKey do
     throw <| mismatch label "owner or loan"
   return (result, ⟨dest, moves, drops⟩)
 

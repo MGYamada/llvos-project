@@ -61,7 +61,14 @@ def Edge.validate (e : Edge) (types : Array ScalarType) (entry : Entry) : Except
     throw "missing field at end of scope"
   for (src, dst) in e.moves do
     let some s := entry.slots.lookup src | throw "missing linear phi input"
-    unless movable s && src < types.size && types[src]? == types[dst]? do
+    if s matches .region .. then
+      -- Region moves are a permutation of existing, equally shaped
+      -- allocations. Destination uniqueness is checked by transfer.
+      unless entry.slots.lookup dst == some s do throw "region phi changes extent or storage kind"
+      if entry.slots.any (fun p => p.2.loan.any (·.view.region == src)) then
+        throw "region phi moves a borrowed allocation"
+    else unless movable s do throw "invalid linear phi transfer"
+    unless src < types.size && types[src]? == types[dst]? do
       throw "invalid linear phi transfer or element type"
   for (id, s) in entry.slots do
     if s matches .inputRead .. then
