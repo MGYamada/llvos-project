@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare FP reference, LLVM/MPI and replay against fixed IEEE 754 bit patterns."""
 
+import json
 from pathlib import Path
 import re
 import struct
@@ -111,10 +112,21 @@ def check_fields(capture, n, owners, fields):
 
 
 def dots(c):
-    image = c.build("dots", (ROOT / "examples/floating.llo").read_text())
+    example = ROOT / "examples/floating.llo"
+    image = c.build("dots", example.read_text())
     fields = [(0, "f", [1, 2, 3, 4]), (1, "f", [2, 3, 4, 5]), (2, "f", [5, 2, 3, 4]),
               (3, "f", [2, 6, 12, 20]), (4, "d", [2, 6, 12, 20]),
               (6, "f", [5, 4, 9, 16]), (7, "d", [5, 4, 9, 16])]
+    # Replay actual ABI 6 records before testing the current writer.
+    previous = ROOT / "tests/fixtures/v0.1.1"
+    embedded = (previous / "rank-0.llvproto").read_text().splitlines()[2]
+    check(json.loads(embedded)["version"] == 6, "expected a v0.1.1 capture")
+    report, _ = run([c.compiler, "--check-traces", example, 2, previous, "--lifetime"],
+                    env=c.settings())
+    check("verified both protocols and lifetimes on 2 ranks" in report, report)
+    check_fields(previous, 2, [0, 1, 0, 1], fields)
+    check(events(previous, 0, "root") == [(5, 0, 0x4044000000000000),
+                                         (8, 0, 0x4041000000000000)], "v0.1.1 sums")
     for n in (1, 2, 3, 4):
         out, _, capture = c.launch(image, n)
         check(rows(out) == {(0, 0): [(5, "f0x4044000000000000"), (8, "f0x4041000000000000")]}, out)

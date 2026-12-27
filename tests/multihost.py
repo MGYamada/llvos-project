@@ -26,9 +26,10 @@ BUILD = PROJECT / "build/native"
 LAYOUTS = [(1,), (2,), (1, 1), (2, 1)]
 TRACES = ("WINDOW", "PROTOCOL", "LIFETIME", "HOST")
 PROBES = {"window": "mpi", "protocol": "protocol", "lifetime": "lifetime", "fp": "protocol"}
-SUITE = 3
+SUITE = 4
 POLICIES = {
     "moved": {"LLVOS_PLACEMENT": "2,2,0,2,2", "LLVOS_HOST_LIMIT_BYTES": "40"},
+    "decision": {"LLVOS_PLACEMENT": "3,0,2,3,0"},
     "parity": {"LLVOS_PLACEMENT": ",".join(map(str, protocol_profile.floating_ranks(3)))},
     "fallback": {"LLVOS_WINDOW_DISABLE": "rma"},
     **{f"limit{n}": {"LLVOS_HOST_LIMIT_BYTES": str(n)} for n in (79, 80, 111, 112)},
@@ -119,6 +120,10 @@ def measure(directory, placement, shared, veto):
                 totals[{"1": "fp_send32", "2": "fp_send64"}[args[6]]] += 1
             if op == "fp-add":
                 totals["fp_add"] += 1
+            if op in ("flow-receive", "flow-confirm") and hosts[int(args[1])] != hosts[r]:
+                totals[op] += 1
+            if op == "flow-sync":
+                totals[op] += 1
             if op in ("reduce", "root"):
                 totals[op] += 1
         for row in lines(directory, r, "llvtrace")[3:-1]:
@@ -148,6 +153,27 @@ def measure(directory, placement, shared, veto):
     check(totals["finalized"] == n and totals["jit-free"] == sum(v[0] for v in votes), totals)
     check(totals["comm-free"] == (n if shared else 0), totals)
     return dict(hosts=hosts, domains=domains, mpi=versions.pop(), votes=votes, counts=dict(totals))
+
+
+def check_decisions(name, capture, out):
+    """Check the participants and generations independently of the Lean replay."""
+    if name == "decision":
+        bits = [1, 1, 0]
+        participants = (0, 1, 2, 3)
+        check(rows(out) == {(3, 0): [(5, 20)]}, out)
+        roots = [int(s.split()[-1]) for s in lines(capture, 3, "llvproto")[3:-1]
+                 if s.startswith("root ")]
+        check(roots == [5, 10, 20], roots)
+    else:
+        bits = [1]
+        participants = (0, 3)
+        check(rows(out) == {(r, r): [(0, r)] for r in range(3)}, out)
+    for r in range(4):
+        events = lines(capture, r, "llvproto")[3:-1]
+        sync = [tuple(map(int, s.split()[3:])) for s in events if s.startswith("flow-sync ")]
+        check(sync == (list(enumerate(bits)) if r in participants else []), (r, sync))
+        if name == "decision" and r == 1:
+            check(not any(s.startswith("published ") for s in events), "rank 1 should have no PID")
 
 
 def check_short_windows(name, counts, revision, disabled):
@@ -224,7 +250,7 @@ class Campaign:
             self.out = args.replay.resolve()
             self.report = json.loads((self.out / "report.json").read_text())
             check(self.report.get("complete"), "incomplete campaign")
-            check(self.report.get("suite", 1) in (1, 2, SUITE), "unknown VM suite")
+            check(self.report.get("suite", 1) in (1, 2, 3, SUITE), "unknown VM suite")
             self.guests = [Guest(**g) for g in self.report["guests"]]
             self.limit = self.report["timeout_seconds"]
             self.checked = 0
@@ -416,6 +442,15 @@ class Campaign:
             if name == "floating":
                 check(rows(out) == {(0, 0): [(5, "f0x4044000000000000"),
                                              (8, "f0x4041000000000000")]}, out)
+            if name in ("decision", "subgroup"):
+                check_decisions(name, capture, out)
+            if name == "feedback":
+                check(rows(out) == {(0, 0): [(9, 212)]}, out)
+            if name == "jacobi-f64":
+                check(rows(out) == {(0, 0): [(6, "f0x4021000000000000")]}, out)
+            if name == "llvm-worker":
+                check(rows(out) == {(0, 0): [(0, 0), (4, 20)], (1, 1): [(0, 1)],
+                                    (2, 2): [(0, 3)]}, out)
             if name == "placed":
                 expected = {(rank, pid): [(9, rank)] for pid, rank in enumerate([2, 2, 0, 2, 2])}
                 expected[2, 0].insert(0, (5, 10))
@@ -453,6 +488,15 @@ class Campaign:
                 check(c["mapped_load"] and c["mapped_store"], c)
         if name == "memory" and sum(slots) == 3:
             check(c["empty_arenas"] == 1, c)
+        if name in ("decision", "subgroup"):
+            # Ranks 0 and 1 are on the first kernel. Rank 3 decides on the second.
+            receipts, syncs = (6, 12) if name == "decision" else (1, 2)
+            check(c["flow-receive"] == c["flow-confirm"] == receipts, c)
+            check(c["flow-sync"] == syncs, c)
+        if name == "llvm-worker":
+            check(c["messages"] == 1, c)
+        if name == "feedback":
+            check(c["root"] == 2 and c["reduce"] == 4, c)
         if name in ("cotangent", "reversed", "shared-add"):
             check(c["partials"] and c["updates"] == 8, c)
         if name in ("protocol", "multihost", "ring"):
@@ -533,6 +577,12 @@ class Campaign:
             for slots in ((1, 1), (2, 1)):
                 add("floating", slots)
                 add("fp-pairs", slots, "fp", policy="parity" if slots == (2, 1) else None)
+        if suite >= 4:
+            add("decision", (2, 2), policy="decision")
+            add("subgroup", (2, 2))
+            add("feedback", (1, 1))
+            add("jacobi-f64", (1, 1))
+            add("llvm-worker", (2, 1))
         return jobs
 
     def run(self):

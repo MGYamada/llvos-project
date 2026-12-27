@@ -1,19 +1,20 @@
 # LLVOS
 
 LLVOS is an experimental Lean, LLVM and MPI runtime for distributed memory.
-The long-term goal is to pool the memory of many GPUs. **The current runtime runs on
+The long-term goal is to pool the memory of many GPUs. **v0.1.2 runs on
 CPUs.** A program owns logical regions and lends ranges to tasks and windows.
 FinSystem places the logical processes and shards on the MPI ranks available
 at launch.
 
-The [v0.1.1 release notes](docs/v0.1.1-release-notes.md) cover floating-point
-workers, deterministic distributed sums, bulk stencils and source diagnostics.
-The development branch adds [LLVM input and runtime control](docs/control.md),
+The [v0.1.2 release notes](docs/v0.1.2-release-notes.md) introduce
+[LLVM input and runtime control](docs/control.md), linear resources across
+branches and loops, [rank protocols](docs/control.md#rank-protocols),
 [replicated sums](docs/llo.md#floating-point-reduction-order) and
-[floating-point stencils](examples/jacobi-f64.llo). **Rebuild the runtime
-and relink distributed programs** for image and adapter ABI 8. Offline
-replay still accepts matching ABI 7 and earlier captures. Use the exact
-Git revision when comparing test results.
+[floating-point stencils](examples/jacobi-f64.llo).
+**Rebuild the compiler and runtime together and relink distributed
+programs.** The image and adapter ABI changed from 6 in
+[v0.1.1](docs/v0.1.1-release-notes.md) to 8. Offline replay still accepts
+matching older captures. Use the exact Git revision when comparing test results.
 
 Plain LLVM IR can use either `.ll` or `.llo`. LLVOS checks it with LLVM
 23.1.7 and can link a host executable using the module's own `@main`.

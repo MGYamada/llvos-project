@@ -60,9 +60,11 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   [Life](../tests/life.py), [shard operations](../tests/shard_ops.py) and
   [Jacobi halos](../tests/stencil.py). The [same check](../scripts/check_ctest.py)
   reads host and guest CTest XML and rejects missing, duplicate, failed
-  or skipped tests. The native suite replays the [frozen v0.1.0 capture](../tests/fixtures/v0.1.0/)
-  with all three trace families. A [second frozen capture](../tests/fixtures/abi7/)
-  checks offline replay of ABI 7 and rejection at startup. The
+  or skipped tests. The native suite replays the [v0.1.0 capture](../tests/fixtures/v0.1.0/)
+  with all three trace families. The floating-point suite replays the
+  [v0.1.1 capture](../tests/fixtures/v0.1.1/) and checks intermediate
+  fields and both binary64 sums. The [ABI 7 capture](../tests/fixtures/abi7/)
+  tests offline replay and rejection at startup. The
   [choice probe](../tests/control_probe.c) holds back one receipt until
   both uninvolved ranks have reached finalization.
   [Synthetic tests](../scripts/test_qualification.py)
@@ -102,7 +104,9 @@ without downloading Mathlib.
 ## Private VM qualification
 
 Use a trusted Apple Silicon Mac with the [two-guest prerequisites](multihost.md#build-and-replay)
-and a running Apple container service. From a fresh clone, run
+and a running Apple container service. Suite 4 also uses LLVM 23.1.7 on
+the Mac to check and replay the imported worker. Set `LLVM_CONFIG` if
+the [reader](control.md#ordinary-modules) cannot find it. From a fresh clone, run
 `bash scripts/ci.sh vm`. The job runs the Linux tests, captures cross-host
 MPI executions and replays them offline. The printed run name contains
 the full revision and a timestamp or workflow run ID and attempt.
@@ -134,6 +138,7 @@ a trusted **private** mirror on `main`. Use a dedicated `llvos-vm` runner and
 restrict access to the `vm-qualification` environment. Keep self-hosted
 runners off the public repository, following
 [GitHub's runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
-For [v0.1.1](v0.1.1-release-notes.md#release-checks), require successful
-single-host jobs and a fresh [suite 3 campaign](multihost.md#candidate-campaign)
-on the same revision. Earlier captures remain useful for replay testing.
+For [v0.1.2](v0.1.2-release-notes.md#upgrade-and-verification), require
+successful single-host jobs and a fresh [82-job suite 4 campaign](multihost.md#candidate-campaign)
+on the same final `main` revision. Earlier captures remain useful for
+replay testing.

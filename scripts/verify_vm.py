@@ -85,8 +85,8 @@ def verify(root, name):
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", *inputs]).decode()
     files = compare_archive(setup / "project.tar.gz", {p: Path(p) for p in tracked.split("\0") if p})
     report = json.loads((campaign / "report.json").read_text())
-    require(report["complete"] and report.get("suite") == 3 and len(report["jobs"]) == 77,
-            "Expected all 77 jobs from VM suite 3")
+    require(report["complete"] and report.get("suite") == 4 and len(report["jobs"]) == 82,
+            "Expected all 82 jobs from VM suite 4")
     with tarfile.open(setup / "mpi.tar.gz") as bundle:
         for path in ("lib/libmpi.so.12", "bin/hydra_pmi_proxy"):
             require(digest(bundle.extractfile(path).read()) == report[path], f"Wrong {path}")
@@ -100,7 +100,8 @@ def verify(root, name):
     summary = summarize(report)
     versions = {job["mpi"] for job in report["jobs"] if not job["plain"]}
     require(len(versions) == 1, "Expected one MPI implementation across all traced jobs")
-    summary.update(revision=revision, ctest=suites, project_files=files, capture_files=entries,
+    summary.update(revision=revision, suite=report["suite"], ctest=suites,
+                   project_files=files, capture_files=entries,
                    capture_sha256=sha, mpi=versions.pop(),
                    mpi_sha256=report["lib/libmpi.so.12"], proxy_sha256=report["bin/hydra_pmi_proxy"],
                    llvos=report["llvos"], lean=report["lean"], llvm=report["llvm"],

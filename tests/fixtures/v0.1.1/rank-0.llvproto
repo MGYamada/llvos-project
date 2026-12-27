@@ -1,0 +1,62 @@
+LLVOS_PROTOCOL_TRACE 1 2 0 1798381548556573
+[]
+{"program":{"layout":{"ring":{"count":{"fixed":{"n":4}}}},"ops":[{"spawn":{"arg":"pid","target":"all","ticket":0,"worker":3}},{"spawn":{"arg":"pid","target":"all","ticket":1,"worker":4}},{"wait":{"dest":0,"target":"all","ticket":0}},{"wait":{"dest":1,"target":"all","ticket":1}},{"exchange":{"dir":"next","src":1,"ticket":2}},{"fpField":{"dest":3,"left":0,"op":"mul","right":1,"ty":"f32"}},{"spawn":{"arg":{"field":{"id":3}},"target":"all","ticket":4,"worker":5}},{"wait":{"dest":4,"target":"all","ticket":4}},{"fpReduce":{"dest":5,"src":4,"ty":"f64"}},{"print":{"field":5}},{"wait":{"dest":2,"target":"all","ticket":2}},{"fpField":{"dest":6,"left":0,"op":"mul","right":2,"ty":"f32"}},{"spawn":{"arg":{"field":{"id":6}},"target":"all","ticket":7,"worker":5}},{"wait":{"dest":7,"target":"all","ticket":7}},{"fpReduce":{"dest":8,"src":7,"ty":"f64"}},{"print":{"field":8}}],"workers":[{"body":[],"result":{"reg":{"id":0}}},{"body":[{"lhs":{"reg":{"id":0}},"op":"mul","rhs":{"reg":{"id":0}}}],"result":{"reg":{"id":1}}},{"body":[],"result":{"reg":{"id":0}}},{"body":[{"arg":{"reg":{"id":0}},"dst":"f32","src":"i64"},{"fp":"add","lhs":{"reg":{"id":1}},"rhs":{"lit":{"value":"1065353216"}},"ty":"f32"}],"input":"i64","output":"f32","result":{"reg":{"id":2}}},{"body":[{"arg":{"reg":{"id":0}},"dst":"f32","src":"i64"},{"fp":"add","lhs":{"reg":{"id":1}},"rhs":{"lit":{"value":"1073741824"}},"ty":"f32"}],"input":"i64","output":"f32","result":{"reg":{"id":2}}},{"body":[{"arg":{"reg":{"id":0}},"dst":"f64","src":"f32"}],"input":"f32","output":"f64","result":{"reg":{"id":1}}}]},"version":6}
+wait 2 0 4 0
+join 2 0 4 0 2 4
+published 2 0 0 1065353216
+published 2 0 2 1077936128
+wait 3 1 4 0
+join 3 1 4 0 2 4
+published 3 1 0 1073741824
+published 3 1 2 1082130432
+exchange 4 2 1 0 2 1
+irecv 4 2 1 0 1 2 1 0 1 1
+irecv 4 2 1 0 3 0 1 0 1 1
+isend 4 2 1 0 0 1 1 0 1 1073741824 1
+isend 4 2 1 0 2 3 1 0 1 1082130432 1
+published 5 3 0 1073741824
+published 5 3 2 1094713344
+wait 7 4 4 0
+join 7 4 4 0 2 4
+published 7 4 0 4611686018427387904
+published 7 4 2 4622945017495814144
+fp-term 8 5 4 0 4611686018427387904
+fp-term 8 5 4 2 4622945017495814144
+fp-stage 8 5 4 2 1 2 0 0
+fp-irecv 8 5 1 0 1 1 4 1 2 0
+fp-irecv 8 5 1 2 3 1 4 1 2 1
+fp-completed 8 5 1 2
+fp-received 8 5 1 0 1 1 4 1 2 0 4618441417868443648
+fp-received 8 5 1 2 3 1 4 1 2 1 4626322717216342016
+fp-add 8 5 1 0 1 4611686018427387904 4618441417868443648 4620693217682128896
+fp-add 8 5 1 2 3 4622945017495814144 4626322717216342016 4629700416936869888
+fp-stage 8 5 4 2 2 0 0 1
+fp-add 8 5 2 0 2 4620693217682128896 4629700416936869888 4630826316843712512
+root 8 5 0 4630826316843712512
+wait 10 2 4 0
+completed 10 2 4 4
+received 10 2 1 0 1 2 1 0 1 1077936128 4 1
+received 10 2 1 0 3 0 1 0 1 1084227584 4 1
+join 10 2 4 0 2 4
+published 10 2 0 1084227584
+published 10 2 2 1077936128
+published 11 6 0 1084227584
+published 11 6 2 1091567616
+wait 13 7 4 0
+join 13 7 4 0 2 4
+published 13 7 0 4617315517961601024
+published 13 7 2 4621256167635550208
+fp-term 14 8 7 0 4617315517961601024
+fp-term 14 8 7 2 4621256167635550208
+fp-stage 14 8 7 2 1 2 0 0
+fp-irecv 14 8 1 0 1 1 4 1 2 0
+fp-irecv 14 8 1 2 3 1 4 1 2 1
+fp-completed 14 8 1 2
+fp-received 14 8 1 0 1 1 4 1 2 0 4616189618054758400
+fp-received 14 8 1 2 3 1 4 1 2 1 4625196817309499392
+fp-add 14 8 1 0 1 4617315517961601024 4616189618054758400 4621256167635550208
+fp-add 14 8 1 2 3 4621256167635550208 4625196817309499392 4627730092099895296
+fp-stage 14 8 7 2 2 0 0 1
+fp-add 14 8 2 0 2 4621256167635550208 4627730092099895296 4629981891913580544
+root 14 8 0 4629981891913580544
+end

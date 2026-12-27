@@ -1,0 +1,86 @@
+LLVOS_LIFETIME_TRACE 1 2 1 1798381548556573
+[]
+{"program":{"layout":{"ring":{"count":{"fixed":{"n":4}}}},"ops":[{"spawn":{"arg":"pid","target":"all","ticket":0,"worker":3}},{"spawn":{"arg":"pid","target":"all","ticket":1,"worker":4}},{"wait":{"dest":0,"target":"all","ticket":0}},{"wait":{"dest":1,"target":"all","ticket":1}},{"exchange":{"dir":"next","src":1,"ticket":2}},{"fpField":{"dest":3,"left":0,"op":"mul","right":1,"ty":"f32"}},{"spawn":{"arg":{"field":{"id":3}},"target":"all","ticket":4,"worker":5}},{"wait":{"dest":4,"target":"all","ticket":4}},{"fpReduce":{"dest":5,"src":4,"ty":"f64"}},{"print":{"field":5}},{"wait":{"dest":2,"target":"all","ticket":2}},{"fpField":{"dest":6,"left":0,"op":"mul","right":2,"ty":"f32"}},{"spawn":{"arg":{"field":{"id":6}},"target":"all","ticket":7,"worker":5}},{"wait":{"dest":7,"target":"all","ticket":7}},{"fpReduce":{"dest":8,"src":7,"ty":"f64"}},{"print":{"field":8}}],"workers":[{"body":[],"result":{"reg":{"id":0}}},{"body":[{"lhs":{"reg":{"id":0}},"op":"mul","rhs":{"reg":{"id":0}}}],"result":{"reg":{"id":1}}},{"body":[],"result":{"reg":{"id":0}}},{"body":[{"arg":{"reg":{"id":0}},"dst":"f32","src":"i64"},{"fp":"add","lhs":{"reg":{"id":1}},"rhs":{"lit":{"value":"1065353216"}},"ty":"f32"}],"input":"i64","output":"f32","result":{"reg":{"id":2}}},{"body":[{"arg":{"reg":{"id":0}},"dst":"f32","src":"i64"},{"fp":"add","lhs":{"reg":{"id":1}},"rhs":{"lit":{"value":"1073741824"}},"ty":"f32"}],"input":"i64","output":"f32","result":{"reg":{"id":2}}},{"body":[{"arg":{"reg":{"id":0}},"dst":"f64","src":"f32"}],"input":"f32","output":"f64","result":{"reg":{"id":1}}}]},"version":6}
+init 0 0 5 0 1 1 1
+jit-open 0 0
+ready 0 0 1 1
+workers 0 0 2
+group 0 0
+job 0 0 1
+job 0 0 3
+group 1 1
+job 1 1 1
+job 1 1 3
+waiting 2 0
+job-done 2 0 1
+job-done 2 0 3
+field 2 0 2
+waited 2 0
+waiting 3 1
+job-done 3 1 1
+job-done 3 1 3
+field 3 1 2
+waited 3 1
+read-loan 4 2 1 1
+request 4 2 0 0 0
+request 4 2 1 0 0
+request 4 2 2 1 0
+request 4 2 3 1 0
+fp-field 5 3 0 1 1 1
+field 5 3 2
+group 6 4
+job 6 4 1
+job 6 4 3
+waiting 7 4
+job-done 7 4 1
+job-done 7 4 3
+field 7 4 2
+waited 7 4
+fp-begin 8 5 4 2
+fp-stage 8 5 1 0 2
+fp-request 8 5 1 0 1 0
+fp-request 8 5 1 1 1 0
+fp-retired 8 5 1 2 2
+fp-end 8 5 1
+fp-stage 8 5 2 0 0
+fp-end 8 5 2
+field 8 5 0
+waiting 10 2
+retired 10 2 4 1 4
+field 10 2 2
+read-return 10 2 1 0
+waited 10 2
+fp-field 11 6 0 2 1 1
+field 11 6 2
+group 12 7
+job 12 7 1
+job 12 7 3
+waiting 13 7
+job-done 13 7 1
+job-done 13 7 3
+field 13 7 2
+waited 13 7
+fp-begin 14 8 7 2
+fp-stage 14 8 1 0 2
+fp-request 14 8 1 0 1 0
+fp-request 14 8 1 1 1 0
+fp-retired 14 8 1 2 2
+fp-end 14 8 1
+fp-stage 14 8 2 0 0
+fp-end 14 8 2
+field 14 8 0
+drain 0 0 0 0 0 0 9
+drop 16 0 2
+drop 16 1 2
+drop 16 2 2
+drop 16 3 2
+drop 16 4 2
+drop 16 5 2
+drop 16 6 2
+drop 16 7 2
+drop 16 8 2
+joined 0 0 2 0
+finalize 0 0 1 1 1
+finalized 0 0 1
+jit-free 0 0
+end
