@@ -49,6 +49,23 @@ def values(output):
 
 
 def entry_blocks(c):
+    negative_zero = """define llo @boot() {
+entry:
+  %flag = icmp eq i8 -0, 0
+  br i1 %flag, label %yes, label %no
+yes:
+  %a = spawn @identity(i64 1) on all
+  %x = wait %a
+  print i64 %x
+  ret void
+no:
+  ret void
+}
+"""
+    out, _, _ = c.launch(c.build("negative-zero", negative_zero), 2)
+    check(values(out) == [1, 1], out)
+    bad(c, negative_zero.replace("-0", "-129"), "exceeds")
+
     fixture = ROOT / "tests/fixtures/abi8-control"
     source = (fixture / "replica.llo").read_text()
     image = c.build("replica", source)

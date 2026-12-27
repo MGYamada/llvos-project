@@ -81,7 +81,7 @@ def literal (bits : Nat) (s : String) : Except Diagnostic UInt64 := do
   let neg := s.startsWith "-"
   let n ← Parser.number (if neg then (s.drop 1).toString else s)
     (if neg then 2^(bits-1) else 2^bits-1)
-  return if neg then (2^bits - n).toUInt64 else n.toUInt64
+  return if neg && n != 0 then (2^bits - n).toUInt64 else n.toUInt64
 
 def lookup (names : Names) (s : String) : Except Diagnostic Nat := do
   let some id := names[s]? | throw <| diagnostic .invalidReference s!"undefined value or label {s}" [s]

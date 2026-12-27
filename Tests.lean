@@ -1195,6 +1195,14 @@ private def testBootEntry : IO Unit := do
   IO.println "Implicit and explicit boot entry, replica lifetime and image compatibility passed"
 
 private def testControl : IO Unit := do
+  for width in [1:65] do
+    let parse := fun s => (SSA.Text.literal width s).mapError (·.reason)
+    ensure ((← IO.ofExcept (parse "-0")) == 0 && (← IO.ofExcept (parse "-00")) == 0)
+      s!"negative zero at i{width}"
+    let half := 2^(width-1)
+    ensure ((← IO.ofExcept (parse s!"-{half}")) == half.toUInt64) s!"signed minimum at i{width}"
+    rejects (parse s!"-{half + 1}") "exceeds"
+    rejects (parse (toString (2*half))) "exceeds"
   let p ← parseControl (← IO.FS.readFile "examples/control-loop.llo")
   rejects (Control.Reference.run p 3 1) "instruction limit"
   let alter := fun (i : Nat) (f : Control.Block → Control.Block) =>
