@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -106,7 +107,7 @@ static bool unanimous(bool local) {
 // LLVM modules. A mismatching rank still participates in every broadcast.
 static bool sameImage(const World &world, const std::string &image, bool windows,
                       bool protocol, bool lifetime, bool hosts) {
-    constexpr Word adapterVersion = 4;
+    constexpr Word adapterVersion = 5;
     const Word flags = static_cast<Word>(llvos_shared) | (windows ? 2 : 0) |
                        (protocol ? 4 : 0) | (lifetime ? 8 : 0) | (hosts ? 16 : 0);
     const std::array<Word, 3> local = {adapterVersion, flags, image.size()};
@@ -263,6 +264,8 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner) {
 } // namespace llvos
 
 int main(int argc, char **argv) {
+    // MPI may reuse descriptor 1 during initialization if the caller closed it.
+    const bool stdoutOpen = fcntl(STDOUT_FILENO, F_GETFD) >= 0;
     int provided;
     const auto owner = std::this_thread::get_id();
     if (MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided) != MPI_SUCCESS) return 1;
@@ -270,6 +273,7 @@ int main(int argc, char **argv) {
     // worker threads die before shutdown. JIT code stays valid through it.
     llvos::Jit jit;
     llvos::World world;
+    world.stdoutOpen = stdoutOpen;
     auto &life = world.lifetimeTrace;
     int status;
     try {

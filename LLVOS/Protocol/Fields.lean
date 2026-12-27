@@ -103,6 +103,18 @@ def joined (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
     (∀ item ∈ published, inputs.lookup ticket item.1 = some item.2) ∧
     joins (actual r) ticket = [(published.length, ((ids plan).filter members.includes).length)]
 
+/-- Both arguments and the result are complete local PID maps. Check the
+    arithmetic directly from observed input publications, including equal inputs. -/
+def added (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
+    (dest left right : Nat) : Prop :=
+  ∀ r ∈ List.finRange n,
+    let a := entries (actual r) "published" left
+    let b := entries (actual r) "published" right
+    let c := entries (actual r) "published" dest
+    a.map Prod.fst = fiber plan r ∧ b.map Prod.fst = fiber plan r ∧
+    c = a.zipWith (fun x y => (x.1, x.2 + y.2)) b ∧
+    ∀ x ∈ c, inputs.lookup dest x.1 = some x.2
+
 def reduced (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
     (dest src : Nat) (root : S.Node) : Prop :=
   (∀ r ∈ List.finRange n,
@@ -120,6 +132,7 @@ def accountsFor (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace) :
     GlobalStep S → Prop
   | .exchange ticket src _ flow => delivered plan inputs actual ticket src flow
   | .world (.join ticket members _) => joined plan inputs actual ticket members
+  | .fieldAdd dest a b => added plan inputs actual dest a b
   | .world (.sum dest src root) => reduced plan inputs actual dest src root
   | _ => True
 
@@ -130,6 +143,7 @@ instance (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace) (step : 
     cases call with
     | join => unfold accountsFor joined; infer_instance
     | sum => unfold accountsFor reduced; infer_instance
+  | fieldAdd => unfold accountsFor added; infer_instance
   | exchange => unfold accountsFor delivered; infer_instance
   | _ => unfold accountsFor; infer_instance
 
@@ -139,6 +153,6 @@ structure Accounted (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trac
 def checkFields (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace) :
     Except String (PLift (Accounted plan inputs actual)) :=
   if ok : ∀ step ∈ plan.steps, accountsFor plan inputs actual step then .ok ⟨⟨ok⟩⟩
-  else .error "exchange deliveries, wait membership or reduction inputs disagree with the logical fields"
+  else .error "exchange deliveries, wait membership, field sums or reduction inputs disagree with the logical fields"
 
 end LLVOS.Protocol.Native

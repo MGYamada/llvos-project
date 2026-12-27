@@ -21,6 +21,7 @@ inductive Key where
   | arena (region : Nat)
   | mapping (region : Nat)
   | lock (region : Nat)
+  | inputRead (ticket : Nat)
   | task (ticket : Nat)
   | window (handle : Nat)
   | rma (handle : Nat)

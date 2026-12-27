@@ -1,0 +1,22 @@
+; Shift the previous cell's value into each local shard on a periodic ring.
+system @cells = ring 4
+
+define llo @boot() {
+  %a = alloc i64 4 across all
+  %g = spawn @identity(i64 %pid) on all
+  %seed = wait %g
+  shard.fill i64 %seed to %a
+  release %seed
+
+  %x = shard.sum i64 %a
+  %shift = iexchange i64 %x to next
+  %total = reduce.add i64 %x
+  %left = wait %shift
+  shard.fill i64 %left to %a
+  %y = shard.sum i64 %a
+  print i64 %x
+  print i64 %total
+  print i64 %y
+  release %a
+  ret void
+}

@@ -20,6 +20,7 @@ inductive Slot where
   | exchange (src : Nat)
   | region (total : Nat) (shared : Bool)
   | task (view : Slice)
+  | inputRead (view : Slice)
   | window (w : Window)
   | returned (w : Window)
   | consumed
@@ -27,15 +28,85 @@ inductive Slot where
 
 @[expose] def Slot.loan : Slot → Option Loan
   | .task v => some ⟨v, .write⟩
+  | .inputRead v => some ⟨v, .read⟩
   | .window w | .returned w => some ⟨w.view, w.right⟩
   | _ => none
 
-abbrev Env := Array Slot
+/-- Site numbers never change. Only outstanding loans are visited when
+    reserving a range, finding an epoch, or settling returned windows.
+    The proof field prevents a missing site from hiding a conflict. -/
+structure Env where
+  slots : Array Slot := #[]
+  active : List Nat := []
+  covers : ∀ {i s}, slots[i]? = some s → s.loan.isSome → i ∈ active := by simp
+
+namespace Env
+
+@[expose] def push (e : Env) (s : Slot) : Env :=
+  let active := if s.loan.isSome then e.slots.size :: e.active else e.active
+  { slots := e.slots.push s, active, covers := by
+      intro i b found loan
+      rw [Array.getElem?_push] at found
+      split at found
+      next same =>
+        cases found
+        simp [active, loan, same]
+      · have old := e.covers found loan
+        unfold active
+        split <;> simp [old] }
+
+@[expose] def set! (e : Env) (i : Nat) (s : Slot) : Env :=
+  let rest := e.active.filter (· != i)
+  let active := if s.loan.isSome then i :: rest else rest
+  { slots := e.slots.set! i s, active, covers := by
+      intro k b found loan
+      rw [Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds] at found
+      split at found
+      · split at found
+        · cases found
+          simp [active, *]
+        · contradiction
+      next ne =>
+        have old := e.covers found loan
+        unfold active
+        split <;> simp [rest, old, Ne.symm ne] }
+
+theorem consume_set (e : Env) (i : Nat) (s : Slot) :
+    (e.set! i .consumed).set! i s = e.set! i s := by
+  simp [set!, Array.set!_eq_setIfInBounds, Array.setIfInBounds_setIfInBounds,
+    Slot.loan, List.filter_filter]
+  rfl
+
+@[expose] def compatible (e : Env) (l : Loan) : Bool :=
+  e.active.all fun i => (e.slots[i]?.bind Slot.loan).all l.compatible
+
+theorem compatible_iff (e : Env) (l : Loan) :
+    e.compatible l = true ↔ ∀ {i : Nat} {x}, e.slots[i]?.bind Slot.loan = some x → l.compatible x = true := by
+  rw [compatible, List.all_eq_true]
+  constructor
+  · intro all i x held
+    obtain ⟨s, site, loan⟩ := Option.bind_eq_some_iff.mp held
+    simpa [held] using all i (e.covers site (by simp [loan]))
+  · intro safe i _
+    cases h : e.slots[i]?.bind Slot.loan with
+    | none => rfl
+    | some x => exact safe h
+
+/-- A commit updates only returned tickets of this group. -/
+@[expose] def commit (e : Env) (g i : Nat) : Env :=
+  match e.slots[i]? with
+  | some (.returned w) => if w.right.group? == some g then e.set! i .consumed else e
+  | _ => e
+
+@[expose] def settle (e : Env) (g : Nat) : Env :=
+  e.active.foldl (fun t i => t.commit g i) e
+
+end Env
 
 /-- Site numbers are fresh, consecutive and never reused, even after free.
     A wait changes the state of its own ticket in place. -/
 @[expose] def fresh (env : Env) (id : Nat) (s : Slot) : Except String Env := do
-  unless id == env.size do throw s!"expected fresh site {env.size}, got {id}"
+  unless id == env.slots.size do throw s!"expected fresh site {env.slots.size}, got {id}"
   return env.push s
 
 @[expose] def target (p : Program) (t : Target) : Except String Unit := do
@@ -43,7 +114,7 @@ abbrev Env := Array Slot
     if i ≥ p.layout.size 2147483647 then throw s!"invalid logical process {i}"
 
 @[expose] def field (env : Env) (id : Nat) : Except String (Target × Access) := do
-  let some (.field t a) := env[id]? | throw s!"expected live field at site {id}"
+  let some (.field t a) := env.slots[id]? | throw s!"expected live field at site {id}"
   if a == .released || a == .writer then throw s!"unavailable field at site {id}"
   return (t, a)
 
@@ -58,19 +129,19 @@ abbrev Env := Array Slot
     unless domain == .all || domain == t do throw s!"field {id} does not cover participants"
 
 @[expose] def reserve (env : Env) (v : Slice) (right : Right) : Except String Unit := do
-  let some (.region total shared) := env[v.region]? | throw s!"invalid allocation {v.region}"
+  let some (.region total shared) := env.slots[v.region]? | throw s!"invalid allocation {v.region}"
   unless v.total == total && v.shared == shared && v.count > 0 && v.stop ≤ total do
     throw s!"invalid slice of allocation {v.region}"
-  unless env.all (fun s => s.loan.all (Loan.mk v right).compatible) do
+  unless env.compatible ⟨v, right⟩ do
     throw s!"conflicting loan on allocation {v.region}"
 
 @[expose] def window (env : Env) (id : Nat) : Except String Window := do
-  let some (.window w) := env[id]? | throw s!"expected open window at site {id}"
+  let some (.window w) := env.slots[id]? | throw s!"expected open window at site {id}"
   return w
 
 @[expose] def activeEpoch (env : Env) (region : Nat) : Option Nat :=
-  env.findSome? fun s => match s with
-    | .window w => if w.view.region == region then w.right.group? else none
+  env.active.reverse.findSome? fun (i : Nat) => match env.slots[i]? with
+    | some (.window w) => if w.view.region == region then w.right.group? else none
     | _ => none
 
 @[expose] def close (env : Env) (id : Nat) (commit : Bool) : Except String Env := do
@@ -82,9 +153,7 @@ abbrev Env := Array Slot
   let last := (activeEpoch env w.view.region).isNone
   unless commit == last do throw "incorrect accumulation commit boundary"
   if !last then return env.set! id (.returned w)
-  return env.map fun s => match s with
-    | .returned prior => if prior.right.group? == some group then .consumed else s
-    | _ => s
+  return env.settle group
 
 @[expose] def memory (p : Program) (env : Env) (op : MemoryOp) : Except String Env := do
   match op with
@@ -96,8 +165,24 @@ abbrev Env := Array Slot
     unless k < p.workers.size do throw s!"unknown worker {k}"
     reserve env v .write
     fresh env ticket (.task v)
+  | .startRead id v =>
+    unless v.first == 0 && v.count == v.total && 2 ≤ v.count do
+      throw "neighbors requires a complete input of at least two words"
+    reserve env v .read
+    fresh env id (.inputRead v)
+  | .stencil ticket dst src k =>
+    let some (.inputRead v) := env.slots[ticket-1]? | throw "missing stencil input"
+    unless k < p.workers.size && v.region == src && dst.first == 0 && dst.count == dst.total &&
+        dst.count == v.count do throw "invalid stencil dimensions, source or worker"
+    reserve env dst .write
+    fresh env ticket (.task dst)
+  | .finishRead id region =>
+    let some (.inputRead v) := env.slots[id]? | throw "missing stencil input"
+    let some .consumed := env.slots[id+1]? | throw "stencil still running"
+    unless v.region == region do throw "wrong stencil input"
+    return env.set! id .consumed
   | .awaitTask ticket =>
-    let some (.task _) := env[ticket]? | throw s!"expected pending task {ticket}"
+    let some (.task _) := env.slots[ticket]? | throw s!"expected pending task {ticket}"
     return env.set! ticket .consumed
   | .borrow id w =>
     target p w.user
@@ -107,6 +192,13 @@ abbrev Env := Array Slot
       unless group == (activeEpoch env w.view.region).getD id do
         throw "invalid accumulation group"
     fresh env id (.window w)
+  | .shardSum v dest =>
+    reserve env v .read
+    fresh env dest (.field .all .owned)
+  | .shardFill v src =>
+    unless (← field env src).1 == .all do throw "shard.fill needs a full field"
+    reserve env v .write
+    return env
   | .sum id dest =>
     let w ← window env id
     unless w.right == .read do throw "sum requires read access"
@@ -121,7 +213,7 @@ abbrev Env := Array Slot
     return env
   | .close id commit => close env id commit
   | .free id =>
-    let some (.region total shared) := env[id]? | throw s!"invalid allocation {id}"
+    let some (.region total shared) := env.slots[id]? | throw s!"invalid allocation {id}"
     reserve env ⟨id, total, 0, total, shared⟩ .write
     return env.set! id .consumed
 
@@ -137,7 +229,7 @@ abbrev Env := Array Slot
     unless (← field env src).1 == .all do throw "exchange needs a full field"
     fresh (← access env src .borrowRead) ticket (.exchange src)
   | .wait ticket members dest =>
-    let env ← match env[ticket]? with
+    let env ← match env.slots[ticket]? with
       | some (.group t) => do
         unless members == t do throw "group wait membership mismatch"
         pure env
@@ -149,6 +241,11 @@ abbrev Env := Array Slot
       unless id == ticket do throw "wait result must use its own ticket"
       return env.set! ticket (.field members .owned)
     return env.set! ticket .consumed
+  | .fieldAdd dest a b =>
+    let left ← field env a
+    let right ← field env b
+    unless left.1 == .all && right.1 == .all do throw "field.add requires two full fields"
+    fresh env dest (.field .all .owned)
   | .reduce dest src =>
     unless (← field env src).1 == .all do throw "reduction needs a full field"
     fresh env dest (.field (.one 0) .owned)
@@ -167,10 +264,22 @@ private def header (p : Program) : Except String Unit := do
     unless m > 0 && m ≤ 2147483647 do throw "invalid ring size"
   if let .grid rows cols .. := p.layout then
     unless 0 < rows * cols && rows * cols ≤ 2147483647 do throw "invalid grid size"
+  -- The input and output of a stencil occupy consecutive sites. Both
+  -- halves must be adjacent at launch and the return must follow its wait.
+  for op in p.ops, i in [:p.ops.size] do
+    match op with
+    | .memory (.startRead id _) =>
+      let some (.memory (.stencil ticket ..)) := p.ops[i+1]? | throw "missing stencil launch"
+      unless ticket == id+1 do throw "wrong stencil ticket"
+    | .memory (.finishRead id _) =>
+      unless i > 0 && p.ops[i-1]? == some (.memory (.awaitTask (id+1))) do
+        throw "stencil input return must follow its task wait"
+    | _ => pure ()
   for worker in p.workers do
     for binding in worker.body, i in [:worker.body.size] do
       operand (i+1) binding.lhs
       operand (i+1) binding.rhs
+      binding.checkShift
     operand (worker.body.size+1) worker.result
 
 /-- The same numeric transitions are used for validation and for reasoning
@@ -187,20 +296,20 @@ private def header (p : Program) : Except String Unit := do
   | _ => true
 
 private def finished (env : Env) : Except String Unit :=
-  match env.findIdx? Slot.outstanding with
+  match env.slots.findIdx? Slot.outstanding with
   | none => .ok ()
   | some i => .error s!"live resource at site {i} at shutdown"
 
 def validate (p : Program) : Except String Unit := do
   header p
-  finished (← run p #[] 0 p.ops.toList)
+  finished (← run p {} 0 p.ops.toList)
 
 /-- Extract a complete replay and the final absence of pending resources. -/
 theorem validate_run {p : Program} (ok : validate p = .ok ()) :
-    ∃ env, run p #[] 0 p.ops.toList = .ok env ∧ ∀ s ∈ env, s.outstanding = false := by
+    ∃ env, run p {} 0 p.ops.toList = .ok env ∧ ∀ s ∈ env.slots, s.outstanding = false := by
   unfold validate at ok
   cases h : header p <;> simp only [h, Bind.bind, Except.bind] at ok <;> try contradiction
-  cases eq : run p #[] 0 p.ops.toList with
+  cases eq : run p {} 0 p.ops.toList with
   | ok env =>
     refine ⟨env, rfl, Array.findIdx?_eq_none_iff.mp ?_⟩
     simp only [eq, finished] at ok
@@ -210,7 +319,7 @@ theorem validate_run {p : Program} (ok : validate p = .ok ()) :
 end Check
 
 @[expose] def Op.event? : Op → Option Event
-  | .spawn .. | .exchange .. | .memory (.launch ..) | .memory (.borrow ..) => some .start
+  | .spawn .. | .exchange .. | .memory (.launch ..) | .memory (.stencil ..) | .memory (.borrow ..) => some .start
   | .wait .. | .memory (.awaitTask ..) | .memory (.close ..) => some .complete
   | _ => none
 
@@ -258,12 +367,15 @@ def configure (p : CheckedProgram) (placement hostLimit disabled : Option String
   ({ p.program with launch? := some policy } : Program).check
 
 /-- Bump on changes to the embedded program or native adapter ABI. -/
-def imageVersion : Nat := 4
+def imageVersion : Nat := 5
 
 private def encodeAt (p : CheckedProgram) (version : Nat) : String :=
   (Json.mkObj [("version", toJson version), ("program", toJson p.program)]).compress
 
 def encode (p : CheckedProgram) : String := p.encodeAt imageVersion
+
+/-- Before size-based Window routing and the new instructions. -/
+def imageV4 (p : CheckedProgram) : String := p.encodeAt 4
 
 /-- Only used to compare archived, pre-grid captures. -/
 def imageV3 (p : CheckedProgram) : String := p.encodeAt 3

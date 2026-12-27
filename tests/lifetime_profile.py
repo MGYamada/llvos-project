@@ -11,11 +11,12 @@ import tempfile
 from native import ROOT, check, rows, run
 
 
-def expected_calls(rank, domains, events, totals):
+def expected_calls(rank, domains, events, totals, protocol):
     """Project the lifetime stream onto the calls intercepted by the C probe."""
     calls = []
     windows, slots = {}, {}
     waiting = None
+    spawns = set()
     for index, (kind, step, handle, *args) in enumerate(events):
         if kind == "init":
             check(args[-2:] == ["1", "1"], args)
@@ -46,10 +47,13 @@ def expected_calls(rank, domains, events, totals):
             check(count == cleared, args)
             ordinals = [str(slots[handle, str(i)]) for i in range(int(count))]
             calls.append(f"retired {blocking} " + " ".join(ordinals))
+        elif kind == "group":
+            spawns.add(handle)
         elif kind == "waiting":
             waiting = handle
         elif kind == "field" and handle == waiting:
-            calls.append(f"sum {args[0]} {totals[step, handle]}")
+            if protocol or handle not in spawns:
+                calls.append(f"sum {args[0]} {totals[step, handle]}")
             waiting = None
         elif kind == "task-done":
             # Coverage precedes the two syncs and the domain barrier.
@@ -77,7 +81,8 @@ def compare(directory, n):
             if kind == "field":
                 totals[step, handle] += int(args[0])
     for rank, (domains, events) in enumerate(traces):
-        predicted = expected_calls(rank, domains, events, totals)
+        protocol = (directory / f"rank-{rank}.llvproto").exists()
+        predicted = expected_calls(rank, domains, events, totals, protocol)
         observed = profile(directory, rank)
         check(predicted == observed, f"rank {rank}\nexpected {predicted}\nobserved {observed}")
 
@@ -98,10 +103,27 @@ def main(launcher, config, probe):
 
         sources = {name: ROOT / f"examples/{name}.llo"
                    for name in ("lifetime", "protocol", "shared", "epochs")}
+        # Idle ranks must neither read a missing PID nor enter a membership
+        # collective. The second job owns its snapshot after source release.
+        sources["single"] = directory / "single.llo"
+        sources["single"].write_text("""system @s = ring 2
+define llo @boot() {
+  %g = spawn @identity(i64 %pid) on 1
+  %v = wait %g
+  %h = spawn @square(i64 %v) on 1
+  release %v
+  wait %h
+  ret void
+}
+""")
         # A longer task gives Testall an opportunity to retire both batches.
         # Scheduling may still leave some requests for a blocking wait.
         sources["progress"] = directory / "progress.llo"
+        long_worker = "define i64 @long(i64 %x0) {\n" + "".join(
+            f"  %x{i+1} = add i64 %x{i}, 1\n" for i in range(128)) + "  ret i64 %x128\n}\n"
         sources["progress"].write_text(sources["lifetime"].read_text().replace(
+            "define llo @boot", long_worker + "define llo @boot").replace(
+            "  %shared =", "  %slow = spawn @long(i64 %pid) on all\n  wait %slow\n  %shared =").replace(
             "alloc.shared i64 10", "alloc.shared i64 1048576"))
         for name, src in sources.items():
             run([compiler, src, "-o", directory / name], env=env)
@@ -113,7 +135,7 @@ def main(launcher, config, probe):
                                  LLVOS_TEST_PROFILE=str(capture), LLVOS_TEST_LIFETIME=mode)
 
         for name, n, cap in [("lifetime", n, None) for n in (1, 2, 3, 7)] + [
-                ("progress", 2, None), ("protocol", 2, None), ("epochs", 3, None),
+                ("single", 3, None), ("progress", 2, None), ("protocol", 2, None), ("epochs", 3, None),
                 ("shared", 3, None), ("shared", 2, 64), ("shared", 1, 32)]:
             capture, settings = job(f"{name}-{n}")
             if name == "progress":
@@ -138,7 +160,7 @@ def main(launcher, config, probe):
                 early = sum(line.startswith("retired 0 ") for r in range(n)
                             for line in profile(capture, r))
                 print(f"PMPI saw {early} of 4 batches retire during CPU progress", flush=True)
-            if name in ("protocol", "epochs", "shared"):
+            if name in ("single", "protocol", "epochs", "shared"):
                 # These fixtures have no CPU wait racing MPI completions.
                 # Compare the entire intercepted sequence with recording off.
                 plain = directory / f"plain-{name}-{n}"
@@ -151,6 +173,9 @@ def main(launcher, config, probe):
                 for rank in range(n):
                     a, b = profile(capture, rank), profile(plain, rank)
                     check(a == b, f"recording changed rank {rank} resource calls\n{a}\n{b}")
+                    if name == "single":
+                        # After the three startup votes there is no MPI work before teardown.
+                        check(b[1:] == ["vote 1 1"] * 3 + ["finalize", "finalized"], b)
         print("Matched PMPI resource calls with the LLVOS recorder disabled", flush=True)
 
         # Incompatible images cannot share a replay header. They must still

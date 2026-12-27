@@ -1,0 +1,140 @@
+"""Check the versioned --check contract without an MPI installation."""
+
+import json
+from pathlib import Path
+import tempfile
+
+from native import ROOT, check, run
+
+
+CLI = ROOT / ".lake/build/bin/llvos"
+ALLOC = "%a = alloc i64 8 across all"
+SPAWN = "%g = spawn @identity(i64 %pid) on all"
+FIELD = [SPAWN, "%v = wait %g"]
+
+
+def boot(*lines):
+    return "\n".join(["system @s = ring 4", "define llo @boot() {", *lines, "ret void", "}"])
+
+
+def report(status, *args):
+    ok = status == "accepted"
+    out, err = run([CLI, "--check", *args, "--json"], success=ok, expected_exit=0 if ok else 1)
+    check(not err and len(out.splitlines()) == 1, (out, err))
+    obj = json.loads(out)
+    check(obj["version"] == 1 and obj["status"] == status, obj)
+    items = obj["diagnostics"]
+    check(isinstance(items, list) and bool(items) != ok, obj)
+    for d in items:
+        check(isinstance(d["names"], list) and all(isinstance(n, str) for n in d["names"]), d)
+        check(isinstance(d["message"], str) and d["message"], d)
+        if "suggestion" in d:
+            check(d["suggestion"] and d["suggestion"] in d["message"], d)
+        if "first" in d:
+            check(d["first"] and d["first"] in d["suggestion"], d)
+    return items
+
+
+def reject(path, text):
+    path.write_text(text, encoding="utf-8")
+    return report("rejected", path)
+
+
+def cases(path):
+    # Keep the identification tests independent of the wording tested by Lake.
+    for code, line, text in [
+        ("syntax", 2, "system @s = flat\n"),
+        ("syntax", 2, "\ndefine llo @boot() {\nret void"),
+        ("syntax", 3, "define llo @boot() {\n; no return\n}"),
+        ("syntax", 1, "define i64 @f(i64 %x) {\n}"),
+        ("invalid-identifier", 3, boot("%1 = alloc i64 4 across all")),
+        ("invalid-number", 3, boot("%a = alloc i64 -1 across all")),
+        ("invalid-number", 3, boot("%a = alloc i64 1_0 across all", "release %a")),
+        ("duplicate-name", 4, boot(ALLOC, ALLOC)),
+        ("unknown-worker", 3, boot("%g = spawn @missing(i64 0) on 0")),
+        ("unknown-instruction", 3, boot('%g = sp"awn @identity(i64 1) on all')),
+        ("malformed-instruction", 3, boot("print %v")),
+        ("invalid-argument", 4, boot(ALLOC, "%j = launch @fill(i64 %v) write %a")),
+        ("invalid-target", 3, boot("%g = spawn @identity(i64 0) on 4")),
+        ("invalid-reference", 4, boot("; comment", "print i64 %v", "wait %bad")),
+        ("consumed-name", 5, boot(ALLOC, "%l, %r = split %a at 1", "release %a")),
+        ("unknown-ticket", 4, boot(SPAWN, "wait %gg")),
+        ("already-waited", 5, boot(*FIELD, "wait %g")),
+        ("target-mismatch", 5, boot("%g = spawn @identity(i64 0) on 1", "%v = wait %g",
+                                    "%h = spawn @identity(i64 %v) on 0")),
+        ("window-right", 5, boot(ALLOC, "%w = borrow.window add %a on 1", "%s = window.sum i64 %w")),
+        ("window-mode", 4, boot(ALLOC, "%w = borrow.window read %a on all")),
+        ("invalid-range", 4, boot(ALLOC, "%l, %r = split %a at 8")),
+        ("resource-state", 6, boot(*FIELD, "release %v", "print i64 %v")),
+    ]:
+        d, = reject(path, text)
+        check((d["code"], d["line"]) == (code, line) and "first" not in d, (text, d))
+
+    epoch = [ALLOC, "%d = borrow.window add %a from 0 count 4 on 0",
+             "%e = borrow.window add %a from 4 count 4 on 1"]
+    read = "%w = borrow.window read %a from 0 count 4 on 1"
+    d, = reject(path, boot(*epoch, "close %d", read))
+    check((d["code"], d["line"], d["names"], d["first"]) ==
+          ("uncommitted-epoch", 7, ["%e"], "close %e"), d)
+    d, = reject(path, boot(*epoch, "%f = borrow.window add %a on 2",
+                           "%b = alloc i64 8 across all", "%other = borrow.window add %b on 0",
+                           "close %d", read))
+    check(set(d["names"]) == {"%e", "%f"} and "first" not in d, d)
+    items = reject(path, boot(*epoch, "close %d"))
+    deferred, = [d for d in items if d["code"] == "uncommitted-epoch"]
+    check((deferred["line"], deferred["names"], deferred["first"]) ==
+          (4, ["%d", "%e"], "close %e"), items)
+
+    # A stencil reserves both regions at the same line. The user can
+    # return both loans with one wait on the public job.
+    stencil = [ALLOC, "%b = alloc i64 8 across all", "%j = launch @fill(i64 neighbors %a) write %b"]
+    items = reject(path, boot(*stencil))
+    check([(d["line"], d["names"], d.get("first")) for d in items] ==
+          [(5, ["%j"], "wait %j"), (4, ["%b"], None), (3, ["%a"], None)], items)
+    d, = reject(path, boot(*stencil, "release %a"))
+    check((d["code"], d["names"], d["first"]) == ("loan-conflict", ["%j"], "wait %j"), d)
+
+    d, = reject(path, boot(ALLOC, "%j = launch @fill(i64 %index) write %a", read))
+    check((d["code"], d["line"], d["names"], d["first"]) ==
+          ("loan-conflict", 5, ["%j"], "wait %j"), d)
+    out, err = run([CLI, "--check", path], success=False, expected_exit=1)
+    check(not out and err == f"llvos: {path}: line 5: {d['message']}\n", (out, err))
+
+    items = reject(path, boot(ALLOC, "%b = alloc i64 8 across all",
+                              "%w = borrow.window read %b on 0", SPAWN))
+    check(sorted((d["line"], d["code"], d["names"], d.get("first")) for d in items) == [
+        (3, "unreleased-allocation", ["%a"], "release %a"),
+        (4, "unreleased-allocation", ["%b"], None),
+        (5, "unclosed-window", ["%w"], "close %w"),
+        (6, "unjoined-operation", ["%g"], "wait %g"),
+    ], items)
+    out, err = run([CLI, "--check", path], success=False, expected_exit=1)
+    check(not out and err == f"llvos: {path}: line 6: {items[0]['message']}\n", (out, err))
+
+    # All four tickets refer to the single source line, even after expansion.
+    grid = boot(*FIELD, "%n, %s, %w, %e = iexchange i64 %v to neighbors").replace("ring 4", "grid 2 2")
+    items = reject(path, grid)
+    tickets = [d for d in items if d["code"] == "unjoined-operation"]
+    check(sorted((d["line"], d["first"]) for d in tickets) ==
+          [(5, "wait %" + name) for name in "ensw"], items)
+    field, = [d for d in items if d["code"] == "loan-conflict"]
+    check(field["line"] == 4 and field["names"][0] == "%v" and "first" not in field, items)
+
+    path.write_text(boot(*FIELD, "print i64 %v"), encoding="utf-8")
+    report("accepted", path)
+    out, err = run([CLI, "--check", path])
+    check(out == f"{path}: OK\n" and not err, (out, err))
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        file = Path(directory) / 'input "1".llo'
+        for code, args in [("input-error", [file]), ("usage-error", []),
+                           ("usage-error", ["--json"]), ("usage-error", [file, "extra"])]:
+            error, = report("error", *args)
+            check((error["code"], error["line"], error["names"]) == (code, None, []), error)
+            if args and args[0] == file:
+                out, err = run([CLI, "--check", *args], success=False, expected_exit=1)
+                check(not out and err == f"llvos: {error['message']}\n", (out, err))
+        cases(file)
+    print("Verified --check JSON, source locations, repair hints and plain output")

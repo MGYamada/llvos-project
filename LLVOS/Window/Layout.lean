@@ -26,6 +26,34 @@ def pack (φ : Hom S (flat n)) (q : Nat) :
       ⟨x, owner.val, ⟨8 * base, 8 * len⟩⟩ ::
         pack φ q xs (r - 1) (cursor.set owner.val (base + len))
 
+/-- Keep only the per-rank cursors and the reversed output while walking
+    a large allocation. The logical order is restored on termination. -/
+def packTR (φ : Hom S (flat n)) (q : Nat) (xs : List S.Node) (r : Nat)
+    (cursor : Vector Nat n) : List (Shard S) :=
+  go xs r cursor []
+where
+  go : List S.Node → Nat → Vector Nat n → List (Shard S) → List (Shard S)
+    | [], _, _, acc => acc.reverse
+    | x :: tail, rem, cur, acc =>
+      let len := q + min rem 1
+      if len = 0 then acc.reverse else
+        let owner : Fin n := φ.node x
+        let base := cur[owner.val]
+        go tail (rem - 1) (cur.set owner.val (base + len))
+          (⟨x, owner.val, ⟨8 * base, 8 * len⟩⟩ :: acc)
+
+@[csimp] theorem pack_eq_packTR : @pack = @packTR := by
+  funext S n φ q xs r cursor
+  have loop (ys : List S.Node) (rem : Nat) (cur : Vector Nat n) (acc : List (Shard S)) :
+      packTR.go φ q ys rem cur acc = acc.reverse ++ pack φ q ys rem cur := by
+    induction ys generalizing rem cur acc with
+    | nil => simp [packTR.go, pack]
+    | cons y ys ih =>
+      rw [packTR.go, pack]
+      dsimp only
+      split <;> simp [ih]
+  simp [packTR, loop]
+
 def shards (φ : Hom S (flat n)) (total : Nat) : List (Shard S) :=
   let nodes := S.nodes.list ()
   pack φ (total / nodes.length) nodes (total % nodes.length) (.replicate n 0)

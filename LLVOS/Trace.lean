@@ -18,11 +18,11 @@ structure Event where
 
 def Event.parse (line : String) : Except String Event := do
   let name :: s :: h :: words := line.splitOn " " | throw "incomplete event"
-  let some step := s.toNat? | throw "invalid instruction index"
-  let some handle := h.toNat? | throw "invalid handle"
+  let some step := decimalNat? s | throw "invalid instruction index"
+  let some handle := decimalNat? h | throw "invalid handle"
   let mut args := #[]
   for word in words do
-    let some x := word.toNat? | throw "invalid event word"
+    let some x := decimalNat? word | throw "invalid event word"
     if x ≥ 2^64 then throw "event word exceeds 64 bits"
     args := args.push x
   return ⟨name, step, handle, args⟩
@@ -32,7 +32,7 @@ def Event.label (e : Event) :=
     | "exchange" | "copy" | "irecv" | "isend" | "received" | "wait" | "completed"
     | "join" | "published" | "group" | "job" | "job-done" | "read-loan" | "request"
     | "retired" | "waiting" | "read-return" | "waited" | "task" | "task-wait" | "task-done" => "ticket"
-    | "field" | "drop" => "field"
+    | "field" | "field-add" | "drop" => "field"
     | "term" | "reduce" | "root" => "site"
     | _ => "handle"
   s!"{e.kind} step={e.step} {id}={e.handle}"
@@ -57,6 +57,7 @@ def Event.fieldName (e : Event) (i : Nat) : String :=
     | "retired" => #["count", "blocking", "null requests"]
     | "read-loan" | "read-return" => #["source", "readers"]
     | "drop" => #["reason"]
+    | "field-add" => #["left", "right"]
     | "field" => #["entries"]
     | "arena" => #["words", "shared"]
     | "map-open" | "rma-open" => #["bytes", "unit"]

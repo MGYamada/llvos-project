@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+from time import perf_counter
 
 from native import ROOT, check, rows, run
 
@@ -102,6 +103,110 @@ def placements(c):
     print("Placement, root translation, empty ranks and pre-split agreement passed", flush=True)
 
 
+def large_group(c):
+    lines = ["system @mesh = ring 1024", "define llo @boot() {",
+             "%start = spawn @identity(i64 %pid) on all", "%x0 = wait %start"]
+    for i in range(16):
+        lines.extend([f"%l{i} = iexchange i64 %x{i} to next",
+                      f"%r{i} = iexchange i64 %x{i} to prev",
+                      f"%a{i} = wait %l{i}", f"%b{i} = wait %r{i}",
+                      f"%g{i} = spawn @square(i64 %a{i}) on all", f"%x{i+1} = wait %g{i}"])
+    lines.extend(["%end = reduce.add i64 %x16", "print i64 %end", "ret void", "}"])
+    path, exe = c.build("large-group", "\n".join(lines))
+    ir, _ = run([c.compiler, "--emit-llvm", path, 1, 0], env=c.env)
+    check(ir.count("call void %spawn(") == 17 and ir.count("@pids = private constant") == 1,
+          "expected one callback per group sharing a single PID table")
+    # Time the entire job including MPI startup. The result is a sum over
+    # a permutation of all PIDs, each squared sixteen times.
+    start = perf_counter()
+    out, _ = run([c.launcher, "-np", 1, exe], cwd=c.empty, env=c.settings())
+    elapsed = perf_counter() - start
+    c.count += 1
+    total = sum(pow(pid, 2**16, 2**64) for pid in range(1024)) % 2**64
+    check(rows(out) == {(0, 0): [(49, total)]}, out)
+    print(f"1024 PIDs, 16 rounds, one rank in {elapsed:.3f} s including startup", flush=True)
+
+
+def short_windows(c):
+    source = """system @clients = ring 2
+define llo @boot() {
+  %a = alloc i64 2 across all
+  %w = borrow.window write %a from 0 count 1 on 1
+  window.put i64 7 to %w
+  close %w
+  %r = borrow.window read %a from 0 count 1 on 1
+  %s = window.sum i64 %r
+  close %r
+  print i64 %s
+  release %a
+  ret void
+}
+"""
+    auto = c.build("short", source)
+    messages = c.build("short-messages", source.replace("on 1", "on 1 via messages"))
+    rma = c.build("short-rma", source.replace("on 1", "on 1 via rma"))
+    for n in (4, 2):
+        _, log, chosen = c.launch(auto, n)
+        check(log.count("owner=0 elements=1 route=messages") == 2, log)
+        _, _, explicit = c.launch(messages, n)
+        for rank in range(n):
+            # Identical generated code rules out extra work in the default
+            # route without a wall-clock assertion on a shared test host.
+            ir, _ = run([c.compiler, "--emit-llvm", auto[0], n, rank], env=c.env)
+            forced_ir, _ = run([c.compiler, "--emit-llvm", messages[0], n, rank], env=c.env)
+            check(ir == forced_ir, f"short read/write IR differs on rank {rank} of {n}")
+            name = f"rank-{rank}.llvtrace"
+            events = (chosen / name).read_text().splitlines()[3:]
+            check(events == (explicit / name).read_text().splitlines()[3:], events)
+            check(not any(s.startswith(("create ", "fence-", "free ")) for s in events), events)
+
+    _, log, _ = c.launch(auto, 2, LLVOS_WINDOW_DISABLE="messages")
+    check(log.count("owner=0 elements=1 route=rma") == 2, log)
+    _, log, forced = c.launch(rma, 2)
+    check(log.count("owner=0 elements=1 route=rma") == 2, log)
+
+    # Adapter 4 chose RMA on this same unqualified source. Replay the
+    # forced run with its original auto program and both image revisions.
+    header = (chosen / "rank-0.llvtrace").read_text().splitlines()[2]
+    replay = [c.compiler, "--check-traces", auto[0], 2, forced, "--lifetime"]
+    for version in (4, 5):
+        for path in forced.glob("*.llv*"):
+            lines = path.read_text().splitlines()
+            lines[2] = header.replace('"version":5}', '"version":%d}' % version)
+            path.write_text("\n".join(lines) + "\n")
+        run(replay, env=c.env, success=version == 4)
+
+    # Both fragments are on one remote rank. Only the second fragment
+    # should enter the MPI window, at its nonzero offset.
+    mixed = source.replace("ring 2", "ring 3").replace("i64 2 across", "i64 196 across")
+    mixed = mixed.replace("from 0 count 1 on 1", "from 2 count 129 on 2")
+    _, log, _ = c.launch(c.build("threshold", mixed), 2, LLVOS_PLACEMENT="0,0,1")
+    check(log.count("owner=0 elements=64 route=messages") == 2, log)
+    check(log.count("owner=0 elements=65 route=rma") == 2, log)
+    print("Short reads and writes, mixed Window routes and archived replay passed", flush=True)
+
+
+def limits(c):
+    image = c.build("memory", (ROOT / "examples/memory.llo").read_text())
+    path, exe = image
+    env = c.settings(LLVOS_HOST_LIMIT_BYTES="63")
+    reference, _ = run([c.compiler, "--run-ref", path, 2], env=env)
+    check(re.findall(r"result=(\d+)", reference) == ["8", "14", "72"], reference)
+    _, err = run([c.compiler, "--emit-llvm", path, 2, 0], env=env, success=False)
+    check("needs 64 arena bytes" in err, err)
+    c.launch(image, 2, LLVOS_HOST_LIMIT_BYTES="63", reject="needs 64 arena bytes")
+    c.launch(image, 2, LLVOS_HOST_LIMIT_BYTES="064", LLVOS_ARENA_LIMIT_BYTES="032")
+
+    _, err = run([c.compiler, "--run-ref", path, "1_0"], env=c.env, success=False)
+    check("unsigned integer" in err, err)
+    for key in ("LLVOS_HOST_LIMIT_BYTES", "LLVOS_ARENA_LIMIT_BYTES"):
+        out, err = run([c.launcher, "-np", 2, exe], env=c.settings(**{key: "1_0"}),
+                       success=False, expected_exit=2)
+        check(not out and key in err, (out, err))
+        c.count += 1
+    print("Checked decimal inputs and reference, offline and MPI admission", flush=True)
+
+
 def admission(c):
     shared = (ROOT / "examples/shared.llo").read_text()
     for name, source in [("shared", shared), ("rma", shared.replace("alloc.shared", "alloc"))]:
@@ -109,7 +214,8 @@ def admission(c):
         c.launch(image, 2, LLVOS_ARENA_LIMIT_BYTES="80", LLVOS_HOST_LIMIT_BYTES="128",
                  reject="host led by rank 0 needs 136")
         out, log, _ = c.launch(image, 2, LLVOS_ARENA_LIMIT_BYTES="80", LLVOS_HOST_LIMIT_BYTES="136")
-        check("result=154" in out and f"route={name}" in log, log)
+        expected = "shared" if name == "shared" else "messages"
+        check("result=154" in out and f"route={expected}" in log, log)
         sizes = sorted(map(int, re.findall(r"arena=0 elements=(\d+)", log)))
         check(sizes == [7, 10], sizes)
         _, log, _ = c.launch(image, 2, LLVOS_WINDOW_DISABLE=name)
@@ -152,5 +258,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="llvos-launch-") as tmp:
         campaign = Campaign(Path(tmp), *map(Path, sys.argv[1:]))
         placements(campaign)
+        large_group(campaign)
+        limits(campaign)
         admission(campaign)
+        short_windows(campaign)
         print(f"Passed {campaign.count} MPI launches under different launch policies")

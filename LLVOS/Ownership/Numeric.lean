@@ -15,10 +15,10 @@ def allocation : Slot → Option (Nat × Bool)
   | .region total shared => some (total, shared)
   | _ => none
 
-def regions (env : Env) : Heap := fun r => env[r]?.bind allocation
+def regions (env : Env) : Heap := fun r => env.slots[r]?.bind allocation
 
 def HeldAt (env : Env) (id : Nat) (l : Loan) : Prop :=
-  env[id]?.bind Slot.loan = some l
+  env.slots[id]?.bind Slot.loan = some l
 
 structure Admits (env : Env) (l : Loan) : Prop where
   bounded : Bounded (regions env) l.view
@@ -32,7 +32,7 @@ structure Sound (env : Env) (m : Heap) : Prop where
 variable {env env' : Env} {m : Heap} {i j : Nat} {a b : Slot}
   {v : Slice} {mode : Right} {l : Loan}
 
-theorem initial : Sound #[] empty := by
+theorem initial : Sound {} empty := by
   refine ⟨?_, ?_, ?_⟩
   · funext i
     simp [regions, empty]
@@ -53,17 +53,14 @@ theorem reserve_ok (ok : reserve env v mode = .ok ()) : Admits env ⟨v, mode⟩
         · exact ⟨by simp [regions, live, allocation, bounds.1.1.1, bounds.1.1.2],
             bounds.1.2, Nat.le_trans bounds.2 (Nat.le_of_eq bounds.1.1.1.symm)⟩
         · intro k x hx
-          obtain ⟨slot, atK, held⟩ := Option.bind_eq_some_iff.mp hx
-          obtain ⟨hk, rfl⟩ := Array.getElem?_eq_some_iff.mp atK
-          have fits := Array.all_eq_true.mp free k hk
-          simpa [held] using fits
+          exact (Env.compatible_iff _ _).mp free hx
 
 theorem Sound.frame (h : Sound env m) (eq : regions env' = regions env)
     (less : ∀ {j x}, HeldAt env' j x → HeldAt env j x) : Sound env' m :=
   ⟨eq.trans h.regions_eq, fun hx => h.valid (less hx),
     fun hx hy => h.compatible (less hx) (less hy)⟩
 
-theorem Sound.replace (h : Sound env m) (atI : env[i]? = some a)
+theorem Sound.replace (h : Sound env m) (atI : env.slots[i]? = some a)
     (same : allocation b = allocation a) (less : ∀ x, b.loan = some x → a.loan = some x) :
     Sound (env.set! i b) m := by
   obtain ⟨hi, hv⟩ := Array.getElem?_eq_some_iff.mp atI
@@ -71,27 +68,27 @@ theorem Sound.replace (h : Sound env m) (atI : env[i]? = some a)
   · funext j
     by_cases eq : i = j
     · subst j
-      simp [regions, Array.set!_eq_setIfInBounds, hi, hv, same]
-    · simp [regions, Array.set!_eq_setIfInBounds, eq]
+      simp [regions, Env.set!, Array.set!_eq_setIfInBounds, hi, hv, same]
+    · simp [regions, Env.set!, Array.set!_eq_setIfInBounds, eq]
   · intro j x
     by_cases eq : i = j
     · subst j
-      simpa [HeldAt, Array.set!_eq_setIfInBounds, hi, hv] using less x
-    · simp [HeldAt, Array.set!_eq_setIfInBounds, eq]
+      simpa [HeldAt, Env.set!, Array.set!_eq_setIfInBounds, hi, hv] using less x
+    · simp [HeldAt, Env.set!, Array.set!_eq_setIfInBounds, eq]
 
 theorem Sound.push (h : Sound env m) (no : allocation b = none)
     (issued : ∀ l, b.loan = some l → Admits env l) : Sound (env.push b) m := by
   have loans {i x} (p : HeldAt (env.push b) i x) :
-      (i = env.size ∧ Admits env x) ∨ HeldAt env i x := by
+      (i = env.slots.size ∧ Admits env x) ∨ HeldAt env i x := by
     unfold HeldAt at p
-    rw [Array.getElem?_push] at p
+    rw [Env.push, Array.getElem?_push] at p
     split at p
     next eq => exact .inl ⟨eq, issued _ p⟩
     · exact .inr p
   refine ⟨?_, ?_, ?_⟩
   · rw [← h.regions_eq]
     funext j
-    simp only [regions, Array.getElem?_push]
+    simp only [regions, Env.push, Array.getElem?_push]
     split
     next eq => subst j; simp [no]
     · rfl
@@ -106,7 +103,7 @@ theorem Sound.push (h : Sound env m) (no : allocation b = none)
     · rw [compatible_comm]; exact grant'.compatible old
     · exact h.compatible old old' ne
 
-theorem fresh_ok (ok : fresh env i a = .ok env') : i = env.size ∧ env' = env.push a := by
+theorem fresh_ok (ok : fresh env i a = .ok env') : i = env.slots.size ∧ env' = env.push a := by
   unfold fresh at ok
   split at ok <;> try contradiction
   next same => cases ok; exact ⟨beq_iff_eq.mp same, rfl⟩
@@ -122,14 +119,14 @@ theorem Sound.alloc (h : Sound env m) (ok : fresh env v.region (.region v.total 
   have prior {i x} (p : HeldAt (env.push (.region v.total v.shared)) i x) :
       HeldAt env i x := by
     unfold HeldAt at p
-    rw [Array.getElem?_push] at p
+    rw [Env.push, Array.getElem?_push] at p
     split at p
     · contradiction
     · exact p
   refine ⟨?_, ?_, fun hx hy => h.compatible (prior hx) (prior hy)⟩
   · rw [← h.regions_eq]
     funext j
-    simp only [regions, Array.getElem?_push, update, size]
+    simp only [regions, Env.push, Array.getElem?_push, update, size]
     split <;> rfl
   · intro i x hx
     obtain ⟨live, pos, stop⟩ := h.valid (prior hx)
@@ -139,11 +136,11 @@ theorem Sound.alloc (h : Sound env m) (ok : fresh env v.region (.region v.total 
       simp [regions] at live
     exact ⟨by simpa [update, ne] using live, pos, stop⟩
 
-theorem Sound.free (h : Sound env m) {n shared} (old : env[i]? = some (.region n shared))
+theorem Sound.free (h : Sound env m) {n shared} (old : env.slots[i]? = some (.region n shared))
     (ok : reserve env ⟨i, n, 0, n, shared⟩ .write = .ok ()) :
     Sound (env.set! i .consumed) (update m (.memory (.free i))) := by
   have prior {j x} (p : HeldAt (env.set! i .consumed) j x) : HeldAt env j x := by
-    simp only [HeldAt, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds] at p
+    simp only [HeldAt, Env.set!, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds] at p
     split at p
     · split at p <;> contradiction
     · exact p
@@ -152,10 +149,10 @@ theorem Sound.free (h : Sound env m) {n shared} (old : env[i]? = some (.region n
     funext j
     by_cases ne : i = j
     · subst j
-      simp only [regions, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds, update,
+      simp only [regions, Env.set!, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds, update,
         ↓reduceIte]
       split <;> rfl
-    · simp [regions, Array.set!_eq_setIfInBounds, update, ne, Ne.symm ne]
+    · simp [regions, Env.set!, Array.set!_eq_setIfInBounds, update, ne, Ne.symm ne]
   · intro j x hx
     obtain ⟨live, pos, stop⟩ := h.valid (prior hx)
     have ne : x.view.region ≠ i := by
@@ -170,15 +167,15 @@ theorem Sound.free (h : Sound env m) {n shared} (old : env[i]? = some (.region n
 
 open Tickets (sites ofSlot put)
 
-theorem sites_set (old : env[i]? = some a) (b : Slot) :
+theorem sites_set (old : env.slots[i]? = some a) (b : Slot) :
     sites (env.set! i b) = put (sites env) i (ofSlot b) := by
   obtain ⟨bound, _⟩ := Array.getElem?_eq_some_iff.mp old
   funext j
   by_cases eq : i = j
-  · subst j; simp [sites, put, Array.set!_eq_setIfInBounds, bound]
-  · simp [sites, put, Array.set!_eq_setIfInBounds, eq, Ne.symm eq]
+  · subst j; simp [sites, put, Env.set!, Array.set!_eq_setIfInBounds, bound]
+  · simp [sites, put, Env.set!, Array.set!_eq_setIfInBounds, eq, Ne.symm eq]
 
-theorem sites_same (old : env[i]? = some a) (same : ofSlot b = ofSlot a) :
+theorem sites_same (old : env.slots[i]? = some a) (same : ofSlot b = ofSlot a) :
     sites (env.set! i b) = sites env := by
   rw [sites_set old, same]
   funext j
@@ -189,7 +186,7 @@ theorem sites_fresh (ok : fresh env i a = .ok env') :
   obtain ⟨rfl, rfl⟩ := fresh_ok ok
   refine ⟨by simp [sites], ?_⟩
   funext j
-  simp only [sites, put, Array.getElem?_push]
+  simp only [sites, put, Env.push, Array.getElem?_push]
   split <;> rfl
 
 theorem sites_passive (ok : fresh env i a = .ok env') (plain : ofSlot a = none) :
@@ -199,18 +196,65 @@ theorem sites_passive (ok : fresh env i a = .ok env') (plain : ofSlot a = none) 
   funext j
   by_cases e : j = i <;> simp [put, e, unused]
 
+def settled (g : Nat) (s : Slot) : Slot := match s with
+  | .returned w => if w.right.group? == some g then .consumed else s
+  | _ => s
+
+private theorem lookup_commit (e : Env) (g i k : Nat) :
+    (e.commit g i).slots[k]? =
+      if k = i then e.slots[k]?.map (settled g) else e.slots[k]? := by
+  unfold Env.commit
+  by_cases same : k = i
+  · subst k
+    cases h : e.slots[i]? with
+    | none => simp [h]
+    | some s =>
+      cases s <;> simp [settled, h]
+      obtain ⟨bound, found⟩ := Array.getElem?_eq_some_iff.mp h
+      split <;> simp [Env.set!, Array.set!_eq_setIfInBounds, bound, found]
+  · split <;> simp [same]
+    split <;> simp [Env.set!, Array.set!_eq_setIfInBounds, Ne.symm same]
+
+private theorem lookup_commits (e : Env) (g k : Nat) (xs : List Nat) :
+    (xs.foldl (fun t i => t.commit g i) e).slots[k]? =
+      if k ∈ xs then e.slots[k]?.map (settled g) else e.slots[k]? := by
+  induction xs generalizing e with
+  | nil => simp
+  | cons i xs ih =>
+    rw [List.foldl_cons, ih, lookup_commit]
+    by_cases eq : k = i
+    · simp [eq]
+      intro _
+      cases e.slots[i]? with
+      | none => rfl
+      | some s =>
+        cases s <;> try rfl
+        case returned w =>
+          by_cases h : w.right.group? = some g <;> simp [settled, h]
+    · simp [eq]
+
+theorem lookup_settle (e : Env) (g k : Nat) :
+    (e.settle g).slots[k]? = e.slots[k]?.map (settled g) := by
+  simp only [Env.settle, lookup_commits]
+  split
+  · rfl
+  next missing =>
+    cases l : e.slots[k]? with
+    | none => rfl
+    | some s =>
+      cases s <;> try rfl
+      exact (missing (e.covers l rfl)).elim
+
 theorem sites_settle (env : Env) (g : Nat) :
-    sites (env.map fun s => match s with
-      | .returned w => if w.right.group? == some g then .consumed else s
-      | _ => s) = Tickets.settle (sites env) g := by
+    sites (env.settle g) = Tickets.settle (sites env) g := by
   funext i
-  simp only [sites, Array.getElem?_map, Tickets.settle]
-  cases env[i]? with
+  simp only [sites, lookup_settle, Tickets.settle]
+  cases env.slots[i]? with
   | none => rfl
   | some s =>
     cases s <;> try rfl
     case returned w =>
       by_cases e : w.right.group? = some g <;>
-        simp [e, ofSlot, Option.filter, Tickets.keep]
+        simp [e, settled, ofSlot, Option.filter, Tickets.keep]
 
 end LLVOS.Ownership.Numeric

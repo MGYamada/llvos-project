@@ -14,6 +14,21 @@ Overlapping loans under different names are legal only for two readers or
 two contributors in the same accumulation group. A writer excludes every
 other loan on its range. Disjoint ranges remain independently usable.
 
+The [source checker](../LLVOS/Verify.lean) keeps consumed names in a
+`Std.TreeMap` so it can reject rebinding. A separate list indexes the
+outstanding range loans. `Environment.active_of_loan` proves that the
+list covers every binding with a loan, including a returned contribution
+whose epoch is still open. The list has no duplicates. Settling an epoch
+visits only these entries. [`lookup_settle`](../LLVOS/Ownership/Close.lean)
+proves the resulting lookup for any name. Modification timestamps preserve
+the order of diagnostics independently of the map's key order.
+
+The [numeric checker](../LLVOS/Checked.lean) indexes the live loans by
+site number alongside its slot array. `Check.Env.compatible_iff` relates
+the indexed check to compatibility with every loan in the array. The
+[numeric settlement proof](../LLVOS/Ownership/Numeric.lean) accounts for
+both the updated slots and the remaining tickets.
+
 ## Reading a proof at one cut
 
 This example uses a line count. It also works when `n` exceeds the boot
@@ -42,7 +57,10 @@ that a writer and any overlapping borrower have the same name.
 
 [`Verify.run`](../LLVOS/Verify.lean) drives compilation. Each step resolves
 one parsed line and executes a checked transition on the context and output
-code. A partition change emits zero operations. Every other step emits one.
+code. The parser expands a `neighbors` launch into a read reservation and
+a write task. It expands the matching `wait` into a task join and a read
+return. Each pair retains the original line number. A partition change
+emits zero operations. Every other step emits one.
 The proof folds just `alloc` and `free` over the emitted code to obtain a
 separate allocation table `heap`. Dropping all owner names for a live
 allocation would therefore violate coverage even if no alias remained.
@@ -50,8 +68,8 @@ allocation would therefore violate coverage even if no alias remained.
 The [invariant](../LLVOS/Ownership/Basic.lean) records allocation length and
 the shared-storage flag. All owners are nonempty half-open ranges inside
 their allocation. The name table has no duplicate keys. Every pending task,
-open Window and uncommitted return has a loan contained in a single live
-owner. Distinct loans satisfy [the CoTangent rule](../CoTangent/Borrow.lean).
+stencil input, open Window and uncommitted return has a loan contained
+in a single live owner. Distinct loans satisfy [the CoTangent rule](../CoTangent/Borrow.lean).
 
 | Transition | Preservation argument |
 | --- | --- |
@@ -63,8 +81,10 @@ owner. Distinct loans satisfy [the CoTangent rule](../CoTangent/Borrow.lean).
 
 [`Retained` and `Discharge`](../LLVOS/Ownership/Effect.lean) constrain
 changes to protected bindings between adjacent states. [Interval lemmas](../LLVOS/Ownership/Interval.lean)
-derive `task_until_wait`, `window_until_close` and `returned_until_last`
-across intervening work. [`partition_retired` and `after_free`](../LLVOS/Ownership/Retire.lean)
+derive `task_until_wait`, `stencil_until_wait`, `window_until_close` and
+`returned_until_last` across intervening work. The stencil lemma keeps
+both loans until the wait on this task, even when another task reads
+the same input. [`partition_retired` and `after_free`](../LLVOS/Ownership/Retire.lean)
 exclude reuse of consumed input names and access to released storage.
 `allocation_ids` proves strict increase even across frees. A site therefore
 identifies a generation within a run. Reusing sites would require a new

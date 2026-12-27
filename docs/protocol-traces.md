@@ -8,11 +8,12 @@ rank that owns PID zero?
 ## Capture and check
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and rebuild the program with adapter ABI 4. Use a fresh private directory
+and rebuild the program with adapter ABI 5. Use a fresh private directory
 visible to all ranks. Files contain the checked image and application values.
-The current checker also accepts complete version 3 images for Flat and
-ring programs. Every rank and trace kind in one run must agree on the
-image revision, run ID and placement. Grid programs require version 4.
+The checker also accepts complete version 4 images and version 3 images
+for Flat and ring programs. Every rank and trace kind in one run must
+agree on the image revision, run ID and placement. Grid programs require
+version 4 or later.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -50,6 +51,13 @@ waits for ticket 3 before ticket 2. Lean compares the posting queues in
 issue order, checks the observed wait order separately and associates
 each completed packet with the request at its original issue step.
 
+For `field.add`, [`CheckedTrace.fieldAdd`](../LLVOS/Protocol/VerifyTrace.lean)
+checks that both observed inputs cover exactly the local logical PIDs.
+The result must equal their pointwise unsigned sum modulo 2^64 and match
+the reference field. Only `published` records occur at this step. The
+lifetime stream records `field-add` with both input sites and then `field`
+with the output site and count, including zero on idle ranks.
+
 ## Combine with Window recording
 
 [Mixed LLO](../examples/mixed.llo) keeps one exchange pending across a
@@ -71,8 +79,8 @@ verified both protocols on 3 ranks, 1 field use, 5 linked snapshots
 
 Both [Window](window-traces.md) and process checks run in full. The
 [joint check](../LLVOS/CombinedTrace.lean) requires the same launch,
-image and domain map. For each `window.add` that reads a spawn, exchange
-or reduction field, the actual snapshots must match the published
+image and domain map. For each `window.add` that reads a spawn, exchange,
+pointwise sum, shard sum or reduction field, the actual snapshots must match the published
 `(rank, PID, value)` multiset restricted to the requested participants.
 `Run.samePlan` identifies the two FinSystem placements.
 `Run.exchange_add` connects the snapshots to the selected neighbors and
@@ -117,7 +125,7 @@ destination PID. A peer is a physical rank.
 | `completed` | issue step, request count | All requests for a nonempty remote group completed |
 | `received` | header, peer, tag, count, value, issue step | Actual status, `MPI_Get_count` and received word in request order |
 | `join` | expected, discard, local, total | Membership counts passed to and returned by `MPI_Allreduce` |
-| `published` | PID, value | Actual local field after a wait, including print-and-discard |
+| `published` | PID, value | Actual local field after a wait (including print-and-discard), a pointwise addition or a shard sum (including empty shards) |
 | `term` | input, PID, value, running sum | One local contribution to `reduce.add` |
 | `reduce` | input, root, count, partial | Completed `MPI_Reduce` with the local unsigned partial |
 | `root` | PID, value | Published result on the owner of logical PID zero |
@@ -129,7 +137,9 @@ completion. [Progress](../native/Mpi.cpp) retains the first successful
 running when the requests retire. The records expose completion at the
 ticket's wait, without imposing an order on background progress or clocks
 across ranks. A local-only ticket has no MPI completion record. A rank
-with no PIDs still participates in each join and reduction with zero.
+with no PIDs still participates in each recorded join and reduction with
+zero. Enabling `LLVOS_PROTOCOL_TRACE` adds the membership all-reduce for
+spawn joins. With recording off, those joins check local membership only.
 
 ## Lean evidence
 

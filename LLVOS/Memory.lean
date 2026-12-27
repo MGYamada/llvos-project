@@ -41,6 +41,18 @@ def capacity : List (Shard S) → Nat
   | [] => 0
   | s :: ss => s.bytes.length + capacity ss
 
+def capacityTR (ss : List (Shard S)) : Nat :=
+  ss.foldl (fun total s => total + s.bytes.length) 0
+
+@[csimp] theorem capacity_eq_capacityTR : @capacity = @capacityTR := by
+  funext S ss
+  have sum (xs : List (Shard S)) (n : Nat) :
+      xs.foldl (fun total s => total + s.bytes.length) n = n + capacity xs := by
+    induction xs generalizing n with
+    | nil => simp [capacity]
+    | cons s xs ih => simp [capacity, ih, Nat.add_assoc]
+  simp [capacityTR, sum]
+
 /-- Reject invalid backing ranges and duplicate reservations before publishing
     a logical region. Logical order is the order of the shard list. -/
 def valid (budget : Nat → Nat) : List (Shard S) → Bool
@@ -73,6 +85,33 @@ def fragments : List (Shard S) → Nat → Nat → List (Shard S)
     else
       let n := min count (s.bytes.length - offset)
       { s with bytes := ⟨s.bytes.start + offset, n⟩ } :: fragments ss 0 (count - n)
+
+/-- Accumulate fragments backwards to keep the native stack independent
+    of the number of owners, including for whole-region windows. -/
+def fragmentsTR (ss : List (Shard S)) (offset count : Nat) : List (Shard S) :=
+  go ss offset count []
+where
+  go : List (Shard S) → Nat → Nat → List (Shard S) → List (Shard S)
+    | [], _, _, acc => acc.reverse
+    | s :: tail, i, k, acc =>
+      if i ≥ s.bytes.length then go tail (i - s.bytes.length) k acc
+      else if k = 0 then acc.reverse
+      else
+        let n := min k (s.bytes.length - i)
+        go tail 0 (k - n) ({ s with bytes := ⟨s.bytes.start + i, n⟩ } :: acc)
+
+@[csimp] theorem fragments_eq_fragmentsTR : @fragments = @fragmentsTR := by
+  funext S ss offset count
+  have loop (xs : List (Shard S)) (i k : Nat) (acc : List (Shard S)) :
+      fragmentsTR.go xs i k acc = acc.reverse ++ fragments xs i k := by
+    induction xs generalizing i k acc with
+    | nil => simp [fragmentsTR.go, fragments]
+    | cons s xs ih =>
+      rw [fragmentsTR.go, fragments]
+      split
+      · exact ih ..
+      split <;> simp [ih]
+  simp [fragmentsTR, loop]
 
 def Region.resolve (r : Region S) (v : View) : Except String (List (Shard S)) := do
   if r.id != v.id || r.generation != v.generation then throw "stale memory view"

@@ -77,6 +77,19 @@ theorem CheckedTrace.wait (run : CheckedTrace p actual)
     | sum => cases he
   | _ => cases he
 
+/-- At each pointwise addition, each physical rank publishes exactly its
+    own PID-wise sums of the observed operands. Idle ranks publish none. -/
+theorem CheckedTrace.fieldAdd (run : CheckedTrace p actual) {step dest left right : Nat}
+    (op : p.program.ops[step]? = some (.fieldAdd dest left right)) :
+    added run.plan run.inputs actual dest left right := by
+  obtain ⟨x, hx, he⟩ := run.atStep op
+  cases x with
+  | fieldAdd =>
+    cases he
+    exact run.accounted.steps _ (List.mem_of_getElem? hx)
+  | world c => cases c <;> cases he
+  | _ => cases he
+
 /-- Every PID contributes once at the checked input site. Only the rank
     owning logical zero publishes the modular sum of the logical field. -/
 theorem CheckedTrace.reduce (run : CheckedTrace p actual) {step dest src : Nat}

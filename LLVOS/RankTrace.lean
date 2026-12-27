@@ -40,11 +40,25 @@ private structure Capture where
   domains : Array Nat
   events : Trace
 
+/-- New instructions never occurred in archived adapter images. -/
+private def legacyOp : Op → Bool
+  | .spawn .. | .exchange .. | .wait .. | .reduce .. | .print .. | .release .. => true
+  | .memory action =>
+    match action with
+    | .alloc .. | .launch .. | .awaitTask .. | .borrow .. | .sum .. | .put ..
+    | .add .. | .close .. | .free .. => true
+    | _ => false
+  | _ => false
+
 private def images (p : CheckedProgram) (legacyWindow : Bool) : List (Nat × String) :=
   let current := [(CheckedProgram.imageVersion, p.encode)]
+  let legacy := p.program.ops.all legacyOp && p.program.workers.all fun worker =>
+    worker.body.all fun step => [Binary.add, .sub, .mul, .and, .or, .xor].contains step.op
+  if !legacy then current else
+  let grid := current ++ [(4, p.imageV4)]
   match p.program.layout with
-  | .grid .. => current
-  | _ => current ++ [(3, p.imageV3)] ++
+  | .grid .. => grid
+  | _ => grid ++ [(3, p.imageV3)] ++
       (if legacyWindow && p.program.launch?.isNone then [(2, p.windowImageV2)] else [])
 
 private def parseCapture (kind : Kind) (accepted : List (Nat × String)) (n rank : Nat)
@@ -56,7 +70,7 @@ private def parseCapture (kind : Kind) (accepted : List (Nat × String)) (n rank
     | throw "unknown trace format or version"
   unless name == kind.header do throw "wrong trace kind"
   unless size == toString n && r == toString rank do throw "wrong rank or world size"
-  let some run := id.toNat? | throw "invalid run ID"
+  let some run := decimalNat? id | throw "invalid run ID"
   if run == 0 || run ≥ 2^64 then throw "invalid run ID"
   let some (version, _) := accepted.find? (·.2 == embedded) | throw "different program image"
   let domains : Array Nat ← Lean.fromJson? (← Lean.Json.parse topology)

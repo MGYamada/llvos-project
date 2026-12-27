@@ -13,7 +13,7 @@ variable {env env' : Env} {m : Heap} {i : Nat} {p : Program}
 private theorem Sound.access (h : Sound env m) {act : Action}
     (ok : Check.access env i act = .ok env') : Sound env' m ∧ sites env' = sites env := by
   obtain ⟨⟨d, a⟩, f, ok⟩ := bind_ok.mp ok
-  have live : env[i]? = some (.field d a) := by
+  have live : env.slots[i]? = some (.field d a) := by
     unfold field at f
     split at f <;> try contradiction
     next d' a' atI =>
@@ -32,33 +32,31 @@ private theorem Sound.clear (h : Sound env m) {b : Slot} (missing : m i = none)
     by_cases eq : i = j
     · subst j
       rw [h.regions_eq, missing]
-      simp only [regions, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds, ↓reduceIte]
+      simp only [regions, Env.set!, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds, ↓reduceIte]
       split <;> simp [no]
-    · simp [regions, Array.set!_eq_setIfInBounds, eq]
+    · simp [regions, Env.set!, Array.set!_eq_setIfInBounds, eq]
   · intro j x held
-    simp only [HeldAt, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds] at held
+    simp only [HeldAt, Env.set!, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds] at held
     split at held
     · split at held <;> simp [none] at held
     · exact held
 
 private theorem Sound.settle (h : Sound env m) (g : Nat) :
-    Sound (env.map fun s => match s with
-      | .returned w => if w.right.group? == some g then .consumed else s
-      | _ => s) m := by
+    Sound (env.settle g) m := by
   apply h.frame
   · funext j
-    simp only [regions, Array.getElem?_map]
-    cases env[j]? with
+    simp only [regions, lookup_settle]
+    cases env.slots[j]? with
     | none => rfl
-    | some s => cases s <;> simp; split <;> rfl
+    | some s => cases s <;> simp [settled]; split <;> rfl
   · intro j x
-    simp only [HeldAt, Array.getElem?_map]
-    cases env[j]? with
+    simp only [HeldAt, lookup_settle]
+    cases env.slots[j]? with
     | none => simp
-    | some s => cases s <;> simp; split <;> simp [Slot.loan]
+    | some s => cases s <;> simp [settled]; split <;> simp [Slot.loan]
 
 private theorem open_window {w} (ok : Check.window env i = .ok w) :
-    env[i]? = some (.window w) := by
+    env.slots[i]? = some (.window w) := by
   unfold Check.window at ok
   split at ok <;> try contradiction
   next atI => cases ok; exact atI
@@ -78,8 +76,7 @@ private theorem Sound.close (h : Sound env m) {commit}
     split at ok
     next notLast =>
       cases ok
-      rw [Array.set!_eq_setIfInBounds, Array.set!_eq_setIfInBounds,
-        Array.setIfInBounds_setIfInBounds]
+      rw [Env.consume_set]
       refine ⟨h.replace live rfl (by simp [Slot.loan]), w, hit, ?_⟩
       have deferred : commit = false := by cases commit <;> simp_all
       rw [deferred]
@@ -108,13 +105,20 @@ private theorem Sound.close (h : Sound env m) {commit}
     an open ticket of the right mode. A returned ticket cannot perform I/O. -/
 @[expose] def Granted (env : Env) : Op → Prop
   | .memory (.launch _ v ..) => Admits env ⟨v, .write⟩
+  | .memory (.shardSum v _) => Admits env ⟨v, .read⟩
+  | .memory (.shardFill v _) => Admits env ⟨v, .write⟩
+  | .memory (.startRead _ v) => Admits env ⟨v, .read⟩
+  | .memory (.stencil id v src _) => Admits env ⟨v, .write⟩ ∧
+    ∃ x, env.slots[id-1]? = some (.inputRead x) ∧ x.region = src
+  | .memory (.finishRead id _) =>
+    (∃ x, env.slots[id]? = some (.inputRead x)) ∧ env.slots[id+1]? = some .consumed
   | .memory (.borrow _ w) => Admits env ⟨w.view, w.right⟩
-  | .memory (.sum i _) => ∃ w, env[i]? = some (.window w) ∧ w.right = .read
-  | .memory (.put i _) => ∃ w, env[i]? = some (.window w) ∧ w.right = .write
+  | .memory (.sum i _) => ∃ w, env.slots[i]? = some (.window w) ∧ w.right = .read
+  | .memory (.put i _) => ∃ w, env.slots[i]? = some (.window w) ∧ w.right = .write
   | .memory (.add i users _) =>
-    ∃ w g, env[i]? = some (.window w) ∧ w.right = .accumulate g ∧ w.user = users
-  | .memory (.awaitTask i) => ∃ v, env[i]? = some (.task v)
-  | .memory (.close i _) => ∃ w, env[i]? = some (.window w)
+    ∃ w g, env.slots[i]? = some (.window w) ∧ w.right = .accumulate g ∧ w.user = users
+  | .memory (.awaitTask i) => ∃ v, env.slots[i]? = some (.task v)
+  | .memory (.close i _) => ∃ w, env.slots[i]? = some (.window w)
   | .memory (.free i) => ∃ n shared, Admits env ⟨⟨i, n, 0, n, shared⟩, .write⟩
   | _ => True
 
@@ -135,6 +139,35 @@ theorem Sound.memory (h : Sound env m) {a : MemoryOp}
     obtain ⟨_, rfl⟩ := fresh_ok ok
     have granted := reserve_ok held
     exact ⟨h.push rfl (by simpa [Slot.loan] using granted), granted, issued⟩
+  | startRead id v =>
+    rw [Check.memory] at ok
+    split at ok <;> try contradiction
+    obtain ⟨_, held, ok⟩ := bind_ok.mp ok
+    have issued := sites_fresh ok
+    obtain ⟨_, rfl⟩ := fresh_ok ok
+    have granted := reserve_ok held
+    exact ⟨h.push rfl (by simpa [Slot.loan] using granted), granted, issued⟩
+  | stencil id v src k =>
+    rw [Check.memory] at ok
+    split at ok <;> try contradiction
+    next x read =>
+      split at ok <;> try contradiction
+      next shape =>
+        obtain ⟨_, held, ok⟩ := bind_ok.mp ok
+        have issued := sites_fresh ok
+        obtain ⟨_, rfl⟩ := fresh_ok ok
+        have granted := reserve_ok held
+        simp only [Bool.and_eq_true, beq_iff_eq] at shape
+        exact ⟨h.push rfl (by simpa [Slot.loan] using granted), ⟨granted, x, read, shape.1.1.1.2⟩, issued⟩
+  | finishRead id region =>
+    rw [Check.memory] at ok
+    split at ok <;> try contradiction
+    next v live =>
+      split at ok <;> try contradiction
+      next waited =>
+        split at ok <;> try contradiction
+        cases ok
+        exact ⟨h.replace live rfl (by simp [Slot.loan]), ⟨⟨v, live⟩, waited⟩, sites_set live .consumed⟩
   | awaitTask id =>
     rw [Check.memory] at ok
     split at ok <;> try contradiction
@@ -152,6 +185,15 @@ theorem Sound.memory (h : Sound env m) {a : MemoryOp}
     have issued := sites_fresh done_
     obtain ⟨_, rfl⟩ := fresh_ok done_
     exact ⟨h.push rfl (by simpa [Slot.loan] using granted), granted, issued⟩
+  | shardSum v dest =>
+    obtain ⟨_, held, fresh⟩ := bind_ok.mp ok
+    exact ⟨h.passive fresh rfl rfl, reserve_ok held, sites_passive fresh rfl⟩
+  | shardFill v src =>
+    obtain ⟨_, _, ok⟩ := bind_ok.mp ok
+    split at ok <;> try contradiction
+    obtain ⟨_, held, ok⟩ := bind_ok.mp ok
+    cases ok
+    exact ⟨h, reserve_ok held, rfl⟩
   | sum id dest =>
     obtain ⟨w, win, ok⟩ := bind_ok.mp ok
     split at ok <;> try contradiction
@@ -191,9 +233,9 @@ private theorem clear_sites {b : Slot} (unused : sites env i = none)
   by_cases eq : i = j
   · subst j
     rw [unused]
-    simp only [sites, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds, ↓reduceIte]
+    simp only [sites, Env.set!, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds, ↓reduceIte]
     split <;> simp [passive]
-  · simp [sites, Array.set!_eq_setIfInBounds, eq]
+  · simp [sites, Env.set!, Array.set!_eq_setIfInBounds, eq]
 
 private theorem Sound.wait (h : Sound env m) {members dest}
     (ok : step p env (.wait i members dest) = .ok env') :
@@ -247,6 +289,11 @@ theorem Sound.transition (h : Sound env m) {o : Op} (ok : Check.step p env o = .
     obtain ⟨_, read, ok⟩ := bind_ok.mp ok
     exact ⟨(h.access read).1.passive ok rfl rfl, trivial,
       (sites_passive ok rfl).trans (h.access read).2⟩
+  | fieldAdd =>
+    obtain ⟨_, _, ok⟩ := bind_ok.mp ok
+    obtain ⟨_, _, ok⟩ := bind_ok.mp ok
+    split at ok <;> try contradiction
+    exact ⟨h.passive ok rfl rfl, trivial, sites_passive ok rfl⟩
   | reduce =>
     obtain ⟨_, _, ok⟩ := bind_ok.mp ok
     split at ok <;> try contradiction
@@ -285,7 +332,7 @@ theorem cut {xs ys : List Op} (ok : Check.run p env i (xs ++ ys) = .ok env') :
 
 theorem checked_prefix {prog : CheckedProgram} {pre post : List Op}
     (eq : prog.program.ops.toList = pre ++ post) :
-    ∃ env, Check.run prog.program #[] 0 pre = .ok env ∧ Sound env (pre.foldl update empty) := by
+    ∃ env, Check.run prog.program {} 0 pre = .ok env ∧ Sound env (pre.foldl update empty) := by
   obtain ⟨_, all, _⟩ := validate_run prog.verified
   rw [eq] at all
   obtain ⟨env, head, _⟩ := cut all
@@ -293,7 +340,7 @@ theorem checked_prefix {prog : CheckedProgram} {pre post : List Op}
 
 theorem checked_at {prog : CheckedProgram} {pre post : List Op} {o : Op}
     (eq : prog.program.ops.toList = pre ++ o :: post) :
-    ∃ env env', Check.run prog.program #[] 0 pre = .ok env ∧
+    ∃ env env', Check.run prog.program {} 0 pre = .ok env ∧
       Check.step prog.program env o = .ok env' ∧
       Sound env (pre.foldl update empty) ∧ Granted env o := by
   obtain ⟨_, all, _⟩ := validate_run prog.verified

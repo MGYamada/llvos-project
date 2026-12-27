@@ -6,9 +6,11 @@ CPUs.** A program owns logical regions and lends ranges to tasks and windows.
 FinSystem places the logical processes and shards on the MPI ranks available
 at launch.
 
-The [v0.1.0 candidate](docs/v0.1.0-candidate.md) is an experimental
-**source build**. [Qualification results](https://github.com/MGYamada/llvos-project/issues/5)
-identify the tested commit. The version banner alone cannot identify a build.
+[LLVOS v0.1.0](https://github.com/MGYamada/llvos-project/releases/tag/v0.1.0)
+is a **CPU-only source release**. The [qualification record](https://github.com/MGYamada/llvos-project/issues/5)
+covers [the tagged revision](https://github.com/MGYamada/llvos-project/commit/aa1f6b098ec0ed06a015e1f61a0fec24f283dd20).
+See the [release guide](docs/v0.1.0-candidate.md) for its scope. The development
+branch can include newer features under the same version banner.
 
 LLVOS compiles one `.llo` file into one native executable.
 The launcher reads the world size and rank from MPI, calls the embedded Lean
@@ -50,12 +52,19 @@ The [memory example](examples/memory.llo) fills two disjoint slices, borrows
 one while the other task remains outstanding, reads across their boundary and
 commits two contributions at the owners. The three sums are 8, 14 and 72.
 Try `llvos --check tests/invalid/window-before-wait.llo` to see why waiting
-for the other task cannot release the requested slice.
+for the other task cannot release the requested slice. Append `--json`
+for [diagnostic codes, source lines and repair suggestions](docs/diagnostics.md).
 
 The [ownership example](examples/ownership.llo) merges adjacent ranges
 from two different splits while a disjoint writer is still outstanding.
 Two identical readers and two independent additive epochs exercise the
 [source and numeric invariants](docs/ownership.md). Its sums are 20 and 82.
+
+For a grid example, [field-add.llo](examples/field-add.llo) propagates a
+center pulse with four shifts and three pointwise additions per step.
+[shards.llo](examples/shards.llo) reads and writes each PID's own shard.
+[jacobi.llo](examples/jacobi.llo) updates a complete array in one worker
+launch, exchanging one word in each direction across each remote boundary.
 
 ## Build the native compiler and runtime
 
@@ -107,8 +116,9 @@ ctest --test-dir build/native --output-on-failure
 ```
 
 At one rank every window is local. At two ranks each owns four elements.
-The crossing read uses local access and MPI Get. Contributions go back to the
-owner for addition. At three ranks the last rank participates with zero
+The crossing read combines local access with a
+[short remote message](docs/llo.md#window-routes). Contributions go back to
+the owner for addition. At three ranks the last rank participates with zero
 elements. Output line order across ranks is unspecified.
 
 To [check the actual Window protocol](docs/window-traces.md), capture a
@@ -124,7 +134,7 @@ llvos --check-window-trace examples/memory.llo 3 "$trace"
 For [exchange and reduction](docs/protocol-traces.md), capture two
 overlapping exchanges that share tag 0 and wait in reverse order. Lean
 checks all 14 deliveries and both sums, including intermediate values.
-Rebuild existing executables for image and adapter ABI 4.
+Rebuild existing executables for image and adapter ABI 5.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -241,9 +251,10 @@ llvos examples/mixed.llo -o build/mixed
   track real request slots, windows and communicators through shutdown.
 * [The reference interpreter](LLVOS/Reference.lean) gives small
   programs sequential semantics. It materializes complete test regions.
-* [The native runtime](native/Runtime.cpp) executes pure workers on two CPU
-  threads per rank. Only the initializing thread calls MPI. It supports
-  nonblocking ring and grid shifts, reduction, [shared mappings and RMA](native/Memory.cpp),
+* [The native runtime](native/Runtime.cpp) runs short spawns inline and uses
+  two CPU threads per rank for longer jobs. Only the initializing thread
+  calls MPI. The runtime supports nonblocking ring and grid shifts, reduction,
+  [shared mappings and RMA](native/Memory.cpp),
   explicit messages and owner-side addition. The [integration suite](tests/native.py)
   runs binaries from an empty directory and checks the results against Lean.
 * [Two independent Linux kernels](docs/multihost.md) on **one physical Mac**

@@ -124,7 +124,7 @@ private def testCompiler : IO Unit := do
   rejects (compile ((split.replace "wait %b" "").replace "wait %a" "wait %b")) "conflicts with %a"
   rejects (compile (memory.replace "wait %a" "")) "conflicts with %a"
   rejects (compile (memory.replace "close %first" "")) "close %first"
-  rejects (compile (memory.replace "wait %a" "wait %a\n  wait %a")) "no pending operation"
+  rejects (compile (memory.replace "wait %a" "wait %a\n  wait %a")) "already waited on %a"
   rejects (compile (memory.replace "release %whole" "")) "unreleased"
   rejects (compile (memory.replace "from 2 count 4" "from 5 count 4")) "outside"
   rejects (compile (memory.replace "split %data at 4" "split %data at 8")) "nonempty"
@@ -146,23 +146,27 @@ private def testCompiler : IO Unit := do
 
 -- Enumerate the small example independently of the interval proofs. Inspect
 -- each source cut, including several cuts with the very same numeric prefix.
-private def checkOwnershipCuts (text : String) : IO Unit := do
+private def checkOwnershipCuts (text : String) (results : Array UInt64) : IO Unit := do
   let src ← IO.ofExcept (Parser.parse text)
   let checked ← IO.ofExcept (compile text)
   let p := checked.program
   for n in [:src.boot.length + 1] do
     let s ← IO.ofExcept (Verify.run src Verify.initial (src.boot.take n))
-    let env ← IO.ofExcept (Check.run p #[] 0 s.code.toList)
+    let env ← IO.ofExcept (Check.run p {} 0 s.code.toList)
     let ctx := s.context
-    ensure (p.ops.extract 0 s.code.size == s.code && env.size == ctx.next) s!"image prefix {n}"
-    let owners := ctx.env.filterMap fun (key, binding) => match binding with
+    ensure (p.ops.extract 0 s.code.size == s.code && env.slots.size == ctx.next) s!"image prefix {n}"
+    let owners := ctx.env.entries.filterMap fun (key, binding) => match binding with
       | .view v => some (key, v)
       | _ => none
     for (name, v) in owners do
       ensure (Ownership.Numeric.regions env v.region == some (v.total, v.shared) &&
         0 < v.count && v.stop ≤ v.total) s!"owner bounds {name} at {n}"
-    for i in [:env.size] do
-      if let some (.region count shared) := env[i]? then
+    for i in [:env.slots.size] do
+      if let some (.region count shared) := env.slots[i]? then
+        let epoch := env.slots.findSome? fun slot => match slot with
+          | .window w => if w.view.region == i then w.right.group? else none
+          | _ => none
+        ensure (Check.activeEpoch env i == epoch) s!"active epoch {i} at {n}"
         for j in [:count] do
           let covering := owners.filter fun (_, v) => v.region == i && v.first ≤ j && j < v.stop
           ensure (covering.length == 1) s!"word {i}/{j} at {n}"
@@ -172,22 +176,24 @@ private def checkOwnershipCuts (text : String) : IO Unit := do
             let numeric := (Check.reserve env v mode).toOption.isSome
             ensure (source == numeric) s!"admission {i}/{j} at {n}"
     let mut loanIds := #[]
-    for (key, b) in ctx.env do
+    for (key, b) in ctx.env.entries do
       let some id := (Ownership.Tickets.ofBinding b).map Prod.fst | continue
-      let agrees := match b, env[id]? with
-        | .pending _ (.task x) _, some (.task y) => x == y
+      let agrees := match b, env.slots[id]? with
+        | .pending _ (.task x) _, some (.task y) | .inputRead _ x _, some (.inputRead y) => x == y
         | .window _ x, some (.window y) | .returned _ x, some (.returned y) => x == y
         | _, _ => false
-      ensure (agrees && !loanIds.contains id) s!"loan {key} at {n}"
+      ensure (agrees && env.active.contains id && !loanIds.contains id) s!"loan {key} at {n}"
       loanIds := loanIds.push id
-    ensure (loanIds.size == (env.filter (·.loan.isSome)).size) s!"outstanding tickets at {n}"
+    ensure (loanIds.size == (env.slots.filter (·.loan.isSome)).size &&
+      loanIds.size == env.active.length) s!"outstanding tickets at {n}"
   for n in [1, 2, 3, 7] do
     let output ← IO.ofExcept (Reference.run checked n)
-    ensure (output.map (·.result) == #[20, 82]) s!"partitioned writes at size {n}"
+    ensure (output.map (·.result) == results) s!"bulk writes at size {n}"
 
 private def testOwnership : IO Unit := do
   let text ← IO.FS.readFile "examples/ownership.llo"
-  checkOwnershipCuts text
+  checkOwnershipCuts text #[20, 82]
+  checkOwnershipCuts (← IO.FS.readFile "examples/jacobi.llo") #[14757395258967642390]
   for (before, after, reason) in [
       ("wait %a", "", "wait %a"),
       ("wait %b", "", "wait %b"),
@@ -201,7 +207,7 @@ private def testOwnership : IO Unit := do
         "uncommitted accumulation epoch"),
       ("close %late", "%x, %y = split %whole at 3", "uncommitted accumulation epoch"),
       ("close %early", "close %early\n  close %early", "open window"),
-      ("release %whole", "release %whole\n  %q = borrow.window read %whole on 0", "live region")] do
+      ("release %whole", "release %whole\n  %q = borrow.window read %whole on 0", "%whole was released")] do
     rejects (compile (text.replace before after)) reason
   let boot := fun body : String => "define llo @boot() {\n" ++ body ++ "\nret void\n}"
   let alloc := "%a = alloc i64 8 across all\n"
@@ -211,11 +217,12 @@ private def testOwnership : IO Unit := do
   let erased ← IO.ofExcept (compile (boot merged))
   ensure (plain.encode == erased.encode && erased.program.ops.size == 2) "erased partitions"
   for name in ["%a", "%b", "%c", "%d", "%e", "%f", "%g"] do
-    rejects (compile (boot (merged ++ s!"\n%q = borrow.window read {name} on 0"))) "live region"
+    let reason := if name == "%g" then "released" else "consumed"
+    rejects (compile (boot (merged ++ s!"\n%q = borrow.window read {name} on 0"))) s!"{name} was {reason}"
     rejects (compile (boot (merged ++ s!"\n{name} = alloc i64 1 across all"))) "duplicate"
   rejects (compile (boot (alloc ++ "%b, %b = split %a at 1"))) "duplicate"
   rejects (compile (boot (alloc ++ "%b, %c = split %a at 0"))) "nonempty"
-  rejects (compile (boot (split ++ "%u, %v = split %a at 2"))) "live region"
+  rejects (compile (boot (split ++ "%u, %v = split %a at 2"))) "%a was consumed by split"
   rejects (compile (boot (split ++ "%x = alloc i64 8 across all\n" ++
     "%l, %r = split %x at 3\n%bad = merge %b, %r"))) "same allocation"
   -- A legal upper-bound cut must not require enumerating the allocation.
@@ -228,20 +235,37 @@ private def testDiagnostics : IO Unit := do
   let boot := fun body : String => "define llo @boot() {\n" ++ body ++ "\nret void\n}"
   let launch := "%a = spawn @square(i64 %pid) on all\n"
   let field := launch ++ "%v = wait %a\n"
+  let alloc := "%x = alloc i64 4 across all\n"
+  let window := fun right => alloc ++ s!"%w = borrow.window {right} %x on 0\n"
   for (body, reason) in [
-      ("wait %a", "no pending"),
-      (launch, "unjoined"),
+      ("wait %a", "no pending operation %a"),
+      (launch ++ "wait %aa", "Check the ticket name. Only %a is pending"),
+      (launch, "line 2: unjoined operation %a at ret void. Use 'wait %a' first"),
+      (window "read", "line 3: unclosed window %w at ret void. Use 'close %w' first"),
+      (alloc, "line 2: unreleased allocation or slice %x at ret void. Use 'release %x' first"),
       (launch ++ launch, "duplicate"),
-      (launch ++ "wait %a\nwait %a", "no pending"),
+      (launch ++ "wait %a\nwait %a", "line 4: already waited on %a at line 3"),
       ("%size = spawn @identity(i64 0) on all", "reserved"),
       ("%a = spawn @bad(i64 9) on 0", "unknown worker"),
       ("%a = spawn @identity(i64 18446744073709551616) on all", "exceeds"),
       (field ++ "release %v\nprint i64 %v", "released"),
       (field ++ "%x = iexchange i64 %v to next", "needs a ring"),
-      ("%x = alloc i64 4 across all\n%w = borrow.window read %x on 0\nrelease %x", "close"),
-      ("%x = alloc i64 4 across all\n%w = borrow.window read %x on 0\nwindow.put i64 3 to %w", "right"),
-      ("%x = alloc i64 4 across all\n%l, %r = split %x at 1\nrelease %l", "merge"),
-      ("call void @MPI_Finalize()", "unsupported")] do
+      (alloc ++ "%j = launch @fill(i64 %v) write %x", "launch takes a literal or %index"),
+      (window "write" ++ "window.put i64 %v to %w", "window.put takes a literal"),
+      (window "read" ++ "release %x", "Use 'close %w' first"),
+      (window "read" ++ "window.put i64 3 to %w", "has 'read' access. Use 'borrow.window write'"),
+      (window "add" ++ "%s = window.sum i64 %w", "has 'add' access. Use 'borrow.window read'"),
+      (window "write" ++ "window.add i64 1 to %w", "has 'write' access. Use 'borrow.window add'"),
+      (window "add" ++ "%g = spawn @identity(i64 1) on 1\n%v = wait %g\nwindow.add i64 %v to %w",
+        "field %v does not cover window borrower"),
+      (alloc ++ "%l, %r = split %x at 1\nrelease %l", "merge"),
+      (alloc ++ "%l, %r = split %x at 1\nrelease %x", "%x was consumed by split on line 3"),
+      ("%g = spawn @identity(i64 1)", "spawn @worker(i64 ARG) on PID_OR_ALL"),
+      ("%g = spawn @identity(i64 1, i64 2) on all", "spawn @worker(i64 ARG) on PID_OR_ALL"),
+      ("%x = alloc i64 4", "alloc i64 COUNT across all"),
+      ("print %v", "print i64 %field"),
+      ("%g = spwan @identity(i64 1) on all", "unknown process instruction 'spwan'"),
+      ("call void @MPI_Finalize()", "unknown process instruction 'call'")] do
     rejects (compile (boot body)) reason
   let both := "system @x = ring 2\n" ++ boot (field ++
       "%r = iexchange i64 %v to next\n%s = iexchange i64 %v to prev\nwait %s\nrelease %v\nwait %r")
@@ -271,7 +295,7 @@ private def testCoTangent : IO Unit := do
     ensure (values.map (·.result) == #[24,48]) "cotangent sums"
     let _ ← IO.ofExcept (specialize q n)
   let early ← IO.FS.readFile "tests/invalid/partial-cotangent.llo"
-  rejects (compile early) "uncommitted accumulation epoch"
+  rejects (compile early) "uncommitted accumulation epoch. Use 'close %second' first"
   rejects (compile (source.replace "window.add i64 %deltas to %many"
                    "%read = borrow.window read %dx on 0")) "conflicts"
   rejects (compile (source.replace "close %many" "close %many\n  window.add i64 1 to %many")) "open window"
@@ -309,6 +333,9 @@ private def testCheckedProgram : IO Unit := do
   let finish := Op.wait 0 .all (some 0)
   checkBad unchecked "live field"
   checkBad ⟨.flat, #[⟨#[], .reg 1⟩], #[], none⟩ "worker register"
+  for count in [Operand.reg 0, .lit 64, .lit 18446744073709551615] do
+    let worker : Worker := ⟨#[⟨.lshr, .reg 0, count⟩], .reg 1⟩
+    checkBad ⟨.flat, #[worker], #[], none⟩ "0..63"
   checkBad ⟨.ring (.fixed 0), #[], #[], none⟩ "ring size"
   checkBad ⟨.grid 0 1 false false, #[], #[], none⟩ "grid size"
   checkBad ⟨.grid 65536 65536 true true, #[], #[], none⟩ "grid size"
@@ -325,11 +352,29 @@ private def testCheckedProgram : IO Unit := do
   checkBad (mk #[start, finish, .exchange 1 0 .next, .release 0]) "field transition"
   checkBad (mk #[start, finish, .release 0, .print 0]) "unavailable field"
   checkBad (mk #[start, finish, .reduce 1 0, .reduce 2 1]) "full field"
+  checkBad (mk #[start, .fieldAdd 1 0 0]) "live field"
+  checkBad (mk #[start, finish, .release 0, .fieldAdd 1 0 0]) "unavailable field"
+  checkBad (mk #[start, finish, .reduce 1 0, .fieldAdd 2 0 1]) "two full fields"
+  checkBad (mk #[start, finish, .fieldAdd 0 0 0]) "fresh site"
   let data := Slice.mk 0 8 0 8 false
   let alloc := Op.memory (.alloc data)
   let read := Window.mk data (.one 0) .read .auto
   let add := Window.mk data .all (.accumulate 1) .auto
   let many := #[alloc, .memory (.borrow 1 add), .memory (.borrow 2 add)]
+  let dst := { data with region := 1 }
+  let inputs := #[alloc, .memory (.alloc dst), .memory (.startRead 2 data)]
+  let launched := inputs.push (.memory (.stencil 3 dst 0 0))
+  let done := launched.push (.memory (.awaitTask 3))
+  checkBad (mk inputs) "missing stencil launch"
+  checkBad (mk (inputs.push (.memory (.stencil 4 dst 0 0)))) "wrong stencil ticket"
+  checkBad (mk (inputs.push (.memory (.stencil 3 dst 1 0)))) "invalid stencil"
+  checkBad (mk (inputs.push (.memory (.stencil 3 data 0 0)))) "conflicting loan"
+  checkBad (mk (launched.push (.memory (.launch 4 data 0 none)))) "conflicting loan"
+  checkBad (mk (launched.push (.memory (.borrow 4 { read with view := dst })))) "conflicting loan"
+  checkBad (mk (launched.push (.memory (.finishRead 2 0)))) "must follow its task wait"
+  checkBad (mk (done.push (.memory (.finishRead 2 1)))) "wrong stencil input"
+  checkBad (mk (done ++ #[.memory (.free 1), .memory (.finishRead 2 0)])) "must follow its task wait"
+  let _ ← IO.ofExcept (mk (done ++ #[.memory (.finishRead 2 0), .memory (.free 0), .memory (.free 1)])).check
   checkBad (mk #[alloc, .memory (.borrow 1 { read with view.first := 8 })]) "invalid slice"
   checkBad (mk #[alloc, .memory (.borrow 1 { read with view.shared := true })]) "invalid slice"
   checkBad (mk #[alloc, .memory (.borrow 1 { read with route := .shared })]) "alloc.shared"
@@ -340,11 +385,22 @@ private def testCheckedProgram : IO Unit := do
   checkBad (mk (many.push (.memory (.close 1 true)))) "commit boundary"
   checkBad (mk (many.push (.memory (.add 1 (.one 0) .pid)))) "participants"
   checkBad (mk (many ++ #[.memory (.close 1 false), .memory (.borrow 3 read)])) "conflicting loan"
+  let shard := Op.memory (.shardSum data 1)
+  let fill := Op.memory (.shardFill data 1)
+  checkBad (mk #[alloc, .memory (.shardSum { data with count := 9 } 1)]) "invalid slice"
+  checkBad (mk #[alloc, .memory (.shardSum data 0)]) "fresh site"
+  checkBad (mk #[alloc, .memory (.free 0), shard]) "invalid allocation"
+  checkBad (mk #[alloc, shard, .release 1, fill]) "unavailable field"
+  checkBad (mk #[alloc, shard, .reduce 2 1, .memory (.shardFill data 2)]) "full field"
+  checkBad (mk #[alloc, shard, .memory (.borrow 2 read), fill]) "conflicting loan"
+  checkBad (mk #[alloc, .memory (.launch 1 data 0 none), .memory (.shardSum data 2)])
+    "conflicting loan"
   let good := mk (many ++ #[.memory (.close 1 false), .memory (.close 2 true), .memory (.free 0)])
   let checked ← IO.ofExcept good.check
   ensure ((← IO.ofExcept (CheckedProgram.decode checked.encode)).program == good) "verified image"
   rejects (CheckedProgram.decode checked.windowImageV2) "unsupported LLVOS image version 2"
   rejects (CheckedProgram.decode checked.imageV3) "unsupported LLVOS image version 3"
+  rejects (CheckedProgram.decode checked.imageV4) "unsupported LLVOS image version 4"
   rejects (CheckedProgram.decode (wireImage good 99)) "unsupported LLVOS image version"
   rejects (CheckedProgram.decode good.encode) "version"
   let shared ← parseFile "examples/shared.llo"
@@ -381,15 +437,18 @@ private def testLaunch : IO Unit := do
   rejects (emit moved 3 2 #[0,1,0]) "needs 136"
   let decoded ← IO.ofExcept (CheckedProgram.decode moved.encode)
   ensure (decoded.encode == moved.encode) "configured image round trip"
-  for bad in ["", ",", "1,", "-1", "2, 0", "2147483647"] do
+  for bad in ["", ",", "1,", "-1", "2, 0", "0_0,1", "2147483647"] do
     rejects (p.configure (some bad) none none) "LLVOS_PLACEMENT"
   for bad in ["1", "1,2,4,0,1", "2,0,0,0,0,0"] do
     let q ← IO.ofExcept (p.configure (some bad) none none)
     rejects (Reference.run q 3) "LLVOS_PLACEMENT"
     rejects (Protocol.bind q 3) "LLVOS_PLACEMENT"
-  for bad in ["", "-1", "18446744073709551616"] do
+  for bad in ["", "-1", "1_0", "18446744073709551616"] do
     rejects (p.configure none (some bad) none) "LLVOS_HOST_LIMIT_BYTES"
   rejects (p.configure none none (some "unknown")) "LLVOS_WINDOW_DISABLE"
+  for line in ["data 1_0 0", "data 1 0_0", "data 1 0 1_0"] do
+    rejects (RankTrace.Event.parse line) "invalid"
+  let _ ← IO.ofExcept (RankTrace.Event.parse "data 01 00 010")
   let flat ← parseFile "examples/hello.llo"
   let flat ← IO.ofExcept (flat.configure (some "1,1") none none)
   ensure ((← IO.ofExcept (Reference.run flat 2)).all (·.rank == 1)) "flat colocation"
@@ -781,6 +840,39 @@ private def testNativeProtocol : IO Unit := do
   rejects (checkFields plan inputs swapped) "logical fields"
   IO.println "Exchange post order, delivery, wait membership and reduction evidence passed"
 
+open Protocol.Native in
+private def testFieldAdd : IO Unit := do
+  let text := "system @s = ring 3
+define llo @boot() {
+  %g = spawn @identity(i64 18446744073709551615) on all
+  %a = wait %g
+  %t = iexchange i64 %a to next
+  %b = field.add i64 %a, %a
+  %c = wait %t
+  %d = field.add i64 %b, %c
+  print i64 %d
+  print i64 %a
+  ret void
+}"
+  for (v, reason) in [("%g", "consumed by wait"), ("%t", "live field")] do
+    rejects (compile (text.replace "%a, %a" s!"%a, {v}")) reason
+  rejects (compile (text.replace "print i64 %d" "release %d\n%e = field.add i64 %d, %b")) "released"
+  rejects (compile (text.replace "%d = field.add i64 %b, %c"
+    "%s = reduce.add i64 %b\n%d = field.add i64 %s, %c")) "two full fields"
+  let p ← IO.ofExcept (compile text)
+  let out ← IO.ofExcept (Reference.run p 4)
+  ensure (out.map (·.result) == Array.replicate 3 18446744073709551613 ++
+    Array.replicate 3 18446744073709551615) "field.add wrapping and preserved inputs"
+  let plan ← IO.ofExcept (Protocol.bind p 4)
+  let inputs ← IO.ofExcept (Reference.protocolInputs p 4)
+  let streams ← (List.finRange 4).mapM fun r => IO.ofExcept (expected plan inputs r)
+  let actual := fun r : Fin 4 => streams[r.val]?.getD #[]
+  let _ ← IO.ofExcept (certify p actual)
+  let corrupt := fun r : Fin 4 => (actual r).map fun e =>
+    if e.kind == "published" && e.handle == 3 then { e with args := e.args.set! 1 42 } else e
+  rejects (checkFields plan inputs corrupt) "logical fields"
+  IO.println "Pointwise addition, wrapped arithmetic and observed field sums passed"
+
 private def testCombinedTrace : IO Unit := do
   let p ← parseFile "examples/mixed.llo"
   let plan ← IO.ofExcept (Protocol.bind p 3)
@@ -944,6 +1036,7 @@ def main : IO Unit := do
   testWindowProtocol
   testNativeTrace
   testNativeProtocol
+  testFieldAdd
   testCombinedTrace
   testLifetime
   testHosts

@@ -93,10 +93,13 @@ private def memory (d : Protocol.Direct S n) (s : Window.Schedule d ops)
       out := out.push ⟨"map-open", i, v.region, #[bytes, 8]⟩
       out := out.push ⟨"lock", i, v.region, #[]⟩
       out := out.push ⟨"domain-sync", i, v.region, #[v.region]⟩
+  | .startRead id v => out := out.push ⟨"stencil-read", i, id, #[v.region]⟩
+  | .finishRead id region => out := out.push ⟨"stencil-return", i, id, #[region]⟩
+  | .stencil id v .. => out := out.push ⟨"task", i, id, #[v.region, id-1]⟩
   | .launch id v .. => out := out.push ⟨"task", i, id, #[v.region]⟩
   | .awaitTask id =>
     let some v := ops.findSome? (fun op => match op with
-      | .memory (.launch k v ..) => if k == id then some v else none
+      | .memory (.launch k v ..) | .memory (.stencil k v ..) => if k == id then some v else none
       | _ => none) | throw "unknown CPU task"
     let parts := Storage.parts d.placement.toHom v
     let count := ((parts.filter (·.device == r.val)).map (·.bytes.length / 8)).sum
@@ -115,6 +118,8 @@ private def memory (d : Protocol.Direct S n) (s : Window.Schedule d ops)
   | _ => pure ()
   for c in controls[i]?.getD #[] do out ← control decls c out
   match op with
+  | .shardSum _ dest =>
+    out := out.push ⟨"field", i, dest, #[(Target.all.localPids d r).length]⟩
   | .sum id dest =>
     let some w := Window.windowAt decls id | throw "unknown reader"
     let count := (w.user.localPids d r).length
@@ -166,6 +171,10 @@ def body (plan : Protocol.Plan S n) (s : Window.Schedule plan.transport ops)
       out := out.push ⟨"waited", i, site, #[]⟩
       if dest.isSome then fields := site :: fields
       else out := out.push ⟨"drop", i, site, #[1]⟩
+    | .fieldAdd dest a b =>
+      fields := dest :: fields
+      out := out.push ⟨"field-add", i, dest, #[a, b]⟩
+      out := out.push ⟨"field", i, dest, #[localPlan.pids.length]⟩
     | .world (.sum dest _ root) =>
       fields := dest :: fields
       out := out.push ⟨"field", i, dest, #[if r.val == root then 1 else 0]⟩
@@ -174,6 +183,7 @@ def body (plan : Protocol.Plan S n) (s : Window.Schedule plan.transport ops)
       out := out.push ⟨"drop", i, site, #[0]⟩
     | .memory action =>
       if let .sum _ dest := action then fields := dest :: fields
+      if let .shardSum _ dest := action then fields := dest :: fields
       out ← memory plan.transport s decls controls r i action out boundedHost
     | .print _ => continue
   out := out.push ⟨"drain", 0, 0, #[0, 0, 0, 0, fields.length]⟩

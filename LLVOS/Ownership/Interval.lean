@@ -24,7 +24,7 @@ theorem across (ok : run source s lines = .ok t) {P : Context → Prop}
   | cons line rest ih =>
     rw [run] at ok
     obtain ⟨u, first, restOk⟩ := bind_ok.mp ok
-    obtain ⟨op, out, h⟩ := step_effect first
+    obtain ⟨op, _, out, h⟩ := step_effect first
     obtain ⟨xs, after⟩ := run_code restOk
     have eq : tail = op.toList ++ xs := by
       apply List.append_cancel_left (as := s.code.toList)
@@ -69,6 +69,29 @@ theorem task_until_wait {dst : Access} (ok : run source s lines = .ok t)
   · exact same
   · cases ending
     exact (noWait (inside _ (by simp))).elim
+
+/-- A worker keeps its input even if an unrelated task reading the same
+    region has already been joined. Only the matching wait can consume the
+    write ticket, which is a prerequisite for returning the read ticket. -/
+theorem stencil_until_wait {job : String} {dst : Slice} (ok : run source s lines = .ok t)
+    {tail : List Op} (code : t.code.toList = s.code.toList ++ tail)
+    (input : s.context.env.lookup k = some (.inputRead id v job))
+    (output : s.context.env.lookup job = some (.pending (id+1) (.task dst) .writer))
+    (noWait : Op.memory (.awaitTask (id+1)) ∉ tail) :
+    t.context.env.lookup k = some (.inputRead id v job) ∧
+    t.context.env.lookup job = some (.pending (id+1) (.task dst) .writer) := by
+  refine across ok (P := fun c => c.env.lookup k = some (.inputRead id v job) ∧
+    c.env.lookup job = some (.pending (id+1) (.task dst) .writer)) code ⟨input, output⟩ ?_
+  intro c d op h inside found
+  constructor
+  · rcases h.retained found.1 trivial with same | ⟨_, _, ending⟩
+    · exact same
+    · cases ending with
+      | finishRead waited => simp [found.2] at waited
+  · rcases h.retained found.2 trivial with same | ⟨_, _, ending⟩
+    · exact same
+    · cases ending
+      exact (noWait (inside _ (by simp))).elim
 
 theorem window_until_close (ok : run source s lines = .ok t)
     {tail : List Op} (code : t.code.toList = s.code.toList ++ tail)
@@ -132,7 +155,7 @@ theorem allocation_order (ok : run source s lines = .ok t) :
   | cons line ls ih =>
     rw [run] at ok
     obtain ⟨u, fst, after⟩ := bind_ok.mp ok
-    obtain ⟨op, out, h⟩ := step_effect fst
+    obtain ⟨op, _, out, h⟩ := step_effect fst
     obtain ⟨xs, eq, bound, ordered⟩ := ih after
     refine ⟨op.toList ++ xs, by rw [eq, out, record_code, List.append_assoc], ?_⟩
     rw [List.filterMap_append]

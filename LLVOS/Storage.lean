@@ -70,8 +70,42 @@ def descriptor {d : Protocol.Direct S n} {w : Window} (id : Nat) (plan : Window.
   [3, id, w.view.region, plan.borrower, rightCode w.right, w.right.group?.getD 0,
     plan.ranks.length, plan.rows.length] ++ plan.ranks.map Fin.val ++ rows
 
+/-- Rows use physical offsets in the local arena. The read separately
+    enumerates every local PID, including those without any borrowed words. -/
+private def shardCommand (d : Protocol.Direct S n) (v : Slice) (field : Nat) (write : Bool) : Command :=
+  let parts := parts d.placement.toHom v
+  { args := fun rank =>
+    let pids := if h : rank < n then
+        if write then [] else Target.all.localPids d ⟨rank, h⟩
+      else []
+    let rows := parts.filter (·.device == rank)
+    [if write then 10 else 9, v.region, field, pids.length, rows.length] ++ pids ++
+      rows.flatMap fun s => [d.index s.owner, s.bytes.start / 8, s.bytes.length / 8] }
+
+/-- Each row names one packed local span and the two input words at its
+    logical boundaries. Adjacent shards need not run on adjacent ranks. -/
+private def stencil (ss : Array (Shard S)) (id : Nat) (dst : Slice) (src worker : Nat) :
+    Command := { worker := some worker, args := fun rank => Id.run do
+  let missing := (2^64 - 1, 2^64 - 1)
+  let mut first := 0
+  let mut rows := #[]
+  for s in ss, i in [:ss.size] do
+    let count := s.bytes.length / 8
+    if s.device == rank then
+      let (left, before) := if i == 0 then missing else
+        match ss[i-1]? with
+        | some prev => (prev.device, prev.bytes.stop / 8 - 1)
+        | none => missing
+      let (right, after) := match ss[i+1]? with
+        | some next => (next.device, next.bytes.start / 8)
+        | none => missing
+      rows := rows.push [s.bytes.start / 8, count, first, left, before, right, after]
+    first := first + count
+  return [12, id, src, dst.region, dst.total, rows.size] ++ rows.toList.flatten }
+
 private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
-    (op : MemoryOp) (domains : Array Nat) : Except String (Command × Window.Builder d) := do
+    (op : MemoryOp) (domains : Array Nat) (legacyRma : Bool) :
+    Except String (Command × Window.Builder d) := do
   let φ := d.placement.toHom
   match op with
   | .alloc v =>
@@ -90,10 +124,15 @@ private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
       let rows := spans.toList.filter (·.1 == rank)
       [1, id, v.region, if value.isNone then 1 else 0, (value.getD 0).toNat, v.count, rows.length] ++
         rows.flatMap Prod.snd }, t)
+  | .startRead id v => return (fixed [11, id, v.region], t)
+  | .stencil id dst src k => return (stencil (shards φ dst.total).toArray id dst src k, t)
+  | .finishRead id region => return (fixed [13, id, region], t)
   | .awaitTask id => return (fixed [2, id], t)
   | .borrow id w =>
-    let plan ← Window.prepare d id w domains
+    let plan ← Window.prepare d id w domains legacyRma
     return (fixed (descriptor id plan), t.start i id plan)
+  | .shardSum v dest => return (shardCommand d v dest false, t)
+  | .shardFill v src => return (shardCommand d v src true, t)
   | .sum id dest => return (fixed [4, id, dest], t.issue i id)
   | .put id value => return (fixed [5, id, value.toNat], t.issue i id)
   | .add id contributors value =>
@@ -111,7 +150,8 @@ private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
 
 /-- The same typed plan supplies the ABI rows and the checked epoch.
     Only compact site lists and fragment descriptors are needed here. -/
-def commands (p : CheckedProgram) (d : Protocol.Direct S n) (domains : Array Nat := #[]) :
+def commands (p : CheckedProgram) (d : Protocol.Direct S n) (domains : Array Nat := #[])
+    (version := CheckedProgram.imageVersion) :
     Except String (Array Command × Window.Schedule d p.program.ops) := do
   if !domains.isEmpty then RankTrace.checkDomains p.program.needsDomains n domains
   let mut usage : Usage := { live := Array.replicate (max 1 domains.size) 0 }
@@ -119,7 +159,7 @@ def commands (p : CheckedProgram) (d : Protocol.Direct S n) (domains : Array Nat
   let mut t : Window.Builder d := {}
   for op in p.program.ops, i in [:p.program.ops.size] do
     if let .memory action := op then
-      let (cmd, next) ← prepare d t i action domains
+      let (cmd, next) ← prepare d t i action domains (version < 5)
       if let some limit := p.program.policy.hostLimit then
         usage ← usage.step limit cmd action
       cmds := cmds.push cmd

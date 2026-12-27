@@ -2,6 +2,7 @@ module
 
 public import LLVOS.Parser
 public import LLVOS.Checked
+public import Std.Data.TreeMap.Lemmas
 
 @[expose] public section
 
@@ -15,6 +16,7 @@ namespace Verify
 
 inductive Binding where
   | field (id : Nat) (target : Target) (access : Access)
+  | inputRead (id : Nat) (view : Slice) (job : String)
   | pending (id : Nat) (token : Completion) (destination : Access)
   | view (range : Slice)
   | window (id : Nat) (w : Window)
@@ -23,77 +25,155 @@ inductive Binding where
 
 def Binding.loan : Binding → Option Loan
   | .pending _ (.task v) _ => some ⟨v, .write⟩
+  | .inputRead _ v _ => some ⟨v, .read⟩
   | .window _ w | .returned _ w => some ⟨w.view, w.right⟩
   | _ => none
+
+/-- Keep all names for SSA, but scan only the outstanding range loans on
+    each reservation. A timestamp preserves newest-first diagnostic order. -/
+structure Environment where
+  table : Std.TreeMap String (Nat × Binding) := {}
+  clock : Nat := 0
+  active : List String := []
+  covers : ∀ {k i b}, table[k]? = some (i, b) → b.loan.isSome → k ∈ active := by simp
+  distinct : active.Nodup := by simp
+
+def Environment.lookup (e : Environment) (k : String) : Option Binding :=
+  e.table[k]?.map Prod.snd
+
+def Environment.entries (e : Environment) : List (String × Binding) :=
+  (e.table.toList.mergeSort fun x y => x.2.1 >= y.2.1).map fun (k, _, b) => (k, b)
+
+def Environment.loans (e : Environment) : List (String × Binding) :=
+  e.active.filterMap fun k => (e.lookup k).map (k, ·)
+
+def Environment.set (e : Environment) (k : String) (b : Binding) : Environment where
+  table := e.table.insert k (e.clock, b)
+  clock := e.clock + 1
+  active := if b.loan.isSome then k :: e.active.erase k else e.active.erase k
+  covers := by
+    intro a i v found loan
+    simp only [Std.TreeMap.getElem?_insert, Std.compare_eq_iff_eq] at found
+    split at found
+    next same =>
+      cases found
+      simp [loan, same]
+    next ne =>
+      have mem := List.mem_erase_of_ne (Ne.symm ne) |>.mpr (e.covers found loan)
+      split <;> simp [mem]
+  distinct := by
+    split
+    · exact List.nodup_cons.mpr ⟨e.distinct.not_mem_erase, e.distinct.erase _⟩
+    · exact e.distinct.erase _
+
+theorem Environment.lookup_set (e : Environment) (k : String) (b : Binding) (a : String) :
+    (e.set k b).lookup a = if a = k then some b else e.lookup a := by
+  simp only [lookup, set, Std.TreeMap.getElem?_insert, Std.compare_eq_iff_eq]
+  by_cases h : a = k
+  · simp [h]
+  · simp [h, Ne.symm h]
+
+theorem Environment.active_of_loan {e : Environment} {k : String} {b : Binding}
+    (h : e.lookup k = some b) (l : b.loan.isSome) : k ∈ e.active := by
+  obtain ⟨⟨i, v⟩, found, rfl⟩ := Option.map_eq_some_iff.mp h
+  exact e.covers found l
 
 /-- The next site is shared by allocations, asynchronous tickets and fields.
     Consumed names remain in scope to prevent rebinding. -/
 structure Context where
-  env : List (String × Binding) := []
+  env : Environment := {}
   world : World := .cold
   next : Nat := 0
 
 def Context.set (c : Context) (name : String) (b : Binding) : Context :=
-  { c with env := (name, b) :: c.env.eraseP (·.1 == name) }
+  { c with env := c.env.set name b }
 
-def Context.fresh (c : Context) (v : String) : Except String Unit := do
+def Context.fresh (c : Context) (v : String) : Except Diagnostic Unit := do
   Parser.name '%' v
   if ["%pid", "%nodes", "%rank", "%size", "%index"].contains v || (c.env.lookup v).isSome then
-    throw s!"duplicate or reserved name {v}"
+    throw <| diagnostic .duplicateName s!"duplicate or reserved name {v}" [v]
 
-def Context.event (c : Context) (e : Event) : Except String Context := do
-  let some w := c.world.step e | throw s!"invalid world transition {repr e}"
+def Context.event (c : Context) (e : Event) : Except Diagnostic Context := do
+  let some w := c.world.step e | throw <| diagnostic .resourceState s!"invalid world transition {repr e}"
   return { c with world := w }
 
-def Context.field (c : Context) (v : String) : Except String (Nat × Target × Access) := do
+def Context.field (c : Context) (v : String) : Except Diagnostic (Nat × Target × Access) := do
   match c.env.lookup v with
-  | some (.field _ _ .released) => throw s!"use of released field {v}"
-  | some (.field _ _ .writer) => throw s!"field {v} has an exclusive borrow"
+  | some (.field _ _ .released) => throw <| diagnostic .resourceState s!"use of released field {v}" [v]
+  | some (.field _ _ .writer) => throw <| diagnostic .resourceState s!"field {v} has an exclusive borrow" [v]
   | some (.field id target access) => return (id, target, access)
-  | _ => throw s!"expected a live field, got {v}"
+  | _ => throw <| diagnostic .invalidReference s!"expected a live field, got {v}" [v]
 
-def Context.access (c : Context) (v : String) (action : Action) : Except String Context := do
+def prerequisite (code : DiagnosticCode) (message action : String)
+    (names : List String) : Diagnostic :=
+  let steps := names.map fun name => s!"{action} {name}"
+  match steps with
+  | [] => diagnostic code message
+  | [step] => diagnostic code message names (some s!"Use '{step}' first") (some step)
+  | _ => diagnostic code message names (some ("Use '" ++ String.intercalate "' and '" steps ++ "' first"))
+
+def Context.borrowed (c : Context) (v : String) (message : String) : Diagnostic :=
+  let requests := c.env.entries.filterMap fun (name, b) => match b with
+    | .pending _ (.request src) _ => if src == v then some name else none
+    | _ => none
+  prerequisite .loanConflict message "wait" requests
+
+def Context.access (c : Context) (v : String) (action : Action) : Except Diagnostic Context := do
   let (id, t, a) ← c.field v
-  let some a' := a.step action | throw s!"field {v} is still borrowed"
+  let some a' := a.step action | throw <| c.borrowed v s!"field {v} is still borrowed"
   return c.set v (.field id t a')
 
-def Context.issue (c : Context) (v : String) (token : Completion) : Except String Context := do
+def Context.issue (c : Context) (v : String) (token : Completion) : Except Diagnostic Context := do
   c.fresh v
   let c ← c.event .start
-  let some dst := Access.owned.step .borrowWrite | throw "cannot reserve destination"
+  let some dst := Access.owned.step .borrowWrite |
+    throw <| diagnostic .resourceState "cannot reserve destination"
   let c := c.set v (.pending c.next token dst)
   return { c with next := c.next + 1 }
 
 def Context.publish (c : Context) (id : Nat) (members : Target) (ready : Access)
-    (dest : Option String) : Except String (Context × Op) := do
+    (dest : Option String) : Except Diagnostic (Context × Op) := do
   let mut c := c
   if let some result := dest then
     c.fresh result
     c := c.set result (.field id members ready)
   return (c, .wait id members (dest.map fun _ => id))
 
+def Context.unknownTicket (c : Context) (v : String) : Diagnostic :=
+  let pending := c.env.entries.filterMap fun (name, b) => match b with
+    | .pending .. => some name
+    | _ => none
+  let hint := match pending with
+    | [] => "Start an operation before waiting for it"
+    | [name] => s!"Check the ticket name. Only {name} is pending"
+    | names => "Check the ticket name against " ++ String.intercalate ", " names
+  diagnostic .unknownTicket s!"no pending operation {v}" [v] (some hint)
+
 def Context.wait (c : Context) (v : String) (dest : Option String) :
-    Except String (Context × Op) := do
-  let some (.pending id token dst) := c.env.lookup v | throw s!"no pending operation {v}"
-  let some ready := dst.step .endWrite | throw "invalid pending destination"
+    Except Diagnostic (Context × Op) := do
+  let some (.pending id token dst) := c.env.lookup v | throw (c.unknownTicket v)
+  let some ready := dst.step .endWrite | throw <| diagnostic .resourceState "invalid pending destination" [v]
   let mut c ← c.event .complete
   c := c.set v .consumed
   if let .task _ := token then
-    if dest.isSome then throw "a memory task returns its loan without a result field"
+    if dest.isSome then
+      throw <| diagnostic .invalidArgument
+        "a memory task returns its loan without a result field" [v] (some s!"Use 'wait {v}'")
     return (c, .memory (.awaitTask id))
   if let .request source := token then c ← c.access source .endRead
   c.publish id (match token with | .group t => t | _ => Target.all) ready dest
 
-def target (layout : Layout) (s : String) : Except String Target := do
+def target (layout : Layout) (s : String) : Except Diagnostic Target := do
   if s == "all" then return .all
   let pid ← Parser.number s 2147483646
   if let .ring (.fixed m) := layout then
-    if pid ≥ m then throw s!"logical process {pid} outside ring of size {m}"
+    if pid ≥ m then throw <| diagnostic .invalidTarget s!"logical process {pid} outside ring of size {m}"
   if let .grid rows cols .. := layout then
-    if pid ≥ rows * cols then throw s!"logical process {pid} outside grid of size {rows * cols}"
+    if pid ≥ rows * cols then
+      throw <| diagnostic .invalidTarget s!"logical process {pid} outside grid of size {rows * cols}"
   return .one pid
 
-def argument (c : Context) (t : Target) (s : String) : Except String Arg := do
+def argument (c : Context) (t : Target) (s participant : String) : Except Diagnostic Arg := do
   match s with
   | "%pid" => return .pid
   | "%nodes" => return .nodes
@@ -102,38 +182,64 @@ def argument (c : Context) (t : Target) (s : String) : Except String Arg := do
   | _ =>
     if s.startsWith "%" then
       let (id, domain, _) ← c.field s
-      unless domain == .all || domain == t do throw s!"field {s} does not cover spawn target"
+      unless domain == .all || domain == t do
+        let required := match t with | .all => "all PIDs" | .one i => s!"PID {i}"
+        throw <| diagnostic .targetMismatch s!"field {s} does not cover {participant}" [s]
+          (some s!"Use a field covering {required} or a literal")
       return .field id
     return .lit (← Parser.literal s)
 
 def conflicts (loan : Loan) (entry : String × Binding) : Bool :=
   entry.2.loan.any fun held => !loan.compatible held
 
-def Context.available (c : Context) (loan : Loan) : Except String Unit := do
-  let some (name, b) := c.env.find? (conflicts loan) | return ()
-  if let .returned .. := b then
-    throw s!"range still belongs to the uncommitted accumulation epoch of {name}"
-  let action := match b with | .window .. => "close" | _ => "wait"
-  throw s!"range [{loan.view.first},{loan.view.stop}) conflicts with {name}. Use '{action} {name}' first"
+def openInGroup (group : Nat) (entry : String × Binding) : Bool :=
+  match entry.2 with
+  | .window _ other => other.right.group? == some group
+  | _ => false
 
-def Context.view (c : Context) (v : String) : Except String Slice := do
-  let some (.view x) := c.env.lookup v | throw s!"expected a live region or slice, got {v}"
+def Context.uncommitted (c : Context) (w : Window) (message : String) : Diagnostic :=
+  let handles := w.right.group?.toList.flatMap fun group =>
+    (c.env.loans.filter (openInGroup group)).map Prod.fst
+  prerequisite .uncommittedEpoch message "close" handles
+
+def Context.available (c : Context) (loan : Loan) : Except Diagnostic Unit := do
+  let some (name, b) := c.env.loans.find? (conflicts loan) | return ()
+  let range := s!"range [{loan.view.first},{loan.view.stop})"
+  if let .returned _ w := b then
+    throw <| c.uncommitted w s!"{range} still belongs to an uncommitted accumulation epoch"
+  let name := match b with | .inputRead _ _ job => job | _ => name
+  let action := match b with | .window .. => "close" | _ => "wait"
+  throw <| prerequisite .loanConflict s!"{range} conflicts with {name}" action [name]
+
+def Context.view (c : Context) (v : String) : Except Diagnostic Slice := do
+  let some (.view x) := c.env.lookup v |
+    throw <| diagnostic .invalidReference s!"expected a live region or slice, got {v}" [v]
   return x
 
+def rightName : Right → String
+  | .read => "read"
+  | .write => "write"
+  | .accumulate _ => "add"
+
+def wrongRight (v : String) (actual : Right) (needed : String) : Diagnostic :=
+  diagnostic .windowRight s!"window {v} has '{rightName actual}' access" [v]
+    (some s!"Use 'borrow.window {needed}' to grant the required right")
+
 def Context.window (c : Context) (v : String) (right : Right) :
-    Except String (Nat × Window) := do
-  let some (.window id w) := c.env.lookup v | throw s!"expected an open window, got {v}"
-  unless w.right == right do throw s!"incorrect access right for window {v}"
+    Except Diagnostic (Nat × Window) := do
+  let some (.window id w) := c.env.lookup v |
+    throw <| diagnostic .invalidReference s!"expected an open window, got {v}" [v]
+  unless w.right == right do throw <| wrongRight v w.right (rightName right)
   return (id, w)
 
-def Context.define (c : Context) (name : String) (b : Binding) : Except String Context := do
+def Context.define (c : Context) (name : String) (b : Binding) : Except Diagnostic Context := do
   c.fresh name
   return { c.set name b with next := c.next + 1 }
 
 /-- The first additive borrow issues an identity. Further contributors on
     this allocation join that epoch until the last handle closes. -/
 def Context.epoch (c : Context) (region : Nat) : Nat :=
-  (c.env.findSome? fun (_, b) => match b with
+  (c.env.loans.findSome? fun (_, b) => match b with
     | .window _ w => if w.view.region == region then w.right.group? else none
     | _ => none).getD c.next
 
@@ -142,20 +248,22 @@ def Binding.settle (group : Nat) : Binding → Binding
     if w.right.group? == some group then .consumed else .returned id w
   | b => b
 
+def Environment.commit (e : Environment) (group : Nat) (name : String) : Environment :=
+  match e.lookup name with
+  | some (.returned _ w) =>
+    if w.right.group? == some group then e.set name .consumed else e
+  | _ => e
+
 def Context.settle (c : Context) (group : Nat) : Context :=
-  { c with env := c.env.map fun (name, b) => (name, b.settle group) }
+  { c with env := c.env.active.foldl (fun e k => e.commit group k) c.env }
 
-def openInGroup (group : Nat) (entry : String × Binding) : Bool :=
-  match entry.2 with
-  | .window _ other => other.right.group? == some group
-  | _ => false
-
-def Context.close (c : Context) (win : String) : Except String (Context × Op) := do
-  let some (.window id w) := c.env.lookup win | throw s!"expected an open window, got {win}"
+def Context.close (c : Context) (win : String) : Except Diagnostic (Context × Op) := do
+  let some (.window id w) := c.env.lookup win |
+    throw <| diagnostic .invalidReference s!"expected an open window, got {win}" [win]
   let c ← c.event .complete
   let c := c.set win .consumed
   let some group := w.right.group? | return (c, .memory (.close id true))
-  if c.env.any (openInGroup group) then
+  if c.env.loans.any (openInGroup group) then
     return (c.set win (.returned id w), .memory (.close id false))
   return (c.settle group, .memory (.close id true))
 
@@ -169,27 +277,28 @@ structure Selection (parent : Slice) where
   within : Within window.view parent
 
 def selectRange (v : Slice) (args : List String) :
-    Except String ({ x : Slice // Within x v } × List String) := do
+    Except Diagnostic ({ x : Slice // Within x v } × List String) := do
   if let "from" :: start :: "count" :: length :: rest := args then
     let i ← Parser.number start v.count
     let n ← Parser.number length v.count
     if h : 0 < n ∧ i + n ≤ v.count then
       return (⟨{ v with first := v.first + i, count := n },
         by simp [Within, Slice.stop, h.1, h.2, Nat.add_assoc]⟩, rest)
-    throw "window outside borrowed range"
+    throw <| diagnostic .invalidRange "window outside borrowed range"
   if h : 0 < v.count then
     return (⟨v, by simp [Within, h]⟩, args)
-  throw "empty window"
+  throw <| diagnostic .invalidRange "empty window"
 
 def windowSpec (c : Context) (layout : Layout) (v : Slice) (access : String)
-    (args : List String) : Except String (Selection v) := do
+    (args : List String) : Except Diagnostic (Selection v) := do
   let right : Right ← match access with
     | "read" => pure .read
     | "write" => pure .write
     | "add" => pure (.accumulate (c.epoch v.region))
-    | _ => throw "expected read, write or add"
+    | _ => throw <| diagnostic .windowRight "expected read, write or add"
   let (range, rest) ← selectRange v args
-  let "on" :: who :: rest := rest | throw "expected 'on PID' after window range"
+  let "on" :: who :: rest := rest |
+    throw <| diagnostic .malformedInstruction "expected '[from OFFSET count LENGTH] on PID' after window source"
   let user ← target layout who
   let route ← match rest with
     | [] => pure Route.auto
@@ -197,9 +306,9 @@ def windowSpec (c : Context) (layout : Layout) (v : Slice) (access : String)
     | ["via", "messages"] => pure Route.messages
     | ["via", "rma"] => pure Route.rma
     | ["via", "shared"] => pure Route.shared
-    | _ => throw "expected via local, shared, rma or messages"
+    | _ => throw <| diagnostic .windowMode "expected via local, shared, rma or messages"
   let w : Window := ⟨range.val, user, right, route⟩
-  w.checkMode
+  w.checkMode.mapError (diagnostic .windowMode ·)
   return ⟨w, range.property⟩
 
 /-- One source instruction. Partition changes have no numeric opcode.
@@ -208,6 +317,9 @@ inductive Instruction where
   | split (left right src cut : String)
   | merge (dst left right : String)
   | alloc (dst : String) (n : Nat) (shared : Bool)
+  | startRead (job src : String)
+  | stencil (job dst : String) (worker : Nat)
+  | finishRead (job : String)
   | launch (job src : String) (worker : Nat) (value : Option UInt64)
   | borrow (dst src access : String) (args : List String)
   | close (name : String)
@@ -215,47 +327,111 @@ inductive Instruction where
   | spawn (job : String) (worker : Nat) (arg : Arg) (t : Target)
   | exchange (job src : String) (field : Nat) (dir : Direction)
   | wait (job : String) (dest : Option String)
+  | fieldAdd (dest : String) (left right : Nat)
   | reduce (dest : String) (field : Nat)
   | print (field : Nat)
   | sum (dest : String) (handle : Nat) (user : Target)
+  | shardSum (dest src : String)
+  | shardFill (dst : String) (field : Nat)
   | put (handle : Nat) (value : UInt64)
   | add (handle : Nat) (users : Target) (arg : Arg)
 
+def forms : String → List String
+  | "split" => ["%left, %right = split %region at COUNT"]
+  | "merge" => ["%region = merge %left, %right"]
+  | "alloc" => ["%region = alloc i64 COUNT across all"]
+  | "alloc.shared" => ["%region = alloc.shared i64 COUNT across all"]
+  | "launch" => ["%job = launch @worker(i64 ARG) write %region",
+      "%job = launch @worker(i64 neighbors %input) write %output"]
+  | "borrow.window" => ["%w = borrow.window RIGHT %region [from OFFSET count LENGTH] on PID [via ROUTE]"]
+  | "shard.sum" => ["%v = shard.sum i64 %region"]
+  | "shard.fill" => ["shard.fill i64 %field to %region"]
+  | "window.sum" => ["%v = window.sum i64 %w"]
+  | "window.put" => ["window.put i64 LITERAL to %w"]
+  | "window.add" => ["window.add i64 ARG to %w"]
+  | "close" => ["close %w"]
+  | "spawn" => ["%g = spawn @worker(i64 ARG) on PID_OR_ALL"]
+  | "wait" => ["wait %ticket", "%v = wait %ticket"]
+  | "iexchange" =>
+    ["%t = iexchange i64 %v to DIRECTION [via host]",
+     "%n, %s, %w, %e = iexchange i64 %v to neighbors [via host]"]
+  | "field.add" => ["%v = field.add i64 %left, %right"]
+  | "reduce.add" => ["%v = reduce.add i64 %field"]
+  | "print" => ["print i64 %field"]
+  | "release" => ["release %name"]
+  | "ret" => ["ret void"]
+  | _ => []
+
+def malformed (words : List String) : Diagnostic :=
+  let head := words.headD ""
+  let rhs := match words.dropWhile (· != "=") with
+    | _ :: word :: _ => word
+    | _ => head
+  let op := if (forms head).isEmpty then rhs else head
+  let expected := forms op
+  if expected.isEmpty then
+    diagnostic .unknownInstruction s!"unknown process instruction '{op}'"
+  else
+    diagnostic .malformedInstruction s!"malformed '{op}' instruction" []
+      (some ("Expected '" ++ String.intercalate "' or '" expected ++ "'"))
+
+def literalArg (value expected : String) : Except Diagnostic UInt64 :=
+  (Parser.literal value).mapError fun d =>
+    if value.startsWith "%" then diagnostic .invalidArgument s!"invalid argument '{value}'" [value] (some expected)
+    else { d with suggestion := some expected }
+
 def resolve (p : Parser.Source) (c : Context) (words : List String) :
-    Except String Instruction := do
+    Except Diagnostic Instruction := do
   match words with
   | [a, ",", b, "=", "split", src, "at", k] => return .split a b src k
   | [dest, "=", "merge", a, ",", b] => return .merge dest a b
   | [v, "=", alloc, "i64", count, "across", "all"] =>
-    unless alloc == "alloc" || alloc == "alloc.shared" do throw s!"unknown allocator {alloc}"
+    unless alloc == "alloc" || alloc == "alloc.shared" do throw (malformed words)
     return .alloc v (← Parser.number count (2^60-1)) (alloc == "alloc.shared")
+  | ["stencil input", job, src] => return .startRead job src
+  | ["stencil return", job] => return .finishRead job
+  | [job, "=", "launch", fn, "(", "i64", "neighbors", _, ")", "write", dst] =>
+    let some k := p.workers.findIdx? (·.1 == fn) |
+      throw <| diagnostic .unknownWorker s!"unknown worker {fn}" [fn]
+    return .stencil job dst k
   | [v, "=", "launch", fn, "(", "i64", x, ")", "write", dst] =>
-    let some k := p.workers.findIdx? (·.1 == fn) | throw s!"unknown worker {fn}"
-    let arg ← if x == "%index" then pure none else do pure (some (← Parser.literal x))
+    let some k := p.workers.findIdx? (·.1 == fn) |
+      throw <| diagnostic .unknownWorker s!"unknown worker {fn}" [fn]
+    let arg ← if x == "%index" then pure none
+      else some <$> literalArg x "launch takes a literal or %index, or use neighbors %input for a stencil"
     return .launch v dst k arg
   | v :: "=" :: "borrow.window" :: access :: src :: rest =>
     return .borrow v src access rest
+  | [v, "=", "shard.sum", "i64", src] => return .shardSum v src
+  | ["shard.fill", "i64", src, "to", dst] =>
+    let (id, t, _) ← c.field src
+    unless t == .all do
+      throw <| diagnostic .targetMismatch "shard.fill requires one value per logical node" [src]
+    return .shardFill dst id
   | [v, "=", "window.sum", "i64", win] =>
     let (id, w) ← c.window win .read
     return .sum v id w.user
   | ["window.put", "i64", value, "to", win] =>
     let (id, _) ← c.window win .write
-    return .put id (← Parser.literal value)
+    return .put id (← literalArg value "window.put takes a literal")
   | ["window.add", "i64", value, "to", win] =>
-    let some (.window id w) := c.env.lookup win | throw s!"expected an open window, got {win}"
-    unless w.right.group?.isSome do throw s!"expected an additive window, got {win}"
-    return .add id w.user (← argument c w.user value)
+    let some (.window id w) := c.env.lookup win |
+      throw <| diagnostic .invalidReference s!"expected an open window, got {win}" [win]
+    unless w.right.group?.isSome do throw <| wrongRight win w.right "add"
+    return .add id w.user (← argument c w.user value "window borrower")
   | ["close", win] => return .close win
   | [v, "=", "spawn", fn, "(", "i64", x, ")", "on", place] =>
-    let some worker := p.workers.findIdx? (·.1 == fn) | throw s!"unknown worker {fn}"
+    let some worker := p.workers.findIdx? (·.1 == fn) |
+      throw <| diagnostic .unknownWorker s!"unknown worker {fn}" [fn]
     let t ← target p.system place
-    return .spawn v worker (← argument c t x) t
+    return .spawn v worker (← argument c t x "spawn target") t
   | [v, "=", "wait", group] => return .wait group (some v)
   | ["wait", group] => return .wait group none
   | v :: "=" :: "iexchange" :: "i64" :: src :: "to" :: dir :: more =>
-    if let .flat := p.system then throw "exchange needs a ring or grid topology"
+    if let .flat := p.system then throw <| diagnostic .invalidTarget "exchange needs a ring or grid topology"
     let (id, t, _) ← c.field src
-    unless t == .all do throw "exchange requires one value per logical node"
+    unless t == .all do
+      throw <| diagnostic .targetMismatch "exchange requires one value per logical node" [src]
     let dir ← match dir with
       | "next" => pure Direction.next
       | "prev" => pure Direction.prev
@@ -263,45 +439,83 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
       | "south" => pure Direction.south
       | "west" => pure Direction.west
       | "east" => pure Direction.east
-      | _ => throw "unknown exchange direction"
-    unless p.system.directions.contains dir do throw "direction outside system topology"
-    unless more == [] || more == ["via", "host"] do throw "v0.1.0 supports CPU exchange only"
+      | _ => throw <| diagnostic .invalidTarget "unknown exchange direction"
+    unless p.system.directions.contains dir do
+      throw <| diagnostic .invalidTarget "direction outside system topology"
+    unless more == [] || more == ["via", "host"] do
+      throw <| diagnostic .invalidTarget "v0.1.0 supports CPU exchange only"
     return .exchange v src id dir
+  | [v, "=", "field.add", "i64", a, ",", b] =>
+    let (left, ta, _) ← c.field a
+    let (right, tb, _) ← c.field b
+    unless ta == .all && tb == .all do
+      throw <| diagnostic .targetMismatch "field.add requires two full fields" [a, b]
+        (some "Provide one value per logical PID on each side")
+    return .fieldAdd v left right
   | [v, "=", "reduce.add", "i64", src] =>
     let (id, t, _) ← c.field src
-    unless t == .all do throw "reduce requires one value per logical node"
+    unless t == .all do
+      throw <| diagnostic .targetMismatch "reduce requires one value per logical node" [src]
     return .reduce v id
   | ["print", "i64", field] => return .print (← c.field field).1
   | ["release", field] => return .release field
-  | _ =>
-    if words.contains "split" || words.contains "merge" then throw "malformed split or merge"
-    throw "unsupported or malformed process instruction"
+  | _ => throw (malformed words)
+
+/-- Reserved, unspellable key for the read half of a stencil. -/
+def inputKey (job : String) := "input " ++ job
 
 /-- Apply precisely one checked source step, including erased operations. -/
-def execute (layout : Layout) (c : Context) : Instruction → Except String (Context × Option Op)
+def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic (Context × Option Op)
   | .split a b src k => do
     let v ← c.view src
     c.available ⟨v, .write⟩
     let n ← Parser.number k v.count
-    unless 0 < n && n < v.count do throw "split must create two nonempty views"
+    unless 0 < n && n < v.count do
+      throw <| diagnostic .invalidRange "split must create two nonempty views" [src]
     c.fresh a
     c.fresh b
-    if a == b then throw s!"duplicate or reserved name {b}"
+    if a == b then throw <| diagnostic .duplicateName s!"duplicate or reserved name {b}" [b]
     let c := (c.set src .consumed).set a (.view { v with count := n })
     return (c.set b (.view { v with first := v.first + n, count := v.count - n }), none)
   | .merge dest a b => do
     let x ← c.view a
     let y ← c.view b
     unless x.region == y.region && x.stop == y.first do
-      throw "merge requires adjacent ordered slices of the same allocation"
+      throw <| diagnostic .invalidRange "merge requires adjacent ordered slices of the same allocation" [a, b]
     let v := { x with count := x.count + y.count }
     c.available ⟨v, .write⟩
     c.fresh dest
     return (((c.set a .consumed).set b .consumed).set dest (.view v), none)
   | .alloc v n shared => do
-    if n == 0 then throw "empty allocation"
+    if n == 0 then throw <| diagnostic .invalidRange "empty allocation" [v]
     let view := Slice.mk c.next n 0 n shared
     return (← c.define v (.view view), some (.memory (.alloc view)))
+  | .startRead job src => do
+    let v ← c.view src
+    unless v.first == 0 && v.count == v.total && 2 ≤ v.count do
+      throw <| diagnostic .invalidRange "neighbors requires a complete input of at least two words" [src]
+    c.available ⟨v, .read⟩
+    c.fresh job
+    unless (c.env.lookup (inputKey job)).isNone do
+      throw <| diagnostic .duplicateName s!"duplicate job {job}" [job]
+    let c' := c.set (inputKey job) (.inputRead c.next v job)
+    return ({ c' with next := c.next + 1 }, some (.memory (.startRead c.next v)))
+  | .stencil job dst k => do
+    let some (.inputRead id input _) := c.env.lookup (inputKey job) |
+      throw <| diagnostic .resourceState "missing stencil input" [job]
+    let v ← c.view dst
+    unless id+1 == c.next && v.first == 0 && v.count == v.total && v.count == input.count do
+      throw <| diagnostic .invalidRange "neighbors requires two complete regions of equal size" [dst]
+    if input.region == v.region then
+      throw <| diagnostic .invalidRange "neighbors requires distinct input and output regions" [dst]
+    c.available ⟨v, .write⟩
+    return (← c.issue job (.task v), some (.memory (.stencil c.next v input.region k)))
+  | .finishRead job => do
+    let some (.inputRead id v saved) := c.env.lookup (inputKey job) |
+      throw <| diagnostic .resourceState "missing stencil input" [job]
+    let some .consumed := c.env.lookup saved |
+      throw <| diagnostic .resourceState "stencil input still in use" [job]
+    return (c.set (inputKey job) .consumed, some (.memory (.finishRead id v.region)))
   | .launch v dst k arg => do
     let view ← c.view dst
     c.available ⟨view, .write⟩
@@ -319,7 +533,7 @@ def execute (layout : Layout) (c : Context) : Instruction → Except String (Con
   | .release field => do
     if let some (.view view) := c.env.lookup field then
       unless view.first == 0 && view.count == view.total do
-        throw "merge the complete allocation before releasing it"
+        throw <| diagnostic .invalidRange "merge the complete allocation before releasing it" [field]
       c.available ⟨view, .write⟩
       return (c.set field .consumed, some (.memory (.free view.region)))
     let (id, _, _) ← c.field field
@@ -332,60 +546,151 @@ def execute (layout : Layout) (c : Context) : Instruction → Except String (Con
   | .wait group dest => do
     let (c, op) ← c.wait group dest
     return (c, some op)
+  | .fieldAdd v a b => do
+    return (← c.define v (.field c.next .all .owned), some (.fieldAdd c.next a b))
   | .reduce v id => do
     return (← c.define v (.field c.next (.one 0) .owned), some (.reduce c.next id))
   | .print id => .ok (c, some (.print id))
+  | .shardSum dst src => do
+    let view ← c.view src
+    c.available ⟨view, .read⟩
+    return (← c.define dst (.field c.next .all .owned), some (.memory (.shardSum view c.next)))
+  | .shardFill dst id => do
+    let view ← c.view dst
+    c.available ⟨view, .write⟩
+    return (c, some (.memory (.shardFill view id)))
   | .sum v id t => do
     return (← c.define v (.field c.next t .owned), some (.memory (.sum id c.next)))
   | .put id value => .ok (c, some (.memory (.put id value)))
   | .add id users arg => .ok (c, some (.memory (.add id users arg)))
 
-/-- The context after a source prefix and the exact numeric prefix it
-    emitted. In particular the context can change without growing `code`. -/
+/-- Retain resolved source instructions for diagnostics only. Unlike site IDs,
+    this history includes erased splits and merges. Only successful steps enter it. -/
+abbrev Located := Nat × Instruction
+
 structure State where
   context : Context
   code : Array Op := #[]
+  history : List Located := []
 
-def State.record (s : State) (r : Context × Option Op) : State :=
-  ⟨r.1, match r.2 with | some op => s.code.push op | none => s.code⟩
+def State.record (s : State) (site : Located) (r : Context × Option Op) : State :=
+  -- Read history first so the old state can be released before the array
+  -- push. Keeping it live across the push copies the whole prefix.
+  let history := site :: s.history
+  let code := match r.2 with | some op => s.code.push op | none => s.code
+  { context := r.1, code, history }
 
-def step (source : Parser.Source) (s : State) (line : Parser.Line) : Except String State :=
-  line.check do
+/-- Build the source index only on a failed shutdown. Many tickets can
+    remain open, and looking for each definition separately is quadratic. -/
+def State.origins (s : State) : Std.HashMap String Nat := Id.run do
+  let mut lines : Std.HashMap String Nat := {}
+  for (n, cmd) in s.history do
+    match cmd with
+    | .split a b .. => lines := (lines.insert a n).insert b n
+    | .shardSum dst .. | .merge dst .. | .alloc dst .. | .launch dst .. | .stencil dst ..
+    | .borrow dst .. | .spawn dst .. | .exchange dst .. | .wait _ (some dst)
+    | .fieldAdd dst .. | .reduce dst .. | .sum dst .. => lines := lines.insert dst n
+    | .startRead .. | .finishRead .. | .wait _ none | .close .. | .release .. | .print ..
+    | .put .. | .add .. | .shardFill .. => pure ()
+  return lines
+
+/-- The logical binding stays consumed forever. Recover how it was consumed
+    from the verified prefix, without changing the ownership calculus. -/
+def State.explain (s : State) (d : Diagnostic) : Diagnostic := Id.run do
+  let [name] := d.names | return d
+  match d.code with
+  | .unknownTicket | .invalidReference =>
+    for (n, cmd) in s.history do
+      match cmd with
+      | .wait job _ =>
+        if job == name then
+          if let .unknownTicket := d.code then
+            return diagnostic .alreadyWaited s!"already waited on {name} at line {n}" [name]
+              (some "Remove the second wait")
+          return diagnostic .consumedName s!"{name} was consumed by wait on line {n}" [name]
+      | .split a b src _ =>
+        if src == name then
+          return diagnostic .consumedName s!"{name} was consumed by split on line {n}" [name]
+            (some s!"Use the resulting slices {a} and {b} or merge them into a new owner")
+      | .merge dst a b =>
+        if a == name || b == name then
+          return diagnostic .consumedName s!"{name} was consumed by merge on line {n}" [name]
+            (some s!"The merged owner is {dst}")
+      | .close win =>
+        if win == name then
+          return diagnostic .consumedName s!"expected an open window. {name} was closed on line {n}" [name]
+      | .release src =>
+        if src == name then
+          return diagnostic .consumedName s!"{name} was released on line {n}" [name]
+      | _ => pure ()
+    return d
+  | _ => return d
+
+def step (source : Parser.Source) (s : State) (line : Parser.Line) : Except Diagnostic State :=
+  line.check <| (do
     let instr ← resolve source s.context line.words
-    return s.record (← execute source.system s.context instr)
+    return s.record (line.number, instr) (← execute source.system s.context instr)
+  ).mapError s.explain
 
-def run (source : Parser.Source) : State → List Parser.Line → Except String State
+def run (source : Parser.Source) : State → List Parser.Line → Except Diagnostic State
   | s, [] => .ok s
   | s, line :: rest => (step source s line).bind fun t => run source t rest
 
 /-- Definitionally the result of `Context.event {} .init` with empty code. -/
-def initial : State := ⟨{ world := .active 0 }, #[]⟩
+def initial : State := { context := { world := .active 0 } }
 
-def Context.shutdown (ctx : Context) : Except String Unit := do
-  let mut c ← ctx.event .drain
-  for (name, binding) in c.env do
-    match binding with
-    | .pending .. => throw s!"unjoined operation {name} at ret void"
-    | .returned .. => throw s!"uncommitted contributions from {name} at ret void"
-    | .window .. => throw s!"unclosed window {name} at ret void"
-    | .view .. => throw s!"unreleased allocation or slice {name} at ret void"
-    | .field _ _ .owned => c ← c.access name .release
-    | .field _ _ .released | .consumed => pure ()
-    | .field .. => throw s!"live borrow of {name} at ret void"
-  c ← c.event .finalize
-  let _ ← c.event .close
+def Context.leftover (c : Context) (name : String) : Binding → Option Diagnostic
+  | .inputRead .. => none -- the task itself identifies the missing wait
+  | .pending .. => some <| prerequisite .unjoinedOperation
+      s!"unjoined operation {name} at ret void" "wait" [name]
+  | .window .. => some <| prerequisite .unclosedWindow
+      s!"unclosed window {name} at ret void" "close" [name]
+  | .returned _ w =>
+    let d := c.uncommitted w s!"uncommitted contributions from {name} at ret void"
+    some { d with names := name :: d.names }
+  | .view v =>
+    let msg := s!"unreleased allocation or slice {name} at ret void"
+    if v.first != 0 || v.count != v.total then
+      some <| diagnostic .unreleasedAllocation msg [name]
+        (some "Merge the complete allocation before releasing it")
+    else if c.env.loans.any (conflicts ⟨v, .write⟩) then
+      some <| diagnostic .unreleasedAllocation msg [name] (some s!"Use 'release {name}' after returning its loans")
+    else some <| prerequisite .unreleasedAllocation msg "release" [name]
+  | .field _ _ .owned | .field _ _ .released | .consumed => none
+  | .field .. =>
+    let d := c.borrowed name s!"live borrow of {name} at ret void"
+    some { d with names := name :: d.names }
+
+def State.shutdown (s : State) : Except Diagnostics Unit := do
+  let mut c ← (s.context.event .drain).mapError Diagnostic.single
+  let mut problems := #[]
+  for (name, binding) in c.env.entries do
+    if let some d := c.leftover name binding then
+      problems := problems.push (name, d)
+    else if let .field _ _ .owned := binding then
+      c ← (c.access name .release).mapError Diagnostic.single
+  if let primary :: others := problems.toList then
+    let lines := s.origins
+    let locate := fun (item : String × Diagnostic) => { item.2 with line := lines[item.1]? }
+    throw ⟨locate primary, others.map locate⟩
+  c ← (c.event .finalize).mapError Diagnostic.single
+  let _ ← (c.event .close).mapError Diagnostic.single
   return ()
 
-def finish (source : Parser.Source) (s : State) : Except String CheckedProgram := do
-  s.context.shutdown
-  Program.check ⟨source.system, source.workers.map Prod.snd, s.code, none⟩
+def finish (source : Parser.Source) (s : State) : Except Diagnostics CheckedProgram := do
+  s.shutdown
+  (Program.check ⟨source.system, source.workers.map Prod.snd, s.code, none⟩).mapError fun message =>
+    (diagnostic .resourceState message).single
 
-def verify (source : Parser.Source) : Except String CheckedProgram := do
-  finish source (← run source initial source.boot)
+def verify (source : Parser.Source) : Except Diagnostics CheckedProgram := do
+  finish source (← (run source initial source.boot).mapError Diagnostic.single)
 
 end Verify
 
+def compileDetailed (source : String) : Except Diagnostics CheckedProgram :=
+  (Parser.parse source).mapError Diagnostic.single >>= Verify.verify
+
 def compile (source : String) : Except String CheckedProgram :=
-  Parser.parse source >>= Verify.verify
+  (compileDetailed source).mapError toString
 
 end LLVOS

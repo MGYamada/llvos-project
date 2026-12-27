@@ -8,13 +8,15 @@ original program and the observed placement.
 ## Run a check
 
 Use the [native build](../README.md) with the matching `llvos` compiler on
-your path. Rebuild the executable for image and adapter version 4.
-The Window trace format remains at version 1. Complete version 3 captures
-of Flat and ring jobs can still be replayed. The standalone Window
-checker also reads complete version 2 captures with the original three-field
-program and no launch overrides. Replay rejects mixed image versions and
-incomplete event sequences, including writes without owner observations.
-Grids and new executables require the current image version.
+your path. Rebuild the executable for image and adapter version 5.
+The Window trace format remains at version 1. Replay accepts complete
+version 4 captures, and version 3 captures of Flat and ring jobs. The
+standalone Window checker also reads complete version 2 captures with the
+original three-field program and no launch overrides. For versions 2–4
+the checker reconstructs the earlier RMA-first policy for ordinary reads
+and writes. Version 5 uses the [per-fragment size rule](llo.md#window-routes).
+Replay rejects mixed image versions and incomplete event sequences,
+including writes without owner observations.
 
 ```sh
 llvos examples/epochs.llo -o a.out
@@ -85,6 +87,7 @@ by their communication channels. It imposes no total wall-clock order.
 | All ranks | Open, read, write, add and close markers, absolute instruction numbers, participants and commit boundaries. Idle ranks enter required collectives. |
 | Local or shared | Active borrower's load or store and data, shared query rank, extent and unit, plus ordered sync, domain barrier and sync where required. |
 | MPI RMA | Exposure base, byte count and unit, two World fences per chunk, borrower Get or Put with actual target and relative displacement, data after the closing fence and window free. |
+| Owner-local shards | Each `shard-read` or `shard-write` identifies a nonempty intersection by region, field, PID, local word offset and count. The next `data` records all words read or stored. |
 | Exclusive write | Each owner records the final contents of its borrowed slice at close, including untouched words and results that the program never reads. |
 | Messages | Ordered peer, tag, count, owner, offset, span and every payload word at both endpoints. Receives use MPI status and `MPI_Get_count`. |
 | CoTangent | Per-PID snapshot and running partial, one scalar per participating rank and fragment, local contributions, the actual owner address and before, delta and after values, plus local and total fragment counts at distributed acknowledgement. |
@@ -113,8 +116,8 @@ to the same program. Four checks populate `Verified`.
 
 1. [Ordered replay](../LLVOS/Window/Replay.lean) expands the certified
    schedule and compares every event. The [sequential interpreter](../LLVOS/Reference.lean)
-   supplies issue values and immutable memory states at reads, write
-   closes and additive commits.
+   supplies issue values and immutable memory states at reads, after
+   shard fills, at write closes and at additive commits.
 2. [Projection alignment](../LLVOS/Window/Conformance.lean) independently
    compares control signals and active endpoints with `Schedule.project`.
    `Aligned.fifo` equates the two ends of each channel, including payloads.

@@ -70,10 +70,16 @@ def Row.words (row : Row S) : List Nat :=
 def additiveRoute (ranks : List (Fin n)) (owner : Fin n) : Backend :=
   if ranks = [owner] then .localView else .messages
 
+/-- Prefer messages for at most 512 bytes of ordinary remote storage.
+    Replay of pre-v5 captures retains their RMA-first policy. -/
+def shortMessageBytes : Nat := 512
+
 /-- One row per borrowed fragment. A distributed add always sends partial
     sums to the owner. Reads and writes have a single logical user. -/
-def capabilities (w : Window) (together : Bool) (support : WindowSupport) : Capabilities :=
-  let rma := w.route == .rma || (w.route == .auto && !w.view.shared)
+def capabilities (w : Window) (together : Bool) (support : WindowSupport)
+    (bytes : Nat) (legacyRma := false) : Capabilities :=
+  let preferMessages := !legacyRma && support.messages && bytes ≤ shortMessageBytes
+  let rma := w.route == .rma || (w.route == .auto && !w.view.shared && !preferMessages)
   let shared := w.route == .shared || (w.route == .auto && w.view.shared)
   { localAccess := true
     sameHost := together
@@ -84,7 +90,8 @@ def capabilities (w : Window) (together : Bool) (support : WindowSupport) : Capa
     pointToPoint := support.messages && (w.route == .messages || w.route == .auto) }
 
 def routeFor (d : Protocol.Direct S n) (w : Window) (ranks : List (Fin n))
-    (user : S.Node) (domains : Array Nat) (s : Shard S) : Except String Backend := do
+    (user : S.Node) (domains : Array Nat) (s : Shard S) (legacyRma := false) :
+    Except String Backend := do
   if w.right.group?.isSome then
     let route := additiveRoute ranks (d.placement.node s.owner)
     if route == .messages && (w.route == .localOnly || !d.windows.messages) then
@@ -92,7 +99,30 @@ def routeFor (d : Protocol.Direct S n) (w : Window) (ranks : List (Fin n))
     return route
   let together := domains.isEmpty || domains[d.rank user]? == domains[s.device]?
   let _ : DecidableEq (flat n).Node := inferInstanceAs (DecidableEq (Fin n))
-  return (← select d.placement.toHom user s.owner w.right (w.capabilities together d.windows)).backend
+  let caps := w.capabilities together d.windows s.bytes.length legacyRma
+  return (← select d.placement.toHom user s.owner w.right caps).backend
+
+/-- Automatic short remote reads and writes take exactly the message path,
+    independently of the shared-memory domains or RMA availability. -/
+theorem routeFor_short (d : Protocol.Direct S n) (w : Window) (ranks : List (Fin n))
+    (user : S.Node) (domains : Array Nat) (s : Shard S)
+    (ordinary : w.right.group? = none) (storage : w.view.shared = false)
+    (auto : w.route = .auto) (available : d.windows.messages = true)
+    (remote : d.placement.node user ≠ d.placement.node s.owner)
+    (short : s.bytes.length ≤ shortMessageBytes) :
+    routeFor d w ranks user domains s = .ok .messages := by
+  simp [routeFor, ordinary, select, capabilities, auto, storage, available, short, remote]
+  rfl
+
+/-- A forced RMA request bypasses the size threshold. -/
+theorem routeFor_rma (d : Protocol.Direct S n) (w : Window) (ranks : List (Fin n))
+    (user : S.Node) (domains : Array Nat) (s : Shard S)
+    (ordinary : w.right.group? = none) (forced : w.route = .rma)
+    (available : d.windows.rma = true)
+    (remote : d.placement.node user ≠ d.placement.node s.owner) :
+    routeFor d w ranks user domains s = .ok .mpiWindow := by
+  simp [routeFor, ordinary, select, capabilities, forced, available, remote]
+  rfl
 
 structure Plan (d : Protocol.Direct S n) (w : Window) where
   user : S.Node
@@ -102,7 +132,8 @@ structure Plan (d : Protocol.Direct S n) (w : Window) where
   membership : ranks = w.user.active d
   coverage : rows.map Row.shard = Storage.parts d.placement.toHom w.view
   mode : w.checkMode = .ok ()
-  realized : ∃ domains, ∀ row ∈ rows, routeFor d w ranks user domains row.shard = .ok row.backend
+  realized : ∃ domains legacyRma, ∀ row ∈ rows,
+    routeFor d w ranks user domains row.shard legacyRma = .ok row.backend
 
 variable {d : Protocol.Direct S n} {w : Window}
 
@@ -172,14 +203,16 @@ theorem Plan.users (plan : Plan d w) :
   exact w.user.pid_partition d
 
 def resolve (d : Protocol.Direct S n) (w : Window) (ranks : List (Fin n))
-    (user : S.Node) (domains : Array Nat) (ss : List (Shard S)) : Except String (List (Row S)) :=
-  ss.mapM fun s => do return ⟨s, ← routeFor d w ranks user domains s⟩
+    (user : S.Node) (domains : Array Nat) (ss : List (Shard S)) (legacyRma : Bool) :
+    Except String (List (Row S)) :=
+  ss.mapM fun s => do return ⟨s, ← routeFor d w ranks user domains s legacyRma⟩
 
 theorem resolve_spec (d : Protocol.Direct S n) (w : Window) (ranks : List (Fin n))
-    (user : S.Node) (domains : Array Nat) (ss : List (Shard S)) {rows : List (Row S)}
-    (ok : resolve d w ranks user domains ss = .ok rows) :
+    (user : S.Node) (domains : Array Nat) (ss : List (Shard S)) (legacyRma : Bool)
+    {rows : List (Row S)}
+    (ok : resolve d w ranks user domains ss legacyRma = .ok rows) :
     rows.map Row.shard = ss ∧ ∀ row ∈ rows,
-      routeFor d w ranks user domains row.shard = .ok row.backend := by
+      routeFor d w ranks user domains row.shard legacyRma = .ok row.backend := by
   unfold resolve at ok
   induction ss generalizing rows with
   | nil =>
@@ -188,11 +221,11 @@ theorem resolve_spec (d : Protocol.Direct S n) (w : Window) (ranks : List (Fin n
     simp
   | cons s ss ih =>
     rw [List.mapM_cons] at ok
-    cases hr : routeFor d w ranks user domains s with
+    cases hr : routeFor d w ranks user domains s legacyRma with
     | error => simp only [hr] at ok; contradiction
     | ok backend =>
       simp only [hr] at ok
-      cases ht : resolve d w ranks user domains ss with
+      cases ht : resolve d w ranks user domains ss legacyRma with
       | error => unfold resolve at ht; rw [ht] at ok; contradiction
       | ok rest =>
         unfold resolve at ht
@@ -209,14 +242,14 @@ theorem resolve_spec (d : Protocol.Direct S n) (w : Window) (ranks : List (Fin n
 theorem Plan.reduction (plan : Plan d w) (row : Row S) (h : row ∈ plan.rows)
     (add : w.right.group?.isSome) :
     row.backend = additiveRoute plan.ranks (d.placement.node row.shard.owner) := by
-  obtain ⟨_, valid⟩ := plan.realized
+  obtain ⟨_, _, valid⟩ := plan.realized
   have hr := valid row h
   unfold routeFor at hr
   simp [add] at hr
   split at hr <;> first | contradiction | exact (Except.ok.inj hr).symm
 
 def prepare (d : Protocol.Direct S n) (id : Nat) (w : Window)
-    (domains : Array Nat := #[]) : Except String (Plan d w) := do
+    (domains : Array Nat := #[]) (legacyRma := false) : Except String (Plan d w) := do
   match hmode : w.checkMode with
   | .error e => throw e
   | .ok () =>
@@ -225,11 +258,12 @@ def prepare (d : Protocol.Direct S n) (id : Nat) (w : Window)
     | some user =>
       let ranks := w.user.active d
       let ss := Storage.parts d.placement.toHom w.view
-      match h : resolve d w ranks user domains ss with
+      match h : resolve d w ranks user domains ss legacyRma with
       | .error _ => throw s!"window {id} cannot reach all owners via {repr w.route}"
       | .ok rows =>
-        let spec := resolve_spec d w ranks user domains ss h
-        return ⟨user, List.find?_some huser, ranks, rows, rfl, spec.1, hmode, ⟨domains, spec.2⟩⟩
+        let spec := resolve_spec d w ranks user domains ss legacyRma h
+        return ⟨user, List.find?_some huser, ranks, rows, rfl, spec.1, hmode,
+          ⟨domains, legacyRma, spec.2⟩⟩
 
 end Window
 end LLVOS

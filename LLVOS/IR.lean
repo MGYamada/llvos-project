@@ -70,7 +70,7 @@ def Layout.directions : Layout → List Direction
   | .grid .. => [.north, .south, .west, .east]
 
 inductive Binary where
-  | add | sub | mul | and | or | xor
+  | add | sub | mul | and | or | xor | lshr | eq | ult
   deriving DecidableEq, Repr, FromJson, ToJson
 
 def Binary.mnemonic : Binary → String
@@ -80,6 +80,9 @@ def Binary.mnemonic : Binary → String
   | .and => "and"
   | .or => "or"
   | .xor => "xor"
+  | .lshr => "lshr"
+  | .eq => "icmp eq"
+  | .ult => "icmp ult"
 
 def Binary.eval (op : Binary) (x y : UInt64) : UInt64 :=
   match op with
@@ -89,6 +92,9 @@ def Binary.eval (op : Binary) (x y : UInt64) : UInt64 :=
   | .and => x &&& y
   | .or => x ||| y
   | .xor => x ^^^ y
+  | .lshr => x >>> y
+  | .eq => if x == y then 1 else 0
+  | .ult => if x < y then 1 else 0
 
 inductive Operand where
   | reg (id : Nat)
@@ -100,6 +106,13 @@ structure Calculation where
   lhs : Operand
   rhs : Operand
   deriving DecidableEq, Repr, FromJson, ToJson
+
+/-- LLVM shifts by the operand width or more yield poison. Check both
+    source and decoded instructions before any worker can execute. -/
+def Calculation.checkShift (step : Calculation) : Except String Unit := do
+  if let .lshr := step.op then
+    let .lit n := step.rhs | throw "lshr requires a literal shift count in 0..63"
+    if n ≥ 64 then throw s!"lshr shift count {n} is outside 0..63"
 
 structure Worker where
   body : Array Calculation
@@ -161,6 +174,9 @@ def Window.checkMode (w : Window) : Except String Unit := do
 inductive MemoryOp where
   | alloc (view : Slice)
   | launch (ticket : Nat) (view : Slice) (worker : Nat) (value : Option UInt64)
+  | startRead (id : Nat) (view : Slice)
+  | stencil (ticket : Nat) (dst : Slice) (source worker : Nat)
+  | finishRead (id region : Nat)
   | awaitTask (ticket : Nat)
   | borrow (id : Nat) (window : Window)
   | sum (id dest : Nat)
@@ -168,12 +184,15 @@ inductive MemoryOp where
   | add (id : Nat) (contributors : Target) (value : Arg)
   | close (id : Nat) (commit : Bool)
   | free (region : Nat)
+  | shardSum (view : Slice) (dest : Nat)
+  | shardFill (view : Slice) (field : Nat)
   deriving DecidableEq, Repr, FromJson, ToJson
 
 inductive Op where
   | spawn (ticket worker : Nat) (arg : Arg) (target : Target)
   | exchange (ticket src : Nat) (dir : Direction)
   | wait (ticket : Nat) (target : Target) (dest : Option Nat)
+  | fieldAdd (dest left right : Nat)
   | reduce (dest src : Nat)
   | print (field : Nat)
   | release (field : Nat)
@@ -194,8 +213,13 @@ structure Launch where
   windows : WindowSupport := {}
   deriving DecidableEq, Repr, FromJson, ToJson
 
+/-- String.toNat? also accepts separators. External decimal fields allow
+    exactly one or more ASCII digits, matching the native byte limit. -/
+def decimalNat? (s : String) : Option Nat :=
+  if s.isEmpty || !s.all Char.isDigit then none else s.toNat?
+
 def Launch.decimal (name s : String) (bound : Nat) : Except String Nat := do
-  let some x := s.toNat? | throw s!"invalid {name}"
+  let some x := decimalNat? s | throw s!"invalid {name}"
   unless x < bound do throw s!"invalid {name}"
   return x
 

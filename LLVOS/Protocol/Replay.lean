@@ -22,6 +22,9 @@ variable {S : FinSystem} {n : Nat}
 @[expose] def memoryKey : MemoryOp → Nat × Nat
   | .alloc v => (v.region, 0)
   | .launch id .. => (id, 1)
+  | .startRead id .. => (id, 11)
+  | .stencil id .. => (id, 12)
+  | .finishRead id .. => (id, 13)
   | .awaitTask id => (id, 2)
   | .borrow id _ => (id, 3)
   | .sum id _ => (id, 4)
@@ -29,6 +32,8 @@ variable {S : FinSystem} {n : Nat}
   | .add id .. => (id, 6)
   | .close id _ => (id, 7)
   | .free id => (id, 8)
+  | .shardSum v _ => (v.region, 9)
+  | .shardFill v _ => (v.region, 10)
 
 private def value (inputs : Inputs) (site pid : Nat) : Except String Nat := do
   let some v := inputs.lookup site pid | throw s!"missing field {site} for PID {pid}"
@@ -96,6 +101,9 @@ def expected (plan : Plan S n) (inputs : Inputs) (r : Fin n) : Except String Tra
       out := out.push ⟨"join", i, ticket, #[total, discard, owners.length, total]⟩
       for pid in owners do
         out := out.push ⟨"published", i, ticket, #[pid, ← value inputs ticket pid]⟩
+    | .fieldAdd dest _ _ =>
+      for pid in pids do
+        out := out.push ⟨"published", i, dest, #[pid, ← value inputs dest pid]⟩
     | .world (.sum dest src root) =>
       let mut sum : UInt64 := 0
       for pid in pids do
@@ -108,6 +116,8 @@ def expected (plan : Plan S n) (inputs : Inputs) (r : Fin n) : Except String Tra
     | .memory action =>
       let (id, code) := memoryKey action
       out := out.push ⟨"memory", i, id, #[code]⟩
+      if let .shardSum _ dest := action then
+        for pid in pids do out := out.push ⟨"published", i, dest, #[pid, ← value inputs dest pid]⟩
     | _ => continue
   unless pending.isEmpty do throw "unconsumed exchange"
   return out

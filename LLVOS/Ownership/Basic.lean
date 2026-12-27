@@ -37,32 +37,18 @@ def Owns (c : Context) (name : String) (r i : Nat) : Prop :=
 def Bounded (m : Heap) (v : Slice) : Prop :=
   m v.region = some (v.total, v.shared) ∧ 0 < v.count ∧ v.stop ≤ v.total
 
-/-- Lookups see every binding in the verifier's association list. -/
-def Distinct (c : Context) : Prop := (c.env.map Prod.fst).Nodup
+/-- Active keys are unique. All binding data comes from the SSA map. -/
+def Distinct (c : Context) : Prop := c.env.active.Nodup
 
-theorem Distinct.set {c} (h : Distinct c) (k : String) (b : Binding) : Distinct (c.set k b) := by
-  have keys : (c.set k b).env.map Prod.fst = k :: (c.env.map Prod.fst).erase k := by
-    rw [List.erase_eq_eraseP', List.eraseP_map]
-    rfl
-  unfold Distinct at *
-  rw [keys, List.nodup_cons]
-  exact ⟨h.not_mem_erase, h.erase _⟩
+theorem Distinct.set {c} (_h : Distinct c) (k : String) (b : Binding) : Distinct (c.set k b) :=
+  (c.set k b).env.distinct
 
-theorem Distinct.lookup {c a b} (h : Distinct c) (mem : (a, b) ∈ c.env) :
+theorem Distinct.lookup {c a b} (_h : Distinct c) (mem : (a, b) ∈ c.env.loans) :
     c.env.lookup a = some b := by
-  unfold Distinct at h
-  generalize c.env = entries at h mem ⊢
-  induction entries with
-  | nil => contradiction
-  | cons p xs ih =>
-    obtain ⟨k, val⟩ := p
-    obtain ⟨ne, nodup⟩ := List.nodup_cons.mp h
-    rcases List.mem_cons.mp mem with same | more
-    · cases same; simp
-    · have diff : a ≠ k := by
-        rintro rfl
-        exact ne (List.mem_map.mpr ⟨_, more, rfl⟩)
-      simp [List.lookup_cons, beq_eq_false_iff_ne.mpr diff, ih nodup more]
+  obtain ⟨k, _, found⟩ := List.mem_filterMap.mp mem
+  obtain ⟨v, h, eq⟩ := Option.map_eq_some_iff.mp found
+  cases eq
+  exact h
 
 /-- No element enumeration. Coverage and uniqueness concern every word of
     each live allocation, independently of the number of names in scope. -/
@@ -115,17 +101,16 @@ theorem compatible_comm (x y : Loan) : x.compatible y = y.compatible x := by
   · simp [e, Bool.or_comm (decide (x.view.stop ≤ y.view.first))]
   · simp [bne_iff_ne.mpr e, bne_iff_ne.mpr (Ne.symm e)]
 
-theorem lookup_mem {k : String} {e : List (String × Binding)} {b}
-    (h : e.lookup k = some b) : (k, b) ∈ e := by
-  obtain ⟨l, r, rfl, _⟩ := List.lookup_eq_some_iff.mp h
-  simp
+theorem lookup_mem {k : String} {e : Environment} {b}
+    (h : e.lookup k = some b) (loan : b.loan.isSome) : (k, b) ∈ e.loans :=
+  List.mem_filterMap.mpr ⟨k, Environment.active_of_loan h loan, by simp [h]⟩
 
 theorem available (ok : c.available x = .ok ()) (l : Held c a y) :
     x.compatible y = true := by
   obtain ⟨b, found, loan⟩ := Option.bind_eq_some_iff.mp l
-  cases h : c.env.find? (conflicts x) with
+  cases h : c.env.loans.find? (conflicts x) with
   | none =>
-    have := (List.find?_eq_none.mp h) (a, b) (lookup_mem found)
+    have := (List.find?_eq_none.mp h) (a, b) (lookup_mem found (by simp [loan]))
     simpa [conflicts, loan] using this
   | some p =>
     obtain ⟨key, b⟩ := p
@@ -137,7 +122,7 @@ theorem Safe.available_iff (h : Safe c m) (x : Loan) :
     c.available x = .ok () ↔ ∀ a y, Held c a y → x.compatible y = true := by
   refine ⟨fun ok _ _ held => available ok held, ?_⟩
   intro fits
-  have no : c.env.find? (conflicts x) = none := by
+  have no : c.env.loans.find? (conflicts x) = none := by
     apply List.find?_eq_none.mpr
     rintro ⟨a, b⟩ mem
     cases l : b.loan with
@@ -156,16 +141,7 @@ theorem available_write (ok : c.available ⟨v, .write⟩ = .ok ()) (l : Held c 
 
 theorem lookup_set (c : Context) (a : String) (x : Binding) (b : String) :
     (c.set a x).env.lookup b = if b = a then some x else c.env.lookup b := by
-  by_cases e : b = a
-  · simp [e, Context.set]
-  simp only [Context.set, List.lookup_cons, beq_eq_false_iff_ne.mpr e, ite_eq_right e]
-  induction c.env with
-  | nil => rfl
-  | cons pair xs ih =>
-    obtain ⟨name, val⟩ := pair
-    by_cases eq : name = a
-    · simp [eq, List.lookup_cons, beq_eq_false_iff_ne.mpr e]
-    · simp [eq, List.lookup_cons, ih]
+  exact c.env.lookup_set a x b
 
 theorem Owner.set_iff (x : Binding) :
     Owner (c.set a x) b v ↔ (b = a ∧ x = .view v) ∨ (b ≠ a ∧ Owner c b v) := by

@@ -210,6 +210,16 @@ private def project (ix : Index d) (program : Array Op) (inputs : Reference.Wind
     let mut fences := #[]
     let mut result : Option Event := none
     match action with
+    | .shardSum v field | .shardFill v field =>
+      let kind := match action with | .shardSum .. => "shard-read" | _ => "shard-write"
+      let some values := inputs.before[i]? | throw "missing reference state for shard access"
+      let mut start := v.first
+      for part in Storage.parts d.placement.toHom v do
+        let count := part.bytes.length / 8
+        if part.device == r.val then
+          events := events.push ⟨kind, i, v.region, #[field, d.index part.owner, part.bytes.start / 8, count]⟩
+          events := events.push ⟨"data", i, v.region, ← words values none start count⟩
+        start := start + count
     | .borrow id w =>
       let b ← ix.batch id
       let some first := b.plan.ranks.head? | throw "empty window"

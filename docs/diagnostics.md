@@ -1,0 +1,91 @@
+# Source checker diagnostics
+
+Run `llvos --check FILE.llo --json` to check one source file without MPI.
+The command prints one JSON object on stdout, including on failure.
+For example, run `llvos --check tests/invalid/partial-cotangent.llo --json`.
+
+```json
+{
+  "version": 1,
+  "status": "rejected",
+  "diagnostics": [
+    {
+      "code": "uncommitted-epoch",
+      "line": 10,
+      "names": ["%second"],
+      "first": "close %second",
+      "suggestion": "Use 'close %second' first",
+      "message": "range [0,2) still belongs to an uncommitted accumulation epoch. Use 'close %second' first"
+    }
+  ]
+}
+```
+
+In [this program](../tests/invalid/partial-cotangent.llo), `%first` has
+already closed. The read on line 10 needs the epoch to commit. Move
+`close %second` before the read, keeping it after the last use of `%second`.
+
+## Version 1
+
+| Status | Exit | Meaning |
+| --- | --- | --- |
+| `accepted` | 0 | The program passed. The diagnostic list is empty. |
+| `rejected` | 1 | The checker found a problem in the program. |
+| `error` | 1 | The checker could not run on the input. Check the invocation or file. |
+
+Use `status` and `code` for decisions. The English wording can change.
+Each diagnostic has a one-based `line` or `null` if no location applies,
+an array of relevant source `names` (possibly empty) and a `message`.
+The message matches the plain text after the file and line prefix.
+When present, `suggestion` gives just the repair advice from that message.
+
+An optional `first` gives a specific statement that needs to happen before
+the failing operation or before return. Check for an existing statement
+that can move earlier. Inserting a duplicate wait or close can itself be
+an error. Multiple open handles in an uncommitted epoch appear together
+in `names`. Their close order is free, so there is no single `first`.
+
+Checking stops at the first error, except at `ret void`. There the array
+contains one entry per outstanding resource, located at its creation line.
+Each entry lists that resource first in `names`. For a deferred contribution
+or a borrowed field, the remaining names identify open handles or pending
+exchanges. Several entries can share a prerequisite.
+A partial allocation needs a merge before release. An allocation with
+outstanding loans needs those loans returned before release. The list order
+does not prescribe a repair order. A missing brace points to the opening
+definition, and a missing `@boot` points to the end of the input.
+
+Without `--json`, success prints `FILE.llo: OK` on stdout. Failure prints
+only the first diagnostic on stderr. Lean callers can use
+[`LLVOS.compileDetailed`](../LLVOS/Verify.lean) to get structured errors.
+`LLVOS.compile` keeps its string error interface. Both use the same verifier.
+
+## Codes
+
+| Code | Meaning |
+| --- | --- |
+| `syntax` | Invalid declaration, definition boundary or return. |
+| `invalid-identifier` | Invalid identifier spelling or sigil. |
+| `invalid-number` | A number is malformed or exceeds its limit. |
+| `duplicate-name` | A declaration reuses a name or binds a reserved name. |
+| `unknown-worker` | No worker has that name. |
+| `unknown-instruction` | Unknown process or worker operation. |
+| `malformed-instruction` | The operands or instruction form are incomplete or misplaced. |
+| `invalid-argument` | An operand or result is unsupported by this instruction. |
+| `invalid-target` | Invalid layout, PID, direction or exchange route. |
+| `invalid-reference` | A value is missing or has the wrong kind. |
+| `consumed-name` | An earlier instruction consumed this name. |
+| `unknown-ticket` | The name does not identify a pending operation. |
+| `already-waited` | A previous wait consumed this ticket. |
+| `target-mismatch` | A field does not cover the required participants. |
+| `window-right` | Missing or incompatible read, write or add access. |
+| `window-mode` | Unsupported window participants, storage or route. |
+| `invalid-range` | Invalid allocation, slice, split, merge or release extent. |
+| `loan-conflict` | A task, exchange or window still holds a conflicting loan. |
+| `uncommitted-epoch` | A closed additive handle still has contributions awaiting commit. |
+| `resource-state` | Invalid resource use or lifecycle, including use of a released field. |
+| `unjoined-operation` | A ticket still needs a wait at return. |
+| `unclosed-window` | A window is still open at return. |
+| `unreleased-allocation` | A region or slice remains live at return. |
+| `input-error` | The source file could not be read. |
+| `usage-error` | Invalid arguments to `--check` with `--json`. |

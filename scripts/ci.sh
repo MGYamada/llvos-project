@@ -51,6 +51,8 @@ native() {
     local mpi="${MPI_ROOT:-$PWD/build/deps/mpi}"
     lake build
     lake test
+    python3 -B tests/diagnostics.py
+    python3 -B tests/scaling.py
     reject_incompatible_mpi
     export PATH="$mpi/bin:$PATH"
     LLVM_CONFIG="${LLVM_CONFIG:-$(command -v llvm-config || command -v llvm-config-23)}"
