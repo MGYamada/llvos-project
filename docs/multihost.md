@@ -158,7 +158,21 @@ MPI failures do not produce a certified rejection.
 
 ## Candidate campaign
 
-[Suite 2](../tests/multihost.py) retains the original 62 jobs and adds
+[Suite 3](../tests/multihost.py) runs 77 jobs. Four of them exercise
+floating-point traffic across two Linux kernels. The
+[mixed-precision dot product](../examples/floating.llo) must print the
+same bits for 40 and 34 at 1+1 and 2+1 ranks. A 31-PID
+[PMPI probe](../tests/protocol_profile.py) checks the peer, order, width,
+payload and completion of each exchange and butterfly stage in both
+precisions. At 1+1 ranks, alternating owners require 15 cross-host sends
+per reduction. At 2+1 ranks, the parity of each PID's set bits places
+every pair on opposite hosts at all five strides. Each reduction sends
+30 partial sums across hosts. Rank 2 owns PID 0 and rank 1 is idle.
+Each guest keeps the same executable across all its layouts. The driver
+removes both temporary copies after the last use and retains the hashes
+and captures for replay.
+
+Suite 2 retains the original 62 jobs and adds
 11 CPU runs on two kernels. The same grid executable runs on 1+1 and
 2+1 ranks. The number of cross-host sends falls from 14 to 4 as column
 neighbors move together. Wrapping the two rows on 1+1 ranks gives 20 sends.
@@ -174,9 +188,9 @@ one byte below it. All ranks must finalize in both cases.
 The report records each launch policy. Offline checking reconstructs the
 policy from the suite and requires it to match the report. For an individual
 replay, supply the same [launch policy](llo.md#launch-policy) to the CLI.
-Suite 1 remains available for offline replay. The
+Suites 1 and 2 remain available for offline replay. The
 [qualification record](https://github.com/MGYamada/llvos-project/issues/5)
-ties the latest measurements to a commit.
+identifies the tested v0.1.0 commit.
 
 ## Measured CPU results
 

@@ -493,7 +493,7 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
     unless p.system.directions.contains dir do
       throw <| diagnostic .invalidTarget "direction outside system topology"
     unless more == [] || more == ["via", "host"] do
-      throw <| diagnostic .invalidTarget "v0.1.0 supports CPU exchange only"
+      throw <| diagnostic .invalidTarget "LLVOS supports CPU exchange only"
     return .exchange v src id dir
   | [v, "=", op, ty, a, ",", b] =>
     unless op == "field.add" || op == "field.mul" do throw (malformed words)

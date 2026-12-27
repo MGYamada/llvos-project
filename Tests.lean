@@ -494,7 +494,7 @@ private def testGrid : IO Unit := do
       ("ring 6", "direction outside")] do
     rejects (compile (text.replace "grid 2 3" replacement)) error
   rejects (compile (text.replace "on 0" "on 6")) "outside grid"
-  rejects (compile (text.replace "to neighbors" "to neighbors via device")) "CPU exchange only"
+  rejects (compile (text.replace "to neighbors" "to neighbors via device")) "LLVOS supports CPU exchange only"
   rejects (compile (text.replace "  %north = wait %n" "")) "borrowed"
   for (suffix, totals) in [("", #[15,6,16,12]), (" periodic rows", #[21,21,16,12]),
       (" periodic cols", #[15,6,21,21]), (" periodic both", #[21,21,21,21])] do

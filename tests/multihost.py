@@ -25,10 +25,11 @@ PROJECT = Path("/opt/llvos")
 BUILD = PROJECT / "build/native"
 LAYOUTS = [(1,), (2,), (1, 1), (2, 1)]
 TRACES = ("WINDOW", "PROTOCOL", "LIFETIME", "HOST")
-PROBES = {"window": "mpi", "protocol": "protocol", "lifetime": "lifetime"}
-SUITE = 2
+PROBES = {"window": "mpi", "protocol": "protocol", "lifetime": "lifetime", "fp": "protocol"}
+SUITE = 3
 POLICIES = {
     "moved": {"LLVOS_PLACEMENT": "2,2,0,2,2", "LLVOS_HOST_LIMIT_BYTES": "40"},
+    "parity": {"LLVOS_PLACEMENT": ",".join(map(str, protocol_profile.floating_ranks(3)))},
     "fallback": {"LLVOS_WINDOW_DISABLE": "rma"},
     **{f"limit{n}": {"LLVOS_HOST_LIMIT_BYTES": str(n)} for n in (79, 80, 111, 112)},
 }
@@ -46,6 +47,8 @@ def source(name):
                                        "  close %extra\n  close %updates")
     if name == "window-probe":
         return window_profile.SOURCE
+    if name == "fp-pairs":
+        return protocol_profile.FP_SOURCE
     if name == "protocol-probe":
         return "\n".join(line for line in source("protocol").splitlines()
                          if "print" not in line or "%sum1" in line) + "\n"
@@ -112,6 +115,10 @@ def measure(directory, placement, shared, veto):
             op, _, _, *args = row.split()
             if op == "isend" and hosts[int(args[4])] != hosts[r]:
                 totals["exchange"] += 1
+            if op == "fp-isend" and hosts[int(args[3])] != hosts[r]:
+                totals[{"1": "fp_send32", "2": "fp_send64"}[args[6]]] += 1
+            if op == "fp-add":
+                totals["fp_add"] += 1
             if op in ("reduce", "root"):
                 totals[op] += 1
         for row in lines(directory, r, "llvtrace")[3:-1]:
@@ -181,6 +188,8 @@ def check_mixed(capture, n):
 def probe_calls(probe, capture, n):
     if probe == "lifetime":
         lifetime_profile.compare(capture, n)
+    elif probe == "fp":
+        protocol_profile.check_floating(capture, n)
     else:
         suffix, expected = {"window": ("llvtrace", window_profile.expected_calls),
                             "protocol": ("llvproto", protocol_profile.expected_calls)}[probe]
@@ -202,7 +211,7 @@ class Campaign:
             self.out = args.replay.resolve()
             self.report = json.loads((self.out / "report.json").read_text())
             check(self.report.get("complete"), "incomplete campaign")
-            check(self.report.get("suite", 1) in (1, SUITE), "unknown VM suite")
+            check(self.report.get("suite", 1) in (1, 2, SUITE), "unknown VM suite")
             self.guests = [Guest(**g) for g in self.report["guests"]]
             self.limit = self.report["timeout_seconds"]
             self.checked = 0
@@ -266,8 +275,7 @@ class Campaign:
         self.report["binaries"][key] = dict(sha256=digests, source=hashlib.sha256(src.read_bytes()).hexdigest())
         return binary
 
-    def job(self, name, slots, probe=None, veto=None, fault=None, plain=False, policy=None):
-        key = name + (f"-{probe}-pmpi" if probe else "")
+    def job(self, key, name, slots, probe, veto=None, fault=None, plain=False, policy=None):
         settings = POLICIES[policy] if policy else {}
         label = "-".join(filter(None, (key, "+".join(map(str, slots)), veto, fault,
                                       "plain" if plain else None, policy)))
@@ -299,6 +307,8 @@ class Campaign:
                 env["LLVOS_TEST_LIFETIME"] = fault
         if probe == "protocol":
             env["LLVOS_TEST_PROTOCOL"] = fault or "ok"
+        if probe == "fp":
+            env["LLVOS_TEST_PROTOCOL"] = "fp"
         if fault == "put":
             env["LLVOS_TEST_PUT"] = 1
         if fault == "partials":
@@ -390,6 +400,9 @@ class Campaign:
             self.coverage(name, slots, Counter(job["counts"]))
             if name == "multihost":
                 check_mixed(capture, n)
+            if name == "floating":
+                check(rows(out) == {(0, 0): [(5, "f0x4044000000000000"),
+                                             (8, "f0x4041000000000000")]}, out)
             if name == "placed":
                 expected = {(rank, pid): [(9, rank)] for pid, rank in enumerate([2, 2, 0, 2, 2])}
                 expected[2, 0].insert(0, (5, 10))
@@ -435,6 +448,17 @@ class Campaign:
         if name in ("protocol", "multihost", "ring"):
             check(c["exchange"] and c["request"] and c["root"] and
                   c["reduce"] == sum(slots) * c["root"], c)
+        if name in ("floating", "fp-pairs"):
+            # The example widens before summing. For the 31-PID probe, parity
+            # placement separates both endpoints of all 30 pairs per precision.
+            expected = {
+                ("floating", (1, 1)): (4, 6, 0, 4),
+                ("floating", (2, 1)): (2, 6, 0, 4),
+                ("fp-pairs", (1, 1)): (60, 60, 15, 15),
+                ("fp-pairs", (2, 1)): (40, 60, 30, 30),
+            }[name, slots]
+            check((c["exchange"], c["fp_add"], c["fp_send32"], c["fp_send64"]) == expected, c)
+            check(not c["reduce"], c)
         if name == "chunked":
             check(c["put"] == 2 and c["messages"] == 2, c)
         if name in ("grid", "grid-periodic"):
@@ -449,47 +473,71 @@ class Campaign:
         if name in ("multihost", "shared", "cotangent") and sum(slots) > 5:
             check(c["empty_arenas"] >= sum(slots) - 5, c)
 
-    def run(self):
+    @staticmethod
+    def schedule(suite):
+        jobs = []
+
+        def add(name, slots, probe=None, **options):
+            key = name + (f"-{probe}-pmpi" if probe else "")
+            jobs.append((key, name, slots, probe, options))
+
         for name in ("multihost", "shared", "memory", "cotangent", "protocol", "lifetime",
                      "epochs", "forced"):
             for slots in LAYOUTS:
                 veto = "forced" if name == "forced" and len(slots) == 2 else None
-                self.job(name, slots, veto=veto)
-        self.job("shared", (1, 1), veto="budget")
-        self.job("late", (1, 1), veto="late")
+                add(name, slots, veto=veto)
+        add("shared", (1, 1), veto="budget")
+        add("late", (1, 1), veto="late")
         for name in ("multihost", "memory"):
-            self.job(name, (1, 2))
+            add(name, (1, 2))
         for name in ("multihost", "shared", "cotangent"):
-            self.job(name, (4, 3))
-        self.job("protocol", (5, 3))
+            add(name, (4, 3))
+        add("protocol", (5, 3))
         for name in ("ring", "reduce", "hello", "stencil", "mixed", "reversed", "shared-add"):
-            self.job(name, (2, 1))
-        self.job("chunked", (1, 1))
+            add(name, (2, 1))
+        add("chunked", (1, 1))
         for slots in ((1, 1), (2, 1)):
-            self.job("multihost", slots, "lifetime")
+            add("multihost", slots, "lifetime")
         for plain in (False, True):
-            self.job("shared", (2, 1), "lifetime", plain=plain)
-            self.job("shared", (1, 1), "lifetime", veto="budget", plain=plain)
-        self.job("shared", (1, 1), "lifetime", fault="peer-thread")
-        self.job("forced", (2, 1), "lifetime", veto="forced")
+            add("shared", (2, 1), "lifetime", plain=plain)
+            add("shared", (1, 1), "lifetime", veto="budget", plain=plain)
+        add("shared", (1, 1), "lifetime", fault="peer-thread")
+        add("forced", (2, 1), "lifetime", veto="forced")
         for fault in (None, "put", "partials"):
-            self.job("window-probe", (1, 2), "window", fault=fault)
+            add("window-probe", (1, 2), "window", fault=fault)
         for fault in (None, "swap", "sum"):
-            self.job("protocol-probe", (1, 1), "protocol", fault=fault)
+            add("protocol-probe", (1, 1), "protocol", fault=fault)
         # A missing suite number identifies the original 62-job recordings.
-        if self.report.get("suite", 1) == SUITE:
+        if suite >= 2:
             for slots in ((1, 1), (2, 1)):
-                self.job("grid", slots)
-            self.job("grid-periodic", (1, 1))
-            self.job("placed", (2, 1), policy="moved")
-            self.job("split", (1, 1))
-            self.job("split", (1, 2), policy="fallback")
-            self.job("split-reverse", (1, 1))
+                add("grid", slots)
+            add("grid-periodic", (1, 1))
+            add("placed", (2, 1), policy="moved")
+            add("split", (1, 1))
+            add("split", (1, 2), policy="fallback")
+            add("split-reverse", (1, 1))
             # Both ranks on the first host can pass individual limits
             # while their simultaneous allocations exceed the host limit.
             for slots, peak in [((1, 1), 80), ((2, 1), 112)]:
-                self.job("shared", slots, policy=f"limit{peak}")
-                self.job("shared", slots, policy=f"limit{peak-1}", veto="host")
+                add("shared", slots, policy=f"limit{peak}")
+                add("shared", slots, policy=f"limit{peak-1}", veto="host")
+        if suite >= 3:
+            for slots in ((1, 1), (2, 1)):
+                add("floating", slots)
+                add("fp-pairs", slots, "fp", policy="parity" if slots == (2, 1) else None)
+        return jobs
+
+    def run(self):
+        jobs = self.schedule(self.report.get("suite", 1))
+        remaining = Counter(key for key, *_ in jobs)
+        for key, name, slots, probe, options in jobs:
+            self.job(key, name, slots, probe, **options)
+            # Reuse the identical static executable across layouts, then
+            # reclaim its two guest copies. Keep the hashes and all captures.
+            remaining[key] -= 1
+            if not self.replaying and remaining[key] == 0:
+                for guest in self.guests:
+                    execute(guest.name, "unlink", self.work / key)
         failures = damaged(COMPILER, self.out, BASE_ENV)
         if self.replaying:
             check(self.checked == len(self.report["jobs"]), "unexpected jobs")

@@ -2,6 +2,7 @@
 
 from io import BytesIO
 from pathlib import Path
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -10,8 +11,24 @@ from xml.etree import ElementTree as ET
 from check_ctest import check_ctest, REQUIRED
 from verify_vm import compare_archive, summarize
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from multihost import Campaign, SUITE
+
 
 class QualificationTests(unittest.TestCase):
+    def test_vm_schedule(self):
+        original = Campaign.schedule(1)
+        previous = Campaign.schedule(2)
+        current = Campaign.schedule(SUITE)
+        self.assertEqual((len(original), len(previous), len(current)), (62, 73, 77))
+        self.assertEqual(previous[:62], original)
+        self.assertEqual(current[:73], previous)
+        self.assertEqual([(name, slots, probe, opts.get("policy"))
+                          for _, name, slots, probe, opts in current[73:]], [
+            ("floating", (1, 1), None, None), ("fp-pairs", (1, 1), "fp", None),
+            ("floating", (2, 1), None, None), ("fp-pairs", (2, 1), "fp", "parity"),
+        ])
+
     def test_suites(self):
         suite = ET.Element("testsuite")
         for name in sorted(REQUIRED):

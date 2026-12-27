@@ -1,16 +1,16 @@
 # LLVOS
 
 LLVOS is an experimental Lean, LLVM and MPI runtime for distributed memory.
-The long-term goal is to pool the memory of many GPUs. **v0.1.0 starts on
+The long-term goal is to pool the memory of many GPUs. **v0.1.1 runs on
 CPUs.** A program owns logical regions and lends ranges to tasks and windows.
 FinSystem places the logical processes and shards on the MPI ranks available
 at launch.
 
-[LLVOS v0.1.0](https://github.com/MGYamada/llvos-project/releases/tag/v0.1.0)
-is a **CPU-only source release**. The [qualification record](https://github.com/MGYamada/llvos-project/issues/5)
-covers [the tagged revision](https://github.com/MGYamada/llvos-project/commit/aa1f6b098ec0ed06a015e1f61a0fec24f283dd20).
-See the [release guide](docs/v0.1.0-candidate.md) for its scope. The development
-branch can include newer features under the same version banner.
+The [v0.1.1 release notes](docs/v0.1.1-release-notes.md) cover floating-point
+workers, deterministic distributed sums, bulk stencils and source diagnostics.
+**Rebuild linked programs** when upgrading from
+[v0.1.0](docs/v0.1.0-candidate.md). The image and adapter ABI changed from
+4 to 6. Use the exact Git revision when comparing test results.
 
 LLVOS compiles one `.llo` file into one native executable.
 The launcher reads the world size and rank from MPI, calls the embedded Lean
