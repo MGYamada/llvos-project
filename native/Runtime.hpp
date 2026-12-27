@@ -33,6 +33,7 @@ struct World {
     int rank = 0;
     int size = 0;
     bool trace = false;
+    bool stdoutOpen = true;
     bool boundedHost = false;
     RankTrace windowTrace;
     RankTrace protocolTrace;
@@ -71,6 +72,7 @@ struct ExchangeCapture {
 };
 
 struct Pending {
+    Word localMembers = 0; // Projected spawn count, including empty groups.
     std::map<Word, std::future<Word>> jobs;
     std::shared_ptr<Field> result = std::make_shared<Field>();
     std::shared_ptr<const Field> loan;
@@ -85,15 +87,14 @@ class Memory;
 struct Runtime;
 using Entry = void (*)(
     Runtime *,
-    void (*)(Runtime *, Word),
-    void (*)(Runtime *, Word, Word, Worker, Word),
+    void (*)(Runtime *, Word, Word, Worker, const Word *, Word, Word, Word, Word),
     void (*)(Runtime *, Word, Word, Word, Word),
-    Word (*)(Runtime *, Word, Word),
     void (*)(Runtime *, Word, Word, Word, Word, const Word *, Word),
     void (*)(Runtime *, Word, Word, Word, Word),
     void (*)(Runtime *, Word),
     void (*)(Runtime *, Word),
-    void (*)(Runtime *, Word, const Word *, Word, Worker));
+    void (*)(Runtime *, Word, const Word *, Word, Worker),
+    void (*)(Runtime *, Word, Word, Word, Word));
 
 struct Runtime {
     const World &world;
@@ -102,7 +103,7 @@ struct Runtime {
     std::map<Word, std::shared_ptr<Field>> fields;
     std::unique_ptr<Memory> memory;
     // High-level callbacks without a step argument use the next numeric
-    // position. Per-PID spawns and reads do not advance the instruction.
+    // position. A spawn advances once for the whole local group.
     Word pc = 0;
 
     explicit Runtime(const World &world);

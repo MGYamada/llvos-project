@@ -113,7 +113,7 @@ theorem compile_rank_prefix (ok : compile text = .ok prog) {n : Nat}
     {first last : List Protocol.LocalStep} (cut : (plan.project rank).steps = first ++ last) :
     ∃ src pre post s env, Parser.parse text = .ok src ∧ src.boot = pre ++ post ∧
       s.code.toList = first.map Protocol.Step.erase ∧ Preserved src prog pre s env := by
-  obtain ⟨src, parsed, verified⟩ := bind_ok.mp ok
+  obtain ⟨src, parsed, verified⟩ := compile_verified ok
   have image := (Protocol.erase_project prog plan bound rank).symm
   rw [cut, List.map_append] at image
   obtain ⟨pre, post, s, lines, h, code⟩ := verify_numeric_prefix verified image

@@ -12,36 +12,37 @@ variable {source : Parser.Source} {s t u : State} {line : Parser.Line}
 
 theorem initialized : Context.event {} .init = .ok initial.context := rfl
 
+theorem mapError_ok {α ε δ : Type} {e : Except ε α} {f : ε → δ} {v : α}
+    (r : e.mapError f = .ok v) : e = .ok v := by cases e <;> cases r; rfl
+
 theorem step_executed (ok : step source s line = .ok t) :
     ∃ cmd op, resolve source s.context line.words = .ok cmd ∧
       execute source.system s.context cmd = .ok (t.context, op) ∧
-      t = s.record (t.context, op) := by
+      t = s.record (line.number, cmd) (t.context, op) := by
   unfold step Parser.Line.check at ok
-  have checked {α : Type} {e : Except String α} {f : String → String} {v : α}
-      (r : e.mapError f = .ok v) : e = .ok v := by cases e <;> cases r; rfl
-  obtain ⟨cmd, resolved, done_⟩ := bind_ok.mp (checked ok)
+  obtain ⟨cmd, resolved, done_⟩ := bind_ok.mp (mapError_ok (mapError_ok ok))
   obtain ⟨⟨c, op⟩, acted, built⟩ := bind_ok.mp done_
   cases built
   exact ⟨cmd, op, resolved, acted, rfl⟩
 
 theorem step_effect (ok : step source s line = .ok t) :
-    ∃ op, t = s.record (t.context, op) ∧ Preserves s.context t.context op := by
-  obtain ⟨_, op, _, acted, out⟩ := step_executed ok
-  exact ⟨op, out, execute_preserves acted⟩
+    ∃ op cmd, t = s.record (line.number, cmd) (t.context, op) ∧ Preserves s.context t.context op := by
+  obtain ⟨cmd, op, _, acted, out⟩ := step_executed ok
+  exact ⟨op, cmd, out, execute_preserves acted⟩
 
-theorem record_code (s : State) (c : Context) (op : Option Op) :
-    (s.record (c, op)).code.toList = s.code.toList ++ op.toList := by
+theorem record_code (s : State) (site : Located) (c : Context) (op : Option Op) :
+    (s.record site (c, op)).code.toList = s.code.toList ++ op.toList := by
   cases op <;> simp [State.record]
 
-theorem record_heap (s : State) (c : Context) (op : Option Op) :
-    heap (s.record (c, op)) = post (heap s) op := by
+theorem record_heap (s : State) (site : Located) (c : Context) (op : Option Op) :
+    heap (s.record site (c, op)) = post (heap s) op := by
   unfold heap
   rw [record_code, List.foldl_append]
   cases op <;> rfl
 
 theorem step_safe (h : Safe s.context (heap s)) (ok : step source s line = .ok t) :
     Safe t.context (heap t) := by
-  obtain ⟨op, out, step⟩ := step_effect ok
+  obtain ⟨op, _, out, step⟩ := step_effect ok
   have eq := congrArg heap out
   rw [record_heap] at eq
   rw [eq]
@@ -73,7 +74,7 @@ theorem run_code (ok : run source s xs = .ok t) :
   | cons l ls ih =>
     rw [run] at ok
     obtain ⟨u, step, rest⟩ := bind_ok.mp ok
-    obtain ⟨op, out, _⟩ := step_effect step
+    obtain ⟨op, _, out, _⟩ := step_effect step
     obtain ⟨tail, code⟩ := ih rest
     refine ⟨op.toList ++ tail, ?_⟩
     rw [code, out, record_code, List.append_assoc]
@@ -87,11 +88,11 @@ structure Cut (source : Parser.Source) (prog : CheckedProgram) (xs : List Parser
   erased : ∃ tail, prog.program.ops.toList = s.code.toList ++ tail
 
 theorem verify_run (ok : verify source = .ok prog) :
-    ∃ t, run source initial source.boot = .ok t ∧ t.context.shutdown = .ok () ∧
+    ∃ t, run source initial source.boot = .ok t ∧ t.shutdown = .ok () ∧
       prog.program.ops = t.code := by
   obtain ⟨t, run, done_⟩ := bind_ok.mp ok
   obtain ⟨_, closed, checked⟩ := bind_ok.mp done_
-  exact ⟨t, run, closed, congrArg Program.ops (Program.checked_eq checked)⟩
+  exact ⟨t, mapError_ok run, closed, congrArg Program.ops (Program.checked_eq (mapError_ok checked))⟩
 
 theorem verify_prefix (ok : verify source = .ok prog) (cut : source.boot = xs ++ rest) :
     ∃ s, Cut source prog xs s := by
@@ -100,12 +101,17 @@ theorem verify_prefix (ok : verify source = .ok prog) (cut : source.boot = xs ++
   obtain ⟨s, first, last⟩ := bind_ok.mp all
   exact ⟨s, first, run_safe initial_safe first, by rw [eq]; exact run_code last⟩
 
+theorem compile_verified (ok : compile text = .ok prog) :
+    ∃ src, Parser.parse text = .ok src ∧ verify src = .ok prog := by
+  obtain ⟨src, parsed, verified⟩ := bind_ok.mp (mapError_ok ok)
+  exact ⟨src, mapError_ok parsed, verified⟩
+
 /-- Each successful compilation admits a safe cut at every source boundary,
     including before the first line and immediately after the last one. -/
 theorem compile_prefix (ok : compile text = .ok prog) :
     ∃ src, Parser.parse text = .ok src ∧
       ∀ pre post, src.boot = pre ++ post → ∃ s, Cut src prog pre s := by
-  obtain ⟨src, parsed, checked⟩ := bind_ok.mp ok
+  obtain ⟨src, parsed, checked⟩ := compile_verified ok
   exact ⟨src, parsed, fun _ _ split => verify_prefix checked split⟩
 
 theorem compiled_at (ok : compile text = .ok prog) (parse : Parser.parse text = .ok source)
@@ -126,7 +132,7 @@ theorem run_position {k : Nat} (ok : run source s xs = .ok t)
     · exact ⟨[], line :: ls, s, rfl, rfl, already⟩
     rw [run] at ok
     obtain ⟨t', one, rest⟩ := bind_ok.mp ok
-    obtain ⟨op, out, _⟩ := step_effect one
+    obtain ⟨op, _, out, _⟩ := step_effect one
     have bound : t'.code.size ≤ k := by
       rw [out]
       cases op <;> simp [State.record] <;> omega

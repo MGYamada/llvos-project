@@ -13,14 +13,17 @@ open Verify
 
 inductive Ticket where
   | task (v : Slice)
+  | inputRead (v : Slice)
   | window (w : Window)
   | returned (w : Window)
 
 def Ticket.loan : Ticket → Loan
   | .task v => ⟨v, .write⟩
+  | .inputRead v => ⟨v, .read⟩
   | .window w | .returned w => ⟨w.view, w.right⟩
 
 def ofBinding : Binding → Option (Nat × Ticket)
+  | .inputRead i v _ => some (i, .inputRead v)
   | .pending i (.task v) _ => some (i, .task v)
   | .window i w => some (i, .window w)
   | .returned i w => some (i, .returned w)
@@ -28,6 +31,7 @@ def ofBinding : Binding → Option (Nat × Ticket)
 
 def ofSlot : Check.Slot → Option Ticket
   | .task v => some (.task v)
+  | .inputRead v => some (.inputRead v)
   | .window w => some (.window w)
   | .returned w => some (.returned w)
   | _ => none
@@ -36,7 +40,7 @@ abbrev Names := String → Option (Nat × Ticket)
 abbrev Sites := Nat → Option Ticket
 
 def names (c : Context) : Names := fun k => (c.env.lookup k).bind ofBinding
-def sites (env : Check.Env) : Sites := fun i => env[i]?.bind ofSlot
+def sites (env : Check.Env) : Sites := fun i => env.slots[i]?.bind ofSlot
 
 /-- The inverse is only relevant at live sites. It records a unique source
     name for each, and accounts for every name with an outstanding loan. -/
@@ -54,7 +58,9 @@ def settle (s : Sites) (g : Nat) : Sites := fun i => (s i).filter (keep g)
 
 /-- Exact updates to the loan projection of the site table. -/
 def Change (s t : Sites) : Option Op → Prop
-  | some (.memory (.launch i v ..)) => s i = none ∧ t = put s i (some (.task v))
+  | some (.memory (.startRead i v)) => s i = none ∧ t = put s i (some (.inputRead v))
+  | some (.memory (.finishRead i _)) => t = put s i none
+  | some (.memory (.launch i v ..)) | some (.memory (.stencil i v ..)) => s i = none ∧ t = put s i (some (.task v))
   | some (.memory (.borrow i w)) => s i = none ∧ t = put s i (some (.window w))
   | some (.memory (.awaitTask i)) => t = put s i none
   | some (.memory (.close i commit)) =>
@@ -69,8 +75,8 @@ def Tracks (c d : Context) (op : Option Op) : Prop :=
 variable {n : Names} {s t : Sites} {a : String} {i : Nat} {q : Ticket}
   {c d : Context} {op : Option Op}
 
-theorem initial : Match (names Verify.initial.context) (sites #[]) :=
-  ⟨fun _ => "", by simp [names, sites, Verify.initial]⟩
+theorem initial : Match (names Verify.initial.context) (sites {}) :=
+  ⟨fun _ => "", by simp [names, sites, Verify.initial, Environment.lookup]⟩
 
 theorem Match.site (h : Match n s) (found : n a = some (i, q)) : s i = some q := by
   obtain ⟨_, pairs⟩ := h

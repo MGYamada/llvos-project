@@ -13,7 +13,7 @@ open Verify Tickets
 
 def Protected : Binding → Prop
   | .consumed | .field _ _ .released | .pending _ (.task _) _
-  | .window .. | .returned .. => True
+  | .inputRead .. | .window .. | .returned .. => True
   | _ => False
 
 /-- No other open member of this epoch remains. -/
@@ -24,6 +24,8 @@ def Last (c : Context) (closing : String) (group : Nat) : Prop :=
 /-- The only legal changes to a protected binding. A non-final close
     invalidates its handle but retains exactly the same range and mode. -/
 inductive Discharge (c : Context) : String → Binding → Option Op → Binding → Prop
+  | finishRead {name id v job} (waited : c.env.lookup job = some .consumed) :
+      Discharge c name (.inputRead id v job) (some (.memory (.finishRead id v.region))) .consumed
   | await {name id v dst} : Discharge c name (.pending id (.task v) dst)
       (some (.memory (.awaitTask id))) .consumed
   | close {name id w} (ordinary : w.right.group? = none) :
@@ -49,9 +51,14 @@ def Issued (c t : Context) : Option Op → Prop
   | some (.memory (.free id)) =>
     ∃ k v, Owner c k v ∧ v.region = id ∧ v.first = 0 ∧ v.count = v.total ∧
       c.available ⟨v, .write⟩ = .ok () ∧ t.env.lookup k = some .consumed
-  | some (.memory (.launch id v ..)) =>
+  | some (.memory (.startRead id v)) =>
+    id = c.next ∧ t.next = c.next + 1 ∧ c.available ⟨v, .read⟩ = .ok () ∧
+      ∃ k j job, Owner c k v ∧ t.env.lookup j = some (.inputRead id v job)
+  | some (.memory (.launch id v ..)) | some (.memory (.stencil id v ..)) =>
     id = c.next ∧ t.next = c.next + 1 ∧ c.available ⟨v, .write⟩ = .ok () ∧
       ∃ k j, Owner c k v ∧ t.env.lookup j = some (.pending id (.task v) .writer)
+  | some (.memory (.shardSum v _)) => (∃ k, Owner c k v) ∧ c.available ⟨v, .read⟩ = .ok ()
+  | some (.memory (.shardFill v _)) => (∃ k, Owner c k v) ∧ c.available ⟨v, .write⟩ = .ok ()
   | some (.memory (.borrow id w)) =>
     id = c.next ∧ t.next = c.next + 1 ∧ c.available ⟨w.view, w.right⟩ = .ok () ∧
       ∃ k v j, Owner c k v ∧ Within w.view v ∧ t.env.lookup j = some (.window id w)
@@ -133,11 +140,11 @@ theorem Frame.consume (old : c.env.lookup a = some b)
     case pending _ token _ => cases token <;> first | rfl | exact notProtected.elim trivial
     all_goals exact (notProtected trivial).elim
 
-theorem bind_ok {α β : Type} {e : Except String α} {f : α → Except String β} {v : β} :
+theorem bind_ok {ε α β : Type} {e : Except ε α} {f : α → Except ε β} {v : β} :
     (e >>= f) = .ok v ↔ ∃ y, e = .ok y ∧ f y = .ok v := by
   cases e <;> simp [Bind.bind, Except.bind]
 
-theorem pure_ok {α : Type} {a b : α} :
-    (pure a : Except String α) = .ok b ↔ a = b := (Except.ok.injEq ..).to_iff
+theorem pure_ok {ε α : Type} {a b : α} :
+    (pure a : Except ε α) = .ok b ↔ a = b := (Except.ok.injEq ..).to_iff
 
 end LLVOS.Ownership

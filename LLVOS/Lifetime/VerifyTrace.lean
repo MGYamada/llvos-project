@@ -7,38 +7,41 @@ public section
 namespace LLVOS.Lifetime
 
 variable {p : CheckedProgram} {n : Nat} {domains : Array Nat}
-  {actual : Fin n → Trace} {result : Outcome}
+  {actual : Fin n → Trace} {result : Outcome} {version : Nat}
 
 /-- Success requires the very plan and checked schedule for this image.
     A vote against entering user code can occur before binding succeeds. -/
-structure Bound (p : CheckedProgram) (n : Nat) (domains : Array Nat) where
+structure Bound (p : CheckedProgram) (n : Nat) (domains : Array Nat)
+    (version := CheckedProgram.imageVersion) where
   plan : Protocol.Plan (Protocol.system n p.program.layout) n
   schedule : Window.Schedule plan.transport p.program.ops
   bound : Protocol.bind p n = .ok plan
-  planned : ∃ commands, Storage.commands p plan.transport domains = .ok (commands, schedule)
+  planned : ∃ commands, Storage.commands p plan.transport domains version = .ok (commands, schedule)
 
-@[expose] def Scenario (p : CheckedProgram) (n : Nat) (domains : Array Nat) : Outcome → Type
-  | .success => Bound p n domains
+@[expose] def Scenario (p : CheckedProgram) (n : Nat) (domains : Array Nat) (version : Nat) :
+    Outcome → Type
+  | .success => Bound p n domains version
   | .rejected => Unit
 
-def scenario (p : CheckedProgram) (n : Nat) (domains : Array Nat) :
-    (result : Outcome) → Except String (Scenario p n domains result)
+def scenario (p : CheckedProgram) (n : Nat) (domains : Array Nat) (result : Outcome)
+    (version := CheckedProgram.imageVersion) : Except String (Scenario p n domains version result) :=
+  match result with
   | .rejected => .ok ()
   | .success => do
     match bound : Protocol.bind p n with
     | .error why => throw why
     | .ok plan =>
-      match planned : Storage.commands p plan.transport domains with
+      match planned : Storage.commands p plan.transport domains version with
       | .error why => throw why
       | .ok (cmds, s) => return Bound.mk plan s bound ⟨cmds, planned⟩
 
-def rankBody : (result : Outcome) → Scenario p n domains result → Fin n → Except String Trace
+def rankBody : (result : Outcome) → Scenario p n domains version result → Fin n → Except String Trace
   | .success, compiled, r =>
-    let c : Bound p n domains := compiled
+    let c : Bound p n domains version := compiled
     body c.plan c.schedule r p.program.policy.hostLimit.isSome
   | .rejected, _, _ => .ok rejected
 
-def expected (program : Scenario p n domains result) (r : Fin n) (prep : Preparation) :
+def expected (program : Scenario p n domains version result) (r : Fin n) (prep : Preparation) :
     Except String Trace := do
   let user ← rankBody result program r
   return beginRun domains r prep result ++ user ++ endRun domains prep.engine
@@ -85,8 +88,8 @@ private def verify (p : CheckedProgram) (result : Outcome) (t : Trace) (prep : P
 @[expose] def unanimous (prep : Fin n → Preparation) := (List.finRange n).all fun r => (prep r).ready
 
 structure CheckedTrace (p : CheckedProgram) (result : Outcome) (domains : Array Nat)
-    (actual : Fin n → Trace) where
-  program : Scenario p n domains result
+    (actual : Fin n → Trace) (version := CheckedProgram.imageVersion) where
+  program : Scenario p n domains version result
   prep : Fin n → Preparation
   decision : unanimous prep = (result == .success)
   matchesPlan : ∀ r, expected program r (prep r) = .ok (stable (actual r))
@@ -107,10 +110,11 @@ private def verifyRanks (p : CheckedProgram) (result : Outcome)
       · exact tail.down _ ha⟩
 
 def certify (p : CheckedProgram) (result : Outcome) (domains : Array Nat)
-    (actual : Fin n → Trace) : Except String (CheckedTrace p result domains actual) := do
+    (actual : Fin n → Trace) (version := CheckedProgram.imageVersion) :
+    Except String (CheckedTrace p result domains actual version) := do
   unless 0 < n && n ≤ 2147483647 do throw "invalid MPI world size"
   RankTrace.checkDomains p.program.needsDomains n domains
-  let program ← scenario p n domains result
+  let program ← scenario p n domains result version
   let states ← (List.finRange n).mapM fun r =>
     (preparation (actual r)).mapError fun why => s!"rank {r.val} {why}"
   let .isTrue len := decEq states.length n | throw "missing readiness records"
@@ -122,12 +126,12 @@ def certify (p : CheckedProgram) (result : Outcome) (domains : Array Nat)
   else throw "local votes disagree with the requested launch outcome"
 
 structure Run (p : CheckedProgram) (n : Nat) (result : Outcome) extends RankTrace.Family n where
-  evidence : CheckedTrace p result domains events
+  evidence : CheckedTrace p result domains events id.version
 
 def readRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath)
     (result := Outcome.success) : IO (Run p n result) := do
   let family ← RankTrace.readFamily p n .lifetime directory
-  return ⟨family, ← IO.ofExcept (certify p result family.domains family.events)⟩
+  return ⟨family, ← IO.ofExcept (certify p result family.domains family.events family.id.version)⟩
 
 def verifyDirectory (p : CheckedProgram) (n : Nat) (directory : System.FilePath)
     (result := Outcome.success) : IO String := do

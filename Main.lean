@@ -8,7 +8,7 @@ private def usage := version ++ "\n\n" ++
   "  llvos --version\n" ++
   "  llvos --help\n" ++
   "  llvos FILE.llo [-o OUTPUT]\n" ++
-  "  llvos --check FILE.llo\n" ++
+  "  llvos --check FILE.llo [--json]\n" ++
   "  llvos --run-ref FILE.llo SIZE\n" ++
   "  llvos --emit-protocol FILE.llo SIZE RANK\n" ++
   "  llvos --check-protocol-trace FILE.llo SIZE DIRECTORY\n" ++
@@ -20,7 +20,10 @@ private def usage := version ++ "\n\n" ++
   "  llvos --emit-llvm FILE.llo SIZE RANK\n\n" ++
   "CPU target, MPI standard 5.0. Run the linked executable with mpirun -np SIZE.\n" ++
   "Use the same LLVOS_PLACEMENT, LLVOS_HOST_LIMIT_BYTES and LLVOS_WINDOW_DISABLE\n" ++
-  "for launch, reference execution, inspection and replay."
+  "for launch, reference execution, inspection and replay.\n" ++
+  "--run-ref computes logical results without checking arena budgets or transports.\n" ++
+  "--emit-llvm assumes one shared-memory domain for host and route checks.\n" ++
+  "MPI launch checks the actual placement, domains, limits and available routes."
 
 private def number (s : String) : IO Nat :=
   IO.ofExcept (Parser.number s 2147483647)
@@ -28,6 +31,29 @@ private def number (s : String) : IO Nat :=
 private def compileFile (file : String) : IO CheckedProgram := do
   let text ← IO.FS.readFile file
   IO.ofExcept ((compile text).mapError (fun e => s!"{file}: {e}"))
+
+-- A buffered write can succeed even when flushing the final row fails.
+private def writeStdout (write : IO Unit) : IO Unit := do
+  try
+    write
+    (← IO.getStdout).flush
+  catch e =>
+    throw (IO.userError s!"failed to write stdout: {e}")
+
+open Lean in
+private def report (status : String) (diagnostics : List Diagnostic) : IO UInt32 := do
+  writeStdout <| IO.println (Json.mkObj [("version", toJson 1), ("status", toJson status),
+    ("diagnostics", toJson diagnostics)]).compress
+  return if status == "accepted" then 0 else 1
+
+private def checkJson (args : List String) : IO UInt32 := do
+  let [file, "--json"] := args | return ← report "error" [diagnostic .usageError usage]
+  if file == "--json" then return ← report "error" [diagnostic .usageError usage]
+  let text ← try IO.FS.readFile file catch e =>
+    return ← report "error" [diagnostic .inputError (toString e)]
+  match compileDetailed text with
+  | .ok _ => report "accepted" []
+  | .error ds => report "rejected" (ds.primary :: ds.others)
 
 private def loadProgram (file : String) : IO CheckedProgram := do
   let p ← compileFile file
@@ -72,11 +98,12 @@ private def run (args : List String) : IO Unit := do
   | ["--version"] => IO.println version
   | ["--check", file] =>
     let _ ← compileFile file
-    IO.println s!"{file}: OK"
+    writeStdout <| IO.println s!"{file}: OK"
   | ["--run-ref", file, n] =>
     let p ← loadProgram file
     let rows ← IO.ofExcept (Reference.run p (← number n))
-    for row in rows do IO.println row
+    writeStdout do
+      for row in rows do IO.println row
   | ["--emit-protocol", file, n, rank] =>
     let p ← loadProgram file
     IO.println (← IO.ofExcept (Protocol.inspect p (← number n) (← number rank)))
@@ -116,6 +143,8 @@ private def run (args : List String) : IO Unit := do
 
 def main (args : List String) : IO UInt32 := do
   try
+    if let "--check" :: rest := args then
+      if rest.contains "--json" then return ← checkJson rest
     run args
     return 0
   catch e =>

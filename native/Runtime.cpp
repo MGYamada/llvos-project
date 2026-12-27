@@ -9,7 +9,7 @@
 namespace llvos {
 
 Pool::Pool() {
-    // At most two CPU tasks can run concurrently on one rank.
+    // At most two background tasks can run concurrently on one rank.
     for (int i = 0; i < 2; ++i) workers.emplace_back([this] { run(); });
 }
 
@@ -92,29 +92,45 @@ template<class F> static auto guarded(F &&f) -> decltype(f()) {
     catch (...) { fatal("unexpected native exception"); }
 }
 
-static void start(Runtime *rt, Word site) {
+// Workers take a scalar, the PID itself, or a snapshot of a field at that
+// PID. Inline results remain private to their ticket until the explicit wait.
+static void spawn(Runtime *rt, Word step, Word site, Worker worker, const Word *members,
+                  Word count, Word kind, Word value, Word pooled) {
     guarded([&] {
-        require(rt->pending.try_emplace(site).second, "duplicate group");
-        rt->world.lifetimeTrace.event("group", rt->pc, site);
-        ++rt->pc;
-    });
-}
-
-static void spawn(Runtime *rt, Word site, Word pid, Worker worker, Word x) {
-    guarded([&] {
-        auto &group = rt->pending.at(site);
-        auto job = rt->pool.submit(std::packaged_task<Word()>([=] { return worker(x); }));
-        require(group.jobs.emplace(pid, std::move(job)).second, "duplicate logical PID");
-        rt->world.lifetimeTrace.event("job", rt->pc - 1, site, pid);
+        require(kind <= 2 && (!count || (members && worker)), "invalid spawn descriptor");
+        rt->advance(step);
+        auto [it, fresh] = rt->pending.try_emplace(site);
+        require(fresh, "duplicate group");
+        auto &group = it->second;
+        group.localMembers = count;
+        const auto &life = rt->world.lifetimeTrace;
+        life.event("group", step, site);
+        const Field *src = kind == 2 && count ? rt->fields.at(value).get() : nullptr;
+        for (Word i = 0; i < count; ++i) {
+            const Word pid = members[i];
+            const Word x = src ? src->at(pid) : kind == 1 ? pid : value;
+            life.event("job", step, site, pid);
+            if (pooled) {
+                auto job = rt->pool.submit(std::packaged_task<Word()>([=] { return worker(x); }));
+                require(group.jobs.emplace(pid, std::move(job)).second, "duplicate logical PID");
+            } else {
+                require(group.result->emplace(pid, worker(x)).second, "duplicate logical PID");
+            }
+        }
     });
 }
 
 static void printField(Runtime *rt, Word site) {
     guarded([&] {
-        for (auto [pid, value] : *rt->fields.at(site))
-            std::printf("rank=%d pid=%" PRIu64 " site=%" PRIu64 " result=%" PRIu64 "\n",
-                        rt->world.rank, pid, site, value);
-        std::fflush(stdout);
+        const auto &values = *rt->fields.at(site);
+        if (values.empty()) return;
+        require(rt->world.stdoutOpen, "cannot write results to closed stdout");
+        for (auto [pid, value] : values) {
+            const int written = std::printf("rank=%d pid=%" PRIu64 " site=%" PRIu64 " result=%" PRIu64 "\n",
+                                            rt->world.rank, pid, site, value);
+            require(written >= 0, "failed to write result to stdout");
+        }
+        require(std::fflush(stdout) == 0, "failed to flush results to stdout");
     });
 }
 
@@ -144,6 +160,9 @@ static void wait(Runtime *rt, Word step, Word site, Word expected, Word print) {
         const auto &trace = rt->world.protocolTrace;
         trace.event("wait", step, site, expected, print);
         life.event("waiting", step, site);
+        if (life && !group.loan && group.jobs.empty())
+            for (const auto &item : *group.result)
+                life.event("job-done", step, site, item.first);
         for (auto &[pid, job] : group.jobs) {
             group.result->emplace(pid, rt->complete(job, step));
             life.event("job-done", step, site, pid);
@@ -166,10 +185,16 @@ static void wait(Runtime *rt, Word step, Word site, Word expected, Word print) {
             }
         }
         const Word local = group.result->size();
-        Word total = 0;
-        mpi(MPI_Allreduce(&local, &total, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD));
-        trace.event("join", step, site, expected, print, local, total);
-        require(total == expected, "logical group membership mismatch");
+        if (!group.loan)
+            require(local == group.localMembers, "local spawn membership mismatch");
+        // Protocol recording is agreed by all ranks before startup. A
+        // recorded join always describes an actual membership collective.
+        if (group.loan || trace) {
+            Word total = 0;
+            mpi(MPI_Allreduce(&local, &total, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD));
+            trace.event("join", step, site, expected, print, local, total);
+            require(total == expected, "logical group membership mismatch");
+        }
         rt->publish(step, site, std::move(group.result));
         if (trace)
             for (const auto &[pid, value] : *rt->fields.at(site))
@@ -187,10 +212,6 @@ static void wait(Runtime *rt, Word step, Word site, Word expected, Word print) {
             drop(rt, step, site, 1);
         }
     });
-}
-
-static Word read(Runtime *rt, Word site, Word pid) {
-    return guarded([&] { return rt->fields.at(site)->at(pid); });
 }
 
 static void exchange(Runtime *rt, Word step, Word site, Word src, Word direction,
@@ -269,6 +290,28 @@ static void exchange(Runtime *rt, Word step, Word site, Word src, Word direction
     });
 }
 
+static void fieldAdd(Runtime *rt, Word step, Word dest, Word left, Word right) {
+    guarded([&] {
+        rt->advance(step);
+        rt->world.lifetimeTrace.event("field-add", step, dest, left, right);
+        const auto &a = *rt->fields.at(left);
+        const auto &b = *rt->fields.at(right);
+        require(a.size() == b.size(), "field.add membership mismatch");
+        auto field = std::make_shared<Field>();
+        auto y = b.begin();
+        for (const auto &[pid, x] : a) {
+            require(pid == y->first, "field.add PID mismatch");
+            field->emplace_hint(field->end(), pid, x + y->second);
+            ++y;
+        }
+        rt->publish(step, dest, std::move(field));
+        const auto &trace = rt->world.protocolTrace;
+        if (trace)
+            for (const auto &[pid, value] : *rt->fields.at(dest))
+                trace.event("published", step, dest, pid, value);
+    });
+}
+
 static void reduce(Runtime *rt, Word step, Word dest, Word src, Word root) {
     guarded([&] {
         rt->advance(step);
@@ -300,7 +343,7 @@ static void memoryOp(Runtime *rt, Word step, const Word *args, Word size, Worker
 }
 
 void Runtime::execute(Entry entry) {
-    entry(this, start, spawn, wait, read, exchange, reduce, show, release, memoryOp);
+    entry(this, spawn, wait, exchange, reduce, show, release, memoryOp, fieldAdd);
     const auto &life = world.lifetimeTrace;
     life.event("drain", 0, 0, pending.size(), memory->taskCount(), memory->windowCount(),
                memory->arenaCount(), fields.size());

@@ -118,6 +118,11 @@ if(BUILD_TESTING)
   add_test(NAME launch COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/launch.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
   set_tests_properties(launch PROPERTIES TIMEOUT 180)
+  foreach(suite IN ITEMS shards stdout field_add life shard_ops stencil)
+    add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
+    set_tests_properties(${suite} PROPERTIES TIMEOUT 240)
+  endforeach()
   add_test(NAME grid COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/grid.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
   set_tests_properties(grid PROPERTIES TIMEOUT 240)

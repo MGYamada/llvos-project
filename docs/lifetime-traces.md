@@ -9,9 +9,10 @@ still alive when the initializing thread entered `MPI_Finalize`.
 ## Capture a successful job
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and **relink the program** for JIT callback ABI 4. Complete Flat and ring
-captures from version 3 can also be replayed. Use a fresh private directory
-visible to the ranks.
+and **relink the program** for JIT callback ABI 5. Replay accepts complete
+version 4 captures and version 3 captures of Flat and ring jobs. The
+image version determines the [Window schedule](window-traces.md) and its
+RMA resource lifetimes. Use a fresh private directory visible to the ranks.
 The files contain the full checked image and the shared-domain map.
 
 ```sh
@@ -136,6 +137,11 @@ the actual communicator and the position of this call for both arena kinds.
 4. The [ledger](../LLVOS/Lifetime/Ledger.lean) prevents duplicate live keys,
    use without acquisition and release with live dependents. Each request
    depends on its reader, which depends on the source field and group.
+   A stencil task depends on its output arena and its input read ticket.
+   The `stencil-read` event retains the input arena through `task-done`.
+   The matching `stencil-return` releases it at the same source wait.
+   The synchronous halo exchange finishes before `task` and leaves no
+   pending requests. Its per-boundary messages appear in `LLVOS_TRACE`.
    A shared lock depends on the mapping and thus on its allocation and
    communicator. A fence depends on an RMA window and its LLO loan.
    A nonfinal additive close leaves its physical loan live until the

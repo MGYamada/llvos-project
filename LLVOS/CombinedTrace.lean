@@ -22,7 +22,8 @@ structure Use where
   kind : String
 
 private def source (field : Nat) : Op → Option String
-  | .exchange id .. | .spawn id .. => if id == field then some "published" else none
+  | .fieldAdd id .. | .exchange id .. | .spawn id .. => if id == field then some "published" else none
+  | .memory (.shardSum _ id) => if id == field then some "published" else none
   | .reduce id _ => if id == field then some "root" else none
   | _ => none
 

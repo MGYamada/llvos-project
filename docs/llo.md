@@ -37,7 +37,10 @@ One instruction or brace-delimited definition header per line. A semicolon
 starts a comment. Identifiers use a leading `@` for definitions and `%` for
 values, then a letter or underscore, followed by letters, digits, underscores
 or dots. Identifiers are case-sensitive. Numeric operands are unsigned decimal
-integers. Values of type i64 wrap modulo 2^64. The program is a global,
+integers. Source numbers, CLI counts and ranks, placement entries, byte limits
+and decimal trace fields use only ASCII digits `0` through `9`. Leading zeros
+are allowed. Signs, spaces within a number and separators such as `_` are
+invalid. Values of type i64 wrap modulo 2^64. The program is a global,
 straight-line sequence. No jumps or per-rank control flow are accepted.
 
 The optional system declaration comes first. Its name labels the single
@@ -65,6 +68,11 @@ can interleave freely. The [native tests](../tests/native.py) compare these
 streams against sequential interpretation, including on the two VM guests.
 This check observes stdout separately from protocol replay, which also
 validates unprinted field publications.
+
+An output write or flush failure reported to the rank aborts the job.
+`--run-ref` also reports stdout failures and exits with a nonzero status.
+When the MPI launcher forwards a pipe, a downstream file error may be
+visible only to the launcher.
 
 ## Launch policy
 
@@ -95,15 +103,26 @@ files can be checked with `--rejected`.
   from the supported CPU configuration. Accepted names are `rma` (ordinary
   storage), `shared` (direct peer mapping) and `messages` (including
   nonlocal accumulation). It does not change exchange or reduction support.
-  Local access always wins. Automatic reads and writes fall back to
-  messages when available. Infeasible forced remote routes and distributed
-  additions without messages fail before execution.
+  Local access always wins. Automatic reads and writes use an available
+  fallback as described in [Window routes](#window-routes). Infeasible
+  forced remote routes and distributed additions without messages fail
+  before execution.
 
 The host budget has the same exclusions as the rank budget below.
 For a supplied domain map, rank `i` names its minimum World rank `d ≤ i`
 and entry `d` must name itself. Offline inspection without a map assumes
-one domain. The interpreter validates placement and computes logical values.
-Only a physical plan checks budgets and transport feasibility.
+one domain.
+
+A successful `--run-ref` checks logical placement and computes values. It
+does not establish that the MPI job fits its arena budgets or can use the
+requested transports. `--emit-llvm` checks host admission and transport
+feasibility assuming a single shared-memory domain. The native launch
+checks the actual placement and domain map, including rank-local limits.
+
+For example, `LLVOS_HOST_LIMIT_BYTES=63 llvos --run-ref examples/memory.llo 2`
+still computes 8, 14 and 72. On a two-rank job in one domain, the same
+limit vetoes launch with exit 2 before any user output. The eight i64 words
+need 64 bytes, so a limit of 64 admits the allocation.
 
 The supported MPI build provides World point-to-point and collective calls,
 fence RMA on ordinary memory and unified shared allocations. The mask is
@@ -123,8 +142,20 @@ define i64 @seed(i64 %x) {
 }
 ```
 
-Workers accept and return one i64. Each instruction binds a fresh register
-to `add`, `sub`, `mul`, `and`, `or` or `xor` on two prior values or literals.
+Workers accept and return one i64. Each instruction binds a fresh register.
+`add`, `sub`, `mul`, `and`, `or` and `xor` take two prior values or literals.
+`eq` and `ult` compare two such operands for equality and unsigned
+less-than, respectively. Both return i64 1 for true and 0 for false.
+For example, `%center = eq i64 %x, 4` yields 1 only for input 4.
+With a comparison result `p`, the expression `b + p * (a - b)` selects
+`a` when true and `b` when false, using `sub`, `mul` and `add`.
+
+`%half = lshr i64 %x, 1` shifts right with zero fill, dividing the
+unsigned input by two and rounding down. The second operand must be a
+literal from 0 through 63. Shifting by 63 extracts the high bit. The
+[Life test](../tests/life.py) combines shifts with comparisons to evolve
+a glider on a periodic grid while keeping every cell at 0 or 1.
+
 The predefined workers are `@identity`, `@square` and `@fill`. The last
 returns its argument for use in a bulk write. User identifiers do not enter
 the generated LLVM module. The compiler assigns numeric register names.
@@ -132,11 +163,12 @@ the generated LLVM module. The compiler assigns numeric register names.
 | Form | Effect |
 | --- | --- |
 | `%g = spawn @f(i64 ARG) on all` | Schedule one worker per logical node. A numeric PID in place of `all` selects a single instance. |
-| `%v = wait %g` | Consume the token, verify distributed membership and return the field of results. |
+| `%v = wait %g` | Consume the token, verify membership and return the field of results. |
 | `wait %g` | Consume a group or exchange token, print its results and discard them. For bulk writes this only returns the loan. |
 | `%msg = iexchange i64 %v to next` | Send each value to its successor. The resulting field receives the previous neighbor's value. `prev` reverses the direction. |
 | `%msg = iexchange i64 %v to north` | Shift a grid field one row north. Other grid directions are `south`, `west` and `east`. |
 | `%n, %s, %w, %e = iexchange i64 %v to neighbors` | Issue four grid shifts in the listed order. Each ticket needs its own wait. |
+| `%v = field.add i64 %a, %b` | Add two full fields modulo 2^64 at each logical PID, producing a new full field. |
 | `%s = reduce.add i64 %v` | Sum a full field modulo 2^64. PID 0 receives the result. |
 | `print i64 %v` | Print one record per participating PID. |
 | `release %v` | Retire a field that has no active loans. Owned fields also expire at return. |
@@ -152,10 +184,16 @@ All read loans must end before release.
 At launch, local edges become logical copies. Remote endpoints use
 MPI_Irecv and MPI_Isend. Each peer pair posts in increasing logical source
 order on one thread. Global issue order separates exchanges sharing tag 0,
-even at ring size two. Short jobs may complete before a
-wait. Completion is observed explicitly. Group wait also checks that local
-completion counts sum to the declared number of participants. Idle ranks
-participate with a count of zero.
+even at ring size two.
+
+The native compiler shares one local PID table across all `spawn` calls
+on a rank. Workers with up to 32 instructions before `ret` run inline.
+Longer jobs use the thread pool so that the main thread can make MPI
+progress while waiting. Both paths copy arguments at spawn and publish
+the result only at the explicit `wait`. Each rank checks its local spawn
+count against its placement. Recording the process protocol also performs
+a World membership sum at each spawn wait. Exchange waits always perform
+this sum.
 
 ### Grid neighbors
 
@@ -176,6 +214,17 @@ produce 15. With `periodic rows` the north and south shifts each give
 same peer. A periodic axis of length one likewise has two self-copies.
 An open axis of length one has two zero-filled results.
 
+`field.add` reads two completed fields. They may be the same field or
+have outstanding exchange readers. Both remain live after the addition.
+The operation pairs values by logical PID within each rank. It issues no
+MPI calls and creates an empty local result on an idle rank.
+
+The [four-step center pulse](../examples/field-add.llo) uses four shifts
+and three pointwise additions per step. After four steps the rows are
+`[16,0,16]`, `[0,32,0]`, `[16,0,16]` with total 96. Adding
+`periodic both` to the system declaration gives `[30,25,30]`,
+`[25,36,25]`, `[30,25,30]` with total 256.
+
 ### Participation and routes
 
 Flat, rings and rectangular grids are the executable layouts in v0.1.0.
@@ -183,12 +232,13 @@ Each logical edge uses a zero-hop copy or one direct physical hop.
 General quivers, trees, hypercubes and relay execution remain future work.
 The topology grants no memory rights.
 
-A single-PID `spawn` selects a subset of workers. Local task completion
-makes the worker result ready. At the group `wait` every World rank enters
-the membership all-reduce, including ranks that ran no worker. An exchange
-wait completes local requests and releases its loan. Neither wait is a
-public barrier instruction. `reduce.add` is the public collective over
-a full field in World, rooted at the rank that owns PID 0. Shared-memory
+A single-PID `spawn` runs one worker on the owner. At `wait`, each rank
+checks its completed count against its projected membership, which is zero
+on idle ranks. Only [protocol recording](protocol-traces.md) adds a World
+membership all-reduce for a spawn. An exchange wait completes local
+requests, releases its loan and always performs the membership all-reduce.
+Neither wait is a public barrier instruction. `reduce.add` is the public
+collective over a full field in World, rooted at the rank that owns PID 0. Shared-memory
 communicators are internal. LLO 1 exposes no subgroup collective or
 communicator-relative root.
 
@@ -209,13 +259,30 @@ one arena in logical order. Some ranks can own zero elements.
 | `%a, %b = split %x at K` | Consume the owner and create nonempty adjacent owners for [0,K) and [K,L), relative to x. |
 | `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
 | `%job = launch @f(i64 ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
-| `wait %job` | Complete all task spans, check coverage and return the exclusive loan. |
+| `%job = launch @f(i64 neighbors %x) write %y` | Set each `y[i]` to `f(x[i-1] + x[i+1])`. Out-of-bounds inputs are zero. |
+| `wait %job` | Complete all task spans, check coverage and return the task's loans. |
+| `%v = shard.sum i64 %x` | Read each PID's part of the region or slice. Return one i64 sum per PID, including zero for an empty part. |
+| `shard.fill i64 %v to %x` | Fill each PID's part of the region or slice with its own value from a live full field. |
 | `%w = borrow.window RIGHT %x on PID` | Lend the range to the indicated logical process. RIGHT is `read`, `write` or `add`. |
 | `%s = window.sum i64 %w` | Sum a read window into a field belonging to its borrower. |
 | `window.put i64 K to %w` | Fill a write window with the literal K. |
 | `window.add i64 ARG to %w` | Snapshot one scalar per contributor and queue it for each element of the additive window. |
 | `close %w` | Consume this handle. The last additive handle on the allocation commits the group and returns all its loans. |
 | `release %x` | Consume a complete, unloaned allocation. All allocations must be released before return. |
+
+Both shard operations run synchronously on the owners with no remote
+access. For a slice, each PID accesses only the intersection of its
+original shard and that slice. A split never repartitions the storage.
+An empty intersection produces zero on a sum and makes no store on a fill.
+The sum wraps modulo 2^64 and can feed `iexchange` and `reduce.add`
+directly. Each instruction checks the full named interval for conflicting
+loans as a read or write respectively, then leaves no outstanding loan.
+
+In [shards.llo](../examples/shards.llo), each PID initializes a cell and
+shifts its value to the next cell on the ring. The four new values are
+3, 0, 1 and 2. Change the ring size and allocation length to 64 to run the
+same instructions on 64 cells. The placement may assign several cells to
+one rank and leave other ranks idle.
 
 A borrow can narrow the interval with `from OFFSET count LENGTH` before
 `on PID`. The offset is relative to the given slice. A conflicting
@@ -227,6 +294,28 @@ at 3 and then split `[3,8)` at relative offset 2. While a task holds
 `[5,8)`, the other two pieces can merge into `[0,5)`. The old names stay
 consumed. [Run this example](../examples/ownership.llo) to see how two
 identical readers can then borrow a range across the old boundary.
+
+### Bulk stencil
+
+In [one Jacobi step](../examples/jacobi.llo), the worker receives the
+sum of the two neighbors modulo 2^64. Changing the two allocation sizes
+from 16 to 1000000 runs the same statements on a million words.
+
+```llvm
+%j = launch @jacobi(i64 neighbors %x) write %y
+wait %j
+```
+
+Use distinct, complete regions of the same length, at least two words.
+Every input word then contributes to at least one output. Other jobs and
+windows may read `%x` concurrently. Writing `%x`, reading or writing `%y`,
+or releasing either allocation requires `wait %j` first.
+
+Neighbors follow logical array order even on a ring or grid. Each pair of
+adjacent nonempty shards on different ranks exchanges one word in each
+direction before the local worker starts. Same-rank neighbors use local
+loads. With `LLVOS_TRACE=1`, each remote endpoint reports the ticket,
+boundary index and peer.
 
 ### Cotangent accumulation
 
@@ -279,14 +368,31 @@ uses direct access. The remaining fragments follow these rules.
 
 | Qualifier | Remote behavior |
 | --- | --- |
-| Omitted, ordinary storage | Read and write use MPI windows. Add uses owner messages. |
+| Omitted, ordinary storage | Read and write use messages for up to 64 i64 words (512 bytes) per fragment and MPI windows for larger fragments. Add uses owner messages. |
 | Omitted, shared storage | Read and write use shared mappings in the same domain and messages across domains. Add uses owner messages. |
 | `via local` | Reject any remote fragment during preparation. |
 | `via shared` | Require shared storage and one shared-memory domain for the access. |
 | `via rma` | Require ordinary storage and a read or write operation. |
 | `via messages` | Use explicit host transfers. |
 
-RMA exposes only the borrowed portion of each rank's storage with
+The size rule applies after intersecting the borrowed range with each
+logical owner's shard. One borrow can therefore mix local access, messages
+and RMA, even when two remote fragments live on the same rank. For ordinary
+storage, disabling messages selects RMA for all remote reads and writes,
+and disabling RMA selects messages. Shared storage falls back to messages
+when direct mapping is unavailable. Preparation fails if no usable route
+remains. Set `LLVOS_TRACE=1` to see the owner, element count and route of
+each fragment. Use `via rma` or `via messages` to override the size rule.
+
+The threshold avoids collective setup for small transfers. In a local
+MPICH 5.0.3 sweep on macOS with two and four ranks, rank 1 repeatedly
+borrowed, summed and closed a fragment owned by rank 0. At each power of
+two from 1 to 65,536 words, messages had a lower median time across seven
+batches, each timed on the slowest rank. The 64-word limit is a conservative
+default for short fragments. Larger transfers may have different costs on
+a network.
+
+RMA exposes only the RMA fragments of each rank's borrowed range with
 [MPI_Win_create](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node311.htm).
 All ranks enter matching fence epochs, including zero-byte participants.
 Reads and writes transfer at most 65,536 elements per chunk. The borrower
@@ -300,7 +406,8 @@ completion and the lifetime of the underlying allocation.
 
 * `llvos --check FILE` checks source names, resource use and the numeric
   program. Unsupported operations and malformed uses are errors. This step
-  has no MPI environment. Lean callers use [CheckedProgram](protocol.md).
+  has no MPI environment. Add `--json` for [structured diagnostics](diagnostics.md).
+  Lean callers use [CheckedProgram](protocol.md).
 * `llvos --run-ref FILE N` interprets values in logical order. It checks
   indices and treats transport qualifiers as abstract requests. Use small
   examples since the reference process holds every element.

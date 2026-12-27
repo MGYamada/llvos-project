@@ -91,14 +91,17 @@ structure FullRun (p : CheckedProgram) (n : Nat) extends Run p n where
   resources : ∀ r, ResourceLinks (protocol.events r) (windows.events r) (lifetime.events r)
 
 theorem FullRun.samePlan (run : FullRun p n) :
-    let compiled : Lifetime.Bound p n run.lifetime.domains := run.lifetime.evidence.program
+    let compiled : Lifetime.Bound p n run.lifetime.domains run.lifetime.id.version :=
+      run.lifetime.evidence.program
     run.protocol.evidence.plan = compiled.plan :=
   Except.ok.inj (run.protocol.evidence.bound.symm.trans
     (Lifetime.Bound.bound run.lifetime.evidence.program))
 
 private theorem schedule_unique {d d' : Array Nat} {actual : Fin n → Trace}
-    (w : Window.Native.CheckedTrace p d actual)
-    (b : Lifetime.Bound p n d') (same : d = d') : HEq w.schedule b.schedule := by
+    {v v' : Nat} (w : Window.Native.CheckedTrace p d actual v)
+    (b : Lifetime.Bound p n d' v') (same : d = d') (versions : v = v') :
+    HEq w.schedule b.schedule := by
+  subst v'
   obtain ⟨plan, schedule, _, bound, ⟨cmds, hw⟩, _⟩ := w
   obtain ⟨other, second, bind, ⟨cmds', hb⟩⟩ := b
   subst d'
@@ -107,10 +110,12 @@ private theorem schedule_unique {d d' : Array Nat} {actual : Fin n → Trace}
   rfl
 
 theorem FullRun.sameSchedule (run : FullRun p n) :
-    let compiled : Lifetime.Bound p n run.lifetime.domains := run.lifetime.evidence.program
+    let compiled : Lifetime.Bound p n run.lifetime.domains run.lifetime.id.version :=
+      run.lifetime.evidence.program
     HEq run.windows.evidence.schedule compiled.schedule :=
   schedule_unique run.windows.evidence run.lifetime.evidence.program
     (run.domains.symm.trans run.sameDomains)
+    (congrArg RankTrace.LaunchId.version (run.launch.symm.trans run.sameLaunch))
 
 private def linkRanks (run : Run p n) (life : Lifetime.Run p n .success) (rs : List (Fin n)) :
     Except String (PLift (∀ r ∈ rs, ResourceLinks (run.protocol.events r)

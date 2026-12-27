@@ -80,6 +80,12 @@ private def Heap.update (h : Heap) (v : Slice) (f : Nat → UInt64 → Except St
   for i in [v.first:v.stop] do xs := xs.set! i (← f i xs[i]!)
   return { h with regions := (v.region, xs) :: others }
 
+/-- Intersect a logical PID's original shard with a named view. Splitting
+    an owner never redistributes its data. An empty intersection has sum 0. -/
+private def shardBounds (v : Slice) (m pid : Nat) : Nat × Nat :=
+  let start := fun i => i * (v.total / m) + min i (v.total % m)
+  (max v.first (start pid), min v.stop (start (pid + 1)))
+
 private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin n) (env : Store) (op : MemoryOp) :
     Except String (Heap × Store) := do
   match op with
@@ -88,8 +94,35 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
   | .launch _ v k value =>
     let some w := p.workers[k]? | throw s!"unknown worker {k}"
     return (← h.update v fun i _ => w.eval (value.getD i.toUInt64), env)
-  | .awaitTask _ => return (h, env)
+  | .stencil _ v source k =>
+    let some w := p.workers[k]? | throw s!"unknown worker {k}"
+    let xs ← h.region source
+    let result ← h.update v fun i _ => do
+      let left := if i == 0 then 0 else xs[i-1]!
+      let right := xs[i+1]?.getD 0
+      w.eval (left + right)
+    return (result, env)
+  | .startRead .. | .finishRead .. | .awaitTask _ => return (h, env)
   | .borrow id w => return ({ h with windows := (id, w, 0) :: h.windows }, env)
+  | .shardSum v dest =>
+    let m := p.layout.size n
+    let xs ← h.region v.region
+    let mut values := #[]
+    for pid in [:m] do
+      let (first, stop) := shardBounds v m pid
+      let mut total := 0
+      for j in [first:stop] do total := total + xs[j]!
+      values := values.push total
+    return (h, (dest, ⟨.all, values⟩) :: env)
+  | .shardFill v src =>
+    let m := p.layout.size n
+    let f ← lookup env src
+    let mut xs ← h.region v.region
+    let others := h.regions.eraseP (·.1 == v.region)
+    for pid in [:m] do
+      let (first, stop) := shardBounds v m pid
+      for j in [first:stop] do xs := xs.set! j f.values[pid]!
+    return ({ h with regions := (v.region, xs) :: others }, env)
   | .sum id dest =>
     let (w, _) ← h.window id
     let xs ← h.region w.view.region
@@ -124,7 +157,8 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
   | .free id => return ({ h with regions := h.regions.eraseP (·.1 == id) }, env)
 
 /-- Inputs for offline replay, before rank placement. Capture an immutable
-    region at reads, write closes and additive commits, even for unprinted results. -/
+    region at reads, write closes, additive commits and the end of synchronous
+    shard accesses, even for unprinted results. -/
 structure WindowInputs where
   snapshots : Std.HashMap (Nat × Nat) UInt64 := {}
   before : Std.HashMap Nat (Array UInt64) := {}
@@ -207,6 +241,12 @@ private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
       env := env.eraseP (·.1 == site)
       if let some id := dest then env := (id, f) :: env
       else out := out ++ outputs n site rank f
+    | .fieldAdd site a b =>
+      let left ← lookup env a
+      let right ← lookup env b
+      let values := left.values.zipWith (· + ·) right.values
+      if capture == .protocol then fields := fields.insert site values
+      env := (site, ⟨.all, values⟩) :: env
     | .reduce site src =>
       let f ← lookup env src
       let value := #[f.values.foldl (· + ·) 0]
@@ -219,6 +259,13 @@ private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
       let (h, e) ← heap.execute p n rank env action
       heap := h
       env := e
+      if capture == .protocol then
+        if let .shardSum _ dest := action then fields := fields.insert dest (← lookup env dest).values
+      if capture == .window then
+        match action with
+        | .shardFill v _ | .shardSum v _ =>
+          inputs := { inputs with before := inputs.before.insert i (← h.region v.region) }
+        | _ => pure ()
   return (out, inputs, ⟨fields⟩)
 
 /-- Eager evaluation is observable only at wait. Source data is immutable

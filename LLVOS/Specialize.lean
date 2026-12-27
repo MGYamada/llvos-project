@@ -24,7 +24,11 @@ private def operand : Operand → String
 private def kernel (id : Nat) (w : Worker) : String := Id.run do
   let mut text := s!"define internal i64 @worker{id}(i64 %v0) " ++ "{\n"
   for step in w.body, i in [1:w.body.size+1] do
-    text := text ++ s!"  %v{i} = {step.op.mnemonic} i64 {operand step.lhs}, {operand step.rhs}\n"
+    let rhs := s!"{step.op.mnemonic} i64 {operand step.lhs}, {operand step.rhs}"
+    match step.op with
+    | .eq | .ult =>
+      text := text ++ s!"  %cmp{i} = {rhs}\n  %v{i} = zext i1 %cmp{i} to i64\n"
+    | _ => text := text ++ s!"  %v{i} = {rhs}\n"
   return text ++ s!"  ret i64 {operand w.result}\n" ++ "}\n\n"
 
 private def table (site : Nat) (rows : List Protocol.Channel) : String :=
@@ -41,8 +45,10 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
   let p := checked.program
   let m := p.layout.size n
   let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n"
-  let mut body := "define void @llvos_entry(ptr %ctx, ptr %open, ptr %spawn, ptr %wait, " ++
-    "ptr %read, ptr %exchange, ptr %reduce, ptr %print, ptr %release, ptr %memory) {\n"
+  let mut body := "define void @llvos_entry(ptr %ctx, ptr %spawn, ptr %wait, " ++
+    "ptr %exchange, ptr %reduce, ptr %print, ptr %release, ptr %memory, ptr %fieldAdd) {\n"
+  let localCount := projection.pids.length
+  let mut needPids := false
   let mut used : List Nat := []
   let mut command := 0
   let mut reservations : List (Nat × Nat) := []
@@ -51,16 +57,27 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
   for op in projection.steps, step in [:projection.steps.length] do
     match op with
     | .spawn site worker a target =>
-      body := body ++ s!"  call void %open(ptr %ctx, i64 {site})\n"
-      for pid in projection.pids do
-        if target.includes pid then
-          if !used.contains worker then used := worker :: used
-          let mut value := toString ((a.scalar r.val n pid m).getD 0)
-          if let .field src := a then
-            value := s!"%input{site}_{pid}"
-            body := body ++ s!"  {value} = call i64 %read(ptr %ctx, i64 {src}, i64 {pid})\n"
-          body := body ++ s!"  call void %spawn(ptr %ctx, i64 {site}, i64 {pid}, " ++
-            s!"ptr @worker{worker}, i64 {value})\n"
+      -- One projected PID table for all groups. A single-PID target uses
+      -- a one-element subrange on its owner and an empty group elsewhere.
+      let (offset, count) := match target with
+        | .all => (0, localCount)
+        | .one pid =>
+          let i := projection.pids.idxOf pid
+          (i, if i < localCount then 1 else 0)
+      let (kind, value) := match a with
+        | .pid => (1, 0)
+        | .field src => (2, src)
+        | _ => (0, ((a.scalar r.val n 0 m).getD 0).toNat)
+      let mut fn := "null"
+      let mut members := "null"
+      if count > 0 then
+        needPids := true
+        if !used.contains worker then used := worker :: used
+        fn := s!"@worker{worker}"
+        members := s!"getelementptr (i64, ptr @pids, i64 {offset})"
+      let pooled := p.workers[worker]?.any fun w => w.body.size > 32
+      body := body ++ s!"  call void %spawn(ptr %ctx, i64 {step}, i64 {site}, ptr {fn}, " ++
+        s!"ptr {members}, i64 {count}, i64 {kind}, i64 {value}, i64 {pooled.toNat})\n"
     | .exchange site src dir rows =>
       let ptr := if rows.isEmpty then "null" else s!"@routes{site}"
       if !rows.isEmpty then globals := globals ++ table site rows
@@ -69,6 +86,8 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
     | .world (.join site target dest) =>
       body := body ++ s!"  call void %wait(ptr %ctx, i64 {step}, i64 {site}, i64 {target.count m}, " ++
         s!"i64 {if dest.isSome then 0 else 1})\n"
+    | .fieldAdd site a b =>
+      body := body ++ s!"  call void %fieldAdd(ptr %ctx, i64 {step}, i64 {site}, i64 {a}, i64 {b})\n"
     | .world (.sum site src root) =>
       body := body ++ s!"  call void %reduce(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, i64 {root})\n"
     | .print site => body := body ++ s!"  call void %print(ptr %ctx, i64 {site})\n"
@@ -95,6 +114,9 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
       body := body ++ s!"  call void %memory(ptr %ctx, i64 {step}, ptr @mem{command}, " ++
         s!"i64 {args.length}, ptr {fn})\n"
       command := command + 1
+  if needPids then
+    let pids := String.intercalate ", " (projection.pids.map fun pid => s!"i64 {pid}")
+    globals := globals ++ s!"@pids = private constant [{localCount} x i64] [{pids}]\n"
   for w in p.workers, i in [:p.workers.size] do
     if used.contains i then globals := globals ++ kernel i w
   return ⟨globals ++ body ++ "  ret void\n}\n", peak⟩

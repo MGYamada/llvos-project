@@ -16,7 +16,7 @@ variable {src : Parser.Source} {prog : CheckedProgram} {s t : State}
   {op : Option Op}
 
 structure Aligned (prog : CheckedProgram) (s : State) (env : Check.Env) : Prop where
-  replay : Check.run prog.program #[] 0 s.code.toList = .ok env
+  replay : Check.run prog.program {} 0 s.code.toList = .ok env
   sound : Numeric.Sound env (heap s)
 
 theorem Cut.align (h : Cut src prog pre s) : ∃ env, Aligned prog s env := by
@@ -30,8 +30,8 @@ def Replayed (prog : CheckedProgram) (env env' : Check.Env) : Option Op → Prop
   | none => env' = env
   | some cmd => Check.step prog.program env cmd = .ok env' ∧ Numeric.Granted env cmd
 
-theorem Aligned.previous (after : Aligned prog t env')
-    (out : t = s.record (t.context, op)) :
+theorem Aligned.previous {site : Located} (after : Aligned prog t env')
+    (out : t = s.record site (t.context, op)) :
     ∃ env, Aligned prog s env ∧ Replayed prog env env' op := by
   have code := congrArg (fun u => u.code.toList) out
   rw [record_code] at code
@@ -52,8 +52,8 @@ theorem Aligned.previous (after : Aligned prog t env')
 /-- One arbitrary source line in a successfully verified program.
     `Preserves.issued` and `Replayed` share the very same `op`. -/
 theorem verify_step (ok : verify src = .ok prog) (cut : src.boot = pre ++ line :: rest) :
-    ∃ s t op env env', Cut src prog pre s ∧ step src s line = .ok t ∧
-      Cut src prog (pre ++ [line]) t ∧ t = s.record (t.context, op) ∧
+    ∃ s t op env env' cmd, Cut src prog pre s ∧ step src s line = .ok t ∧
+      Cut src prog (pre ++ [line]) t ∧ t = s.record (line.number, cmd) (t.context, op) ∧
       Preserves s.context t.context op ∧ Aligned prog s env ∧ Aligned prog t env' ∧
       Replayed prog env env' op := by
   obtain ⟨u, all, _, same⟩ := verify_run ok
@@ -67,24 +67,24 @@ theorem verify_step (ok : verify src = .ok prog) (cut : src.boot = pre ++ line :
     refine ⟨?_, step_safe before.safe one, by rw [same]; exact run_code last⟩
     rw [run_append, first]
     simp [run, one, Except.bind]
-  obtain ⟨op, out, rules⟩ := step_effect one
+  obtain ⟨op, cmd, out, rules⟩ := step_effect one
   obtain ⟨env', h⟩ := after.align
   obtain ⟨env, g, paired⟩ := h.previous out
-  exact ⟨s, t, op, env, env', before, one, after, out, rules, g, h, paired⟩
+  exact ⟨s, t, op, env, env', cmd, before, one, after, out, rules, g, h, paired⟩
 
 /-- A raw checked image also finishes without allocation or loan slots. -/
 theorem Numeric.checked_end (prog : CheckedProgram) :
-    ∃ env, Check.run prog.program #[] 0 prog.program.ops.toList = .ok env ∧
+    ∃ env, Check.run prog.program {} 0 prog.program.ops.toList = .ok env ∧
       regions env = empty ∧ ∀ i l, ¬HeldAt env i l := by
   obtain ⟨env, run, clean⟩ := Check.validate_run prog.verified
-  have slot {i : Nat} {x} (hi : env[i]? = some x) : allocation x = none ∧ x.loan = none := by
+  have slot {i : Nat} {x} (hi : env.slots[i]? = some x) : allocation x = none ∧ x.loan = none := by
     obtain ⟨bound, rfl⟩ := Array.getElem?_eq_some_iff.mp hi
     have none := clean _ (Array.getElem_mem bound)
-    generalize env[i] = x at none ⊢
+    generalize env.slots[i] = x at none ⊢
     cases x <;> first | exact ⟨rfl, rfl⟩ | contradiction
   refine ⟨env, run, ?_, ?_⟩
   · funext i
-    cases hi : env[i]? with
+    cases hi : env.slots[i]? with
     | none => simp [regions, empty, hi]
     | some x => simp [regions, empty, hi, (slot hi).1]
   · intro i l held
@@ -138,15 +138,15 @@ theorem Aligned.tickets (a : Aligned prog s env) (ran : run src initial pre = .o
     rw [run] at last
     obtain ⟨after, step, last⟩ := bind_ok.mp last
     cases last
-    obtain ⟨op, out, preserved⟩ := step_effect step
+    obtain ⟨op, _, out, preserved⟩ := step_effect step
     obtain ⟨prior, aligned, paired⟩ := h.previous out
     exact preserved.tracks (ih aligned first) (paired.change aligned)
 
 theorem Numeric.held_iff {i : Nat} {l : Loan} :
     HeldAt env i l ↔ ∃ q, Tickets.sites env i = some q ∧ q.loan = l := by
-  have eq : (Tickets.sites env i).map Tickets.Ticket.loan = env[i]?.bind Check.Slot.loan := by
+  have eq : (Tickets.sites env i).map Tickets.Ticket.loan = env.slots[i]?.bind Check.Slot.loan := by
     unfold Tickets.sites
-    cases env[i]? with
+    cases env.slots[i]? with
     | none => rfl
     | some b => exact Tickets.ofSlot_loan b
   rw [HeldAt, ← eq, Option.map_eq_some_iff]
@@ -178,16 +178,12 @@ theorem Numeric.reserve_iff (v : Slice) (mode : Right) :
   intro h
   have bound : Bounded (regions env) v := h.bounded
   obtain ⟨slot, region, metadata⟩ := Option.bind_eq_some_iff.mp bound.1
-  have atRegion : env[v.region]? = some (.region v.total v.shared) := by
+  have atRegion : env.slots[v.region]? = some (.region v.total v.shared) := by
     cases slot <;> try contradiction
     cases metadata
     exact region
-  have clear : env.all (fun s => s.loan.all (Loan.mk v mode).compatible) = true := by
-    apply Array.all_eq_true.mpr
-    intro i hi
-    cases loan : env[i].loan with
-    | none => rfl
-    | some l => exact h.compatible (k := i) (x := l) (by simp [HeldAt, hi, loan])
+  have clear : env.compatible ⟨v, mode⟩ = true :=
+    (Check.Env.compatible_iff _ _).mpr fun held => h.compatible held
   simp [Check.reserve, atRegion, bound.2.1, bound.2.2, clear]
   rfl
 
@@ -214,7 +210,7 @@ theorem Aligned.reserve_iff (a : Aligned prog s env) (h : Cut src prog pre s)
 /-- The ticket status matters. In particular a returned additive loan
     remains protected, yet cannot be recovered as an open handle. -/
 theorem Aligned.open_window (a : Aligned prog s env) (h : Cut src prog pre s)
-    {id : Nat} {w : Window} (openAt : env[id]? = some (.window w)) :
+    {id : Nat} {w : Window} (openAt : env.slots[id]? = some (.window w)) :
     ∃ name, s.context.env.lookup name = some (.window id w) ∧
       Held s.context name ⟨w.view, w.right⟩ := by
   obtain ⟨key, pairs⟩ := a.tickets h.reached

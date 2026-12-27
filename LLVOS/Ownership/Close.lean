@@ -9,16 +9,49 @@ open Verify Tickets
 
 variable {c t : Context} {m : Heap} {a : String} {g : Nat} {op : Op}
 
+private theorem lookup_commit (e : Environment) (g : Nat) (a k : String) :
+    (e.commit g a).lookup k =
+      if k = a then (e.lookup k).map (Binding.settle g) else e.lookup k := by
+  unfold Environment.commit
+  by_cases h : k = a
+  · subst k
+    cases h : e.lookup a with
+    | none => simp [h]
+    | some b =>
+      cases b <;> simp [Binding.settle, h]
+      split <;> simp [Environment.lookup_set, *]
+  · split <;> simp [h]
+    split <;> simp [Environment.lookup_set, h]
+
+private theorem lookup_commits (e : Environment) (g : Nat) (k : String) (xs : List String) :
+    (xs.foldl (fun e a => e.commit g a) e).lookup k =
+      if k ∈ xs then (e.lookup k).map (Binding.settle g) else e.lookup k := by
+  induction xs generalizing e with
+  | nil => simp
+  | cons a xs ih =>
+    rw [List.foldl_cons, ih, lookup_commit]
+    by_cases eq : k = a
+    · simp [eq]
+      intro _
+      cases e.lookup a with
+      | none => rfl
+      | some b =>
+        cases b <;> try rfl
+        case returned i w =>
+          by_cases h : w.right.group? = some g <;> simp [Binding.settle, h]
+    · simp [eq]
+
 theorem lookup_settle (c : Context) (g : Nat) (k : String) :
     (c.settle g).env.lookup k = (c.env.lookup k).map (Binding.settle g) := by
-  simp only [Context.settle]
-  induction c.env with
-  | nil => rfl
-  | cons x xs ih =>
-    obtain ⟨name, b⟩ := x
-    by_cases h : k = name
-    · simp [h]
-    · simp [List.lookup_cons, ih, beq_eq_false_iff_ne.mpr h]
+  simp only [Context.settle, lookup_commits]
+  split
+  · rfl
+  next missing =>
+    cases l : c.env.lookup k with
+    | none => rfl
+    | some b =>
+      cases b <;> try rfl
+      exact (missing (Environment.active_of_loan l rfl)).elim
 
 theorem names_settle (c : Context) (g : Nat) :
     names (c.settle g) = fun a => (names c a).filter (fun p => keep g p.2) := by
@@ -36,7 +69,7 @@ theorem names_settle (c : Context) (g : Nat) :
 
 theorem Safe.settle (h : Safe c m) (group : Nat) : Safe (c.settle group) m := by
   apply h.frame (t := c.settle group) (Nat.le_refl _)
-  · simpa [Distinct, Context.settle, Function.comp_def] using h.distinct
+  · exact (c.settle group).env.distinct
   · intro k v
     unfold Owner
     rw [lookup_settle]
@@ -55,12 +88,12 @@ theorem Safe.settle (h : Safe c m) (group : Nat) : Safe (c.settle group) m := by
       split <;> simp [Binding.loan]
 
 private theorem last_of_any {w : World}
-    (no : ¬ (({ c with world := w } : Context).set a .consumed).env.any (openInGroup g) = true) :
+    (no : ¬ (({ c with world := w } : Context).set a .consumed).env.loans.any (openInGroup g) = true) :
     Last c a g := by
   intro k id win ne old group
   apply no
   apply List.any_eq_true.mpr
-  refine ⟨(k, .window id win), lookup_mem ?_, by simp [openInGroup, group]⟩
+  refine ⟨(k, .window id win), lookup_mem ?_ rfl, by simp [openInGroup, group]⟩
   rw [lookup_set, ite_eq_right ne]
   exact old
 

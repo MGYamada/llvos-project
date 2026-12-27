@@ -1,0 +1,82 @@
+; Four steps of the nearest-neighbor recurrence. Add 'periodic both'
+; to the grid declaration to wrap both axes.
+system @mesh = grid 3 3
+
+define i64 @pulse(i64 %x) {
+  %hit = eq i64 %x, 4
+  ret i64 %hit
+}
+
+define llo @boot() {
+  %job = spawn @pulse(i64 %pid) on all
+  %f0 = wait %job
+
+  %n1, %s1, %w1, %e1 = iexchange i64 %f0 to neighbors
+  %north1 = wait %n1
+  %south1 = wait %s1
+  %west1 = wait %w1
+  %east1 = wait %e1
+  release %f0
+  %vertical1 = field.add i64 %north1, %south1
+  %horizontal1 = field.add i64 %west1, %east1
+  release %north1
+  release %south1
+  release %west1
+  release %east1
+  %f1 = field.add i64 %vertical1, %horizontal1
+  release %vertical1
+  release %horizontal1
+
+  %n2, %s2, %w2, %e2 = iexchange i64 %f1 to neighbors
+  %north2 = wait %n2
+  %south2 = wait %s2
+  %west2 = wait %w2
+  %east2 = wait %e2
+  release %f1
+  %vertical2 = field.add i64 %north2, %south2
+  %horizontal2 = field.add i64 %west2, %east2
+  release %north2
+  release %south2
+  release %west2
+  release %east2
+  %f2 = field.add i64 %vertical2, %horizontal2
+  release %vertical2
+  release %horizontal2
+
+  %n3, %s3, %w3, %e3 = iexchange i64 %f2 to neighbors
+  %north3 = wait %n3
+  %south3 = wait %s3
+  %west3 = wait %w3
+  %east3 = wait %e3
+  release %f2
+  %vertical3 = field.add i64 %north3, %south3
+  %horizontal3 = field.add i64 %west3, %east3
+  release %north3
+  release %south3
+  release %west3
+  release %east3
+  %f3 = field.add i64 %vertical3, %horizontal3
+  release %vertical3
+  release %horizontal3
+
+  %n4, %s4, %w4, %e4 = iexchange i64 %f3 to neighbors
+  %north4 = wait %n4
+  %south4 = wait %s4
+  %west4 = wait %w4
+  %east4 = wait %e4
+  release %f3
+  %vertical4 = field.add i64 %north4, %south4
+  %horizontal4 = field.add i64 %west4, %east4
+  release %north4
+  release %south4
+  release %west4
+  release %east4
+  %f4 = field.add i64 %vertical4, %horizontal4
+  release %vertical4
+  release %horizontal4
+
+  print i64 %f4
+  %total = reduce.add i64 %f4
+  print i64 %total
+  ret void
+}

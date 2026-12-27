@@ -11,7 +11,7 @@ namespace {
 constexpr Word local = 0, shared = 1, rma = 2, messages = 3;
 constexpr Word read = 0, write = 1, add = 2;
 constexpr Word chunk = 65536;
-constexpr int transferTag = 1, contributionTag = 2;
+constexpr int transferTag = 1, contributionTag = 2, haloTag = 3;
 constexpr const char *routes[] = {"local", "shared", "rma", "messages"};
 
 MPI_Aint bytes(Word count) {
@@ -84,6 +84,83 @@ void Memory::launch(Word id, const Word *d, Worker worker) {
         }));
     require(tasks.emplace(id, Task{std::move(task), &a, expected}).second, "duplicate task");
     life.event("task", step, id, a.region);
+}
+
+// A stencil has two consecutive tickets. The read stays live through the
+// worker's completion, even though the halo exchange finishes before launch.
+void Memory::stencil(Word id, const Word *d, Worker worker) {
+    const auto &src = arenas.at(d[2]);
+    auto &dst = arenas.at(d[3]);
+    require(id && stencilReads.at(id - 1) == &src, "missing stencil read loan");
+    require(&src != &dst && src.size == dst.size, "invalid stencil arenas");
+    const Word total = d[4];
+    struct Span { Word base, count, left, right; };
+    struct Edge { Word boundary; int peer; Word send; Word *receive; };
+    std::vector<Span> spans(d[5]);
+    std::vector<Edge> edges;
+
+    // Each peer pair visits common boundaries in increasing global order.
+    // Left precedes right even for one-word spans, so one tag suffices for
+    // irregular placements where the same ranks alternate several times.
+    auto halo = [&](Word boundary, Word peer, Word index, Word localIndex, Word &value) {
+        if (boundary == 0 || boundary == total) {
+            require(peer == UINT64_MAX, "unexpected stencil neighbor");
+            value = 0;
+        } else if (peer == static_cast<Word>(world.rank)) {
+            require(index < src.size, "stencil neighbor outside arena");
+            value = src.base[index];
+        } else {
+            require(peer < static_cast<Word>(world.size), "invalid stencil peer");
+            edges.push_back({boundary, static_cast<int>(peer), src.base[localIndex], &value});
+        }
+    };
+    Word packed = 0, stop = 0;
+    for (Word i = 0; i < d[5]; ++i) {
+        const auto row = d + 6 + 7 * i;
+        auto &s = spans[i];
+        s.base = row[0];
+        s.count = row[1];
+        const Word first = row[2];
+        require(s.base == packed && s.count && s.count <= src.size - packed &&
+                first >= stop && first < total && s.count <= total - first,
+                "invalid stencil span");
+        packed += s.count;
+        stop = first + s.count;
+        halo(first, row[3], row[4], s.base, s.left);
+        halo(stop, row[5], row[6], packed - 1, s.right);
+    }
+    require(packed == src.size, "incomplete stencil coverage");
+    require(edges.size() <= std::numeric_limits<int>::max() / 2, "too many stencil requests");
+    if (!edges.empty()) {
+        std::vector<MPI_Request> requests(2 * edges.size());
+        auto next = requests.data();
+        for (auto &e : edges)
+            mpi(MPI_Irecv(e.receive, 1, MPI_UINT64_T, e.peer, haloTag, MPI_COMM_WORLD, next++));
+        for (auto &e : edges)
+            mpi(MPI_Isend(&e.send, 1, MPI_UINT64_T, e.peer, haloTag, MPI_COMM_WORLD, next++));
+        mpi(MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE));
+        if (world.trace)
+            for (const auto &e : edges)
+                std::fprintf(stderr, "LLVOS rank=%d stencil=%" PRIu64 " boundary=%" PRIu64
+                             " send=%d recv=%d\n", world.rank, id, e.boundary, e.peer, e.peer);
+    }
+
+    auto task = rt.pool.submit(std::packaged_task<Word()>(
+        [in = src.base, out = dst.base, worker, spans = std::move(spans)] {
+            Word completed = 0;
+            for (const auto &s : spans) {
+                for (Word j = 0; j < s.count; ++j) {
+                    const Word i = s.base + j;
+                    const Word left = j ? in[i - 1] : s.left;
+                    const Word right = j + 1 < s.count ? in[i + 1] : s.right;
+                    out[i] = worker(left + right);
+                }
+                completed += s.count;
+            }
+            return completed;
+        }));
+    require(tasks.emplace(id, Task{std::move(task), &dst, total}).second, "duplicate task");
+    life.event("task", step, id, dst.region, id - 1);
 }
 
 void Memory::await(Word id) {
@@ -354,6 +431,7 @@ void Memory::release(Word id) {
     auto &arena = arenas.at(id);
     for (const auto &item : windows) require(item.second.arena != &arena, "open window at release");
     for (const auto &item : tasks) require(item.second.arena != &arena, "unfinished task at release");
+    for (const auto &item : stencilReads) require(item.second != &arena, "stencil read at release");
     if (arena.shared != MPI_WIN_NULL) {
         mpi(MPI_Win_unlock_all(arena.shared));
         life.event("unlock", step, id);
@@ -434,6 +512,56 @@ void Memory::execute(Word index, const Word *d, Word n, Worker worker) {
     case 8:
         require(n == 2, "invalid release");
         release(id);
+        break;
+    case 9:
+    case 10: {
+        require(n >= 5 && d[3] <= n - 5 && (n - 5 - d[3]) % 3 == 0 &&
+                d[4] == (n - 5 - d[3]) / 3, "invalid shard command");
+        const bool filling = d[0] == 10;
+        const Word field = d[2];
+        auto &arena = arenas.at(id);
+        auto values = filling ? rt.fields.at(field) : std::make_shared<Field>();
+        // Include every owned PID in a sum, even those with no intersection.
+        require(!filling || d[3] == 0, "invalid shard fill");
+        for (Word i = 0; i < d[3]; ++i)
+            require(values->emplace(d[5 + i], 0).second, "duplicate shard PID");
+        for (Word i = 0; i < d[4]; ++i) {
+            const auto row = d + 5 + d[3] + 3 * i;
+            const Word pid = row[0], offset = row[1], count = row[2];
+            require(count && offset <= arena.size && count <= arena.size - offset,
+                    "invalid shard range");
+            auto base = arena.base + offset;
+            auto &value = values->at(pid);
+            if (filling) std::fill_n(base, count, value);
+            else value = std::accumulate(base, base + count, Word{0});
+            if (trace) {
+                trace.event(filling ? "shard-write" : "shard-read", step, id,
+                            field, pid, offset, count);
+                trace.data(step, id, base, count);
+            }
+        }
+        if (!filling) {
+            rt.publish(step, field, std::move(values));
+            if (world.protocolTrace)
+                for (const auto &[pid, value] : *rt.fields.at(field))
+                    world.protocolTrace.event("published", step, field, pid, value);
+        }
+        break;
+    }
+    case 11:
+        require(n == 3 && stencilReads.emplace(id, &arenas.at(d[2])).second,
+                "invalid stencil read loan");
+        life.event("stencil-read", step, id, d[2]);
+        break;
+    case 12:
+        require(n >= 6 && (n - 6) % 7 == 0 && d[5] == (n - 6) / 7 && worker, "invalid stencil");
+        stencil(id, d, worker);
+        break;
+    case 13:
+        require(n == 3 && !tasks.count(id + 1) && stencilReads.at(id) == &arenas.at(d[2]),
+                "invalid stencil read return");
+        stencilReads.erase(id);
+        life.event("stencil-return", step, id, d[2]);
         break;
     default: fatal("unsupported memory command");
     }

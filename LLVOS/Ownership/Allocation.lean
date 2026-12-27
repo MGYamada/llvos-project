@@ -10,7 +10,7 @@ open Verify
 variable {c t : Context} {m : Heap} {a b : String} {x y : Loan} {v : Slice}
 
 theorem initial_safe : Safe initial.context (heap initial) := by
-  constructor <;> simp [Owner, Owns, Held, initial, heap, empty, Distinct]
+  constructor <;> simp [Owner, Owns, Held, initial, heap, empty, Distinct, Environment.lookup]
 
 /-- Changes to scalar fields and execution state can leave the partition
     alone and remove loans. They cannot silently install a new owner. -/

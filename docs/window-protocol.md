@@ -55,7 +55,9 @@ include three acknowledgements with local amount zero.
    those same rows, ranks and local PID selection for LLVM descriptors.
    `Plan.ordinary` proves that a read or write has a single borrower rank.
    Each row retains its logical owner and the backend chosen for that
-   borrower, placement and domain map.
+   borrower, placement and domain map. For ordinary remote reads and writes,
+   `routeFor_short` proves the [short-fragment message rule](llo.md#window-routes)
+   and `routeFor_rma` proves that an available forced RMA route ignores size.
 4. The [builder](../LLVOS/Window/Builder.lean) records issue positions,
    returned loans and commit steps while constructing memory commands.
    The [schedule checker](../LLVOS/Window/Epoch.lean) compares the positions

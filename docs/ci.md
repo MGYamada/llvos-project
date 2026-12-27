@@ -33,17 +33,26 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   bash scripts/ci.sh native
 ```
 
-* `lake build` and `lake test` run before the CMake build.
+* `lake build`, `lake test` and [`python3 -B tests/diagnostics.py`](../tests/diagnostics.py)
+  run before the CMake build. The CLI tests cover checker codes, source
+  lines, repair suggestions and exit status without MPI. The
+  [scaling test](../tests/scaling.py) generates 20,000 and 40,000 instructions
+  with exchanges or a mix of Windows and workers. CI checks the result and
+  the diagnostic for reusing an early ticket. To compare median times
+  locally, run `python3 -B tests/scaling.py 3` on an idle machine.
 * `INCOMPATIBLE_MPICC` must report a different MPI **standard** version.
   Only the project's exact-version diagnostic counts as a successful
   rejection. Missing headers and unrelated CMake errors fail the job.
 * The positive build uses `mpicc`, `mpicxx` and `mpiexec` from `MPI_ROOT`,
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
-* [CTest](../CMakeLists.txt) must run all nine required suites, including
+* [CTest](../CMakeLists.txt) must run all fifteen required suites, including
   [Lake, CMake and CLI version agreement](../tests/version.py),
-  [placement and resource admission](../tests/launch.py) and
-  [ordered Cartesian exchange](../tests/grid.py). The [same check](../scripts/check_ctest.py)
+  [placement and resource admission](../tests/launch.py),
+  [stack use](../tests/shards.py), [stdout failures](../tests/stdout.py),
+  [ordered Cartesian exchange](../tests/grid.py), [pointwise sums](../tests/field_add.py),
+  [Life](../tests/life.py), [shard operations](../tests/shard_ops.py) and
+  [Jacobi halos](../tests/stencil.py). The [same check](../scripts/check_ctest.py)
   reads host and guest CTest XML and rejects missing, duplicate, failed
   or skipped tests. [Synthetic tests](../scripts/test_qualification.py)
   exercise this check, private archive comparison and binary identity. The

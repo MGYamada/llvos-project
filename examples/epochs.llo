@@ -23,11 +23,12 @@ define llo @boot() {
   close %later
 
   ; dx = [0, 70, 69, 80, 80, 81, 11], dy = [97, 97].
-  %x = borrow.window read %dx on 0
+  ; Exercise collective fences on idle ranks even for these short reads.
+  %x = borrow.window read %dx on 0 via rma
   %sx = window.sum i64 %x
   close %x
   print i64 %sx
-  %y = borrow.window read %dy on 0
+  %y = borrow.window read %dy on 0 via rma
   %sy = window.sum i64 %y
   close %y
   print i64 %sy

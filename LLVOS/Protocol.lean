@@ -134,6 +134,7 @@ inductive Step (Links Root : Type) where
   | spawn (ticket worker : Nat) (arg : Arg) (target : Target)
   | exchange (ticket input : Nat) (dir : Direction) (links : Links)
   | world (call : Collective Root)
+  | fieldAdd (dest left right : Nat)
   | print (field : Nat)
   | release (field : Nat)
   | memory (action : MemoryOp)
@@ -214,6 +215,7 @@ def Direct.projectStep (d : Direct S n) (r : Fin n) : GlobalStep S → LocalStep
   | .exchange ticket input dir e =>
     .exchange ticket input dir (d.channels e r)
   | .world c => .world (d.collective c)
+  | .fieldAdd dest a b => .fieldAdd dest a b
   | .print site => .print site
   | .release site => .release site
   | .memory action => .memory action
@@ -331,6 +333,7 @@ private def bindStep (root : S.Node) (exchange : Option (Direction → Port S)) 
     let some flow := exchange | throw "exchange requires a ring or grid"
     return .exchange id src dir (flow dir)
   | .wait id t dest => .ok (.world (.join id t dest))
+  | .fieldAdd id a b => .ok (.fieldAdd id a b)
   | .reduce id src => .ok (.world (.sum id src root))
   | .print id => .ok (.print id)
   | .release id => .ok (.release id)
@@ -394,6 +397,7 @@ def bind (p : CheckedProgram) (n : Nat) :
   | .exchange ticket input dir _ => .exchange ticket input dir
   | .world (.join ticket members dest) => .wait ticket members dest
   | .world (.sum site input _) => .reduce site input
+  | .fieldAdd dest a b => .fieldAdd dest a b
   | .print field => .print field
   | .release field => .release field
   | .memory op => .memory op

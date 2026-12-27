@@ -61,7 +61,7 @@ theorem after_free (safe : Safe s.context (heap s)) (ok : step src s line = .ok 
     (later : run src t lines = .ok u) :
     heap u r = none ∧ (∀ {name v}, Owner u.context name v → v.region ≠ r) ∧
       (∀ {name l}, Held u.context name l → l.view.region ≠ r) := by
-  obtain ⟨op, out, rule⟩ := step_effect ok
+  obtain ⟨op, _, out, rule⟩ := step_effect ok
   have same : op.toList = [Op.memory (.free r)] := by
     apply List.append_cancel_left (as := s.code.toList)
     rw [← freed, out, record_code]

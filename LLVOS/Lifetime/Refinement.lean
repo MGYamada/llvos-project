@@ -111,18 +111,20 @@ theorem Verified.finalization (h : Verified p result t prep) :
   rw [changes, h.stop, List.flatMap_append, suffix_changes] at physical
   exact ⟨(World.before_finalize w).1, at_finalize physical, h.stop⟩
 
-theorem CheckedTrace.agreement (run : CheckedTrace p result domains actual) (a b : Fin n) :
+variable {version : Nat}
+
+theorem CheckedTrace.agreement (run : CheckedTrace p result domains actual version) (a b : Fin n) :
     observed (actual a) = observed (actual b) :=
   (run.safe a).lifecycle.trans (run.safe b).lifecycle.symm
 
-theorem CheckedTrace.accepted (run : CheckedTrace p .success domains actual) (r : Fin n) :
+theorem CheckedTrace.accepted (run : CheckedTrace p .success domains actual version) (r : Fin n) :
     votes (actual r) = [(1, 1)] ∧ (run.prep r).engine = true := by
   have all : unanimous run.prep = true := run.decision
   have yes := List.all_eq_true.mp all r (List.mem_finRange r)
   exact ⟨by rw [(run.safe r).vote, yes]; rfl, (run.safe r).engine yes⟩
 
-theorem CheckedTrace.projection (run : CheckedTrace p .success domains actual) (r : Fin n) :
-    let compiled : Bound p n domains := run.program
+theorem CheckedTrace.projection (run : CheckedTrace p .success domains actual version) (r : Fin n) :
+    let compiled : Bound p n domains version := run.program
     observed (actual r) = .init ::
       (((compiled.plan.project r).steps.map Protocol.Step.erase).filterMap Op.event? ++
        [.drain, .finalize, .close]) :=
@@ -131,7 +133,7 @@ theorem CheckedTrace.projection (run : CheckedTrace p .success domains actual) (
 /-- Every successfully prepared rank retains exactly its JIT at
     finalization. In particular no MPI request, communicator, window,
     CPU task, field or worker pool is live there. -/
-theorem CheckedTrace.quiescent (run : CheckedTrace p .success domains actual) (r : Fin n) :
+theorem CheckedTrace.quiescent (run : CheckedTrace p .success domains actual version) (r : Fin n) :
     let t := actual r
     World.trace .cold ((before t).filterMap abstractEvent) = some (.draining 0) ∧
     replay [] ((before t).flatMap (changesOf t)) = some [⟨.jit, []⟩] ∧
@@ -142,7 +144,7 @@ theorem CheckedTrace.quiescent (run : CheckedTrace p .success domains actual) (r
 
 /-- Rejection needs a real veto. Every rank reports the global no vote,
     runs no abstract user operations, and still closes its World. -/
-theorem CheckedTrace.rejection (run : CheckedTrace p .rejected domains actual) :
+theorem CheckedTrace.rejection (run : CheckedTrace p .rejected domains actual version) :
     (∃ r, votes (actual r) = [(0, 0)]) ∧
     ∀ r, votes (actual r) = [((run.prep r).ready.toNat, 0)] ∧
       observed (actual r) = [.init, .drain, .finalize, .close] ∧

@@ -21,6 +21,17 @@ import LLVOS.Specialize
 #print axioms FinSystem.Placement.roundRobin
 #print axioms FinSystem.Placement.buckets_eq
 #print axioms FinSystem.Placement.comp
+#print axioms LLVOS.Memory.capacity_eq_capacityTR
+#print axioms LLVOS.Memory.fragments_eq_fragmentsTR
+#print axioms LLVOS.Storage.pack_eq_packTR
+#print axioms LLVOS.Window.routeFor_short
+#print axioms LLVOS.Window.routeFor_rma
+#print axioms LLVOS.Verify.Environment.lookup_set
+#print axioms LLVOS.Verify.Environment.active_of_loan
+#print axioms LLVOS.Ownership.lookup_settle
+#print axioms LLVOS.Check.Env.compatible_iff
+#print axioms LLVOS.Ownership.Numeric.lookup_settle
+#print axioms LLVOS.Ownership.Numeric.sites_settle
 #print axioms LLVOS.Ownership.initialized
 #print axioms LLVOS.Ownership.initial_safe
 #print axioms LLVOS.Ownership.Distinct.lookup
@@ -51,6 +62,7 @@ import LLVOS.Specialize
 #print axioms LLVOS.Ownership.partition_consumes
 #print axioms LLVOS.Ownership.partition_retired
 #print axioms LLVOS.Ownership.task_until_wait
+#print axioms LLVOS.Ownership.stencil_until_wait
 #print axioms LLVOS.Ownership.window_until_close
 #print axioms LLVOS.Ownership.returned_forever
 #print axioms LLVOS.Ownership.returned_until_last
@@ -156,6 +168,7 @@ import LLVOS.Specialize
 #print axioms LLVOS.Protocol.Native.Accounted.exchange_reduce
 #print axioms LLVOS.Protocol.Native.CheckedTrace.exchange
 #print axioms LLVOS.Protocol.Native.CheckedTrace.wait
+#print axioms LLVOS.Protocol.Native.CheckedTrace.fieldAdd
 #print axioms LLVOS.Protocol.Native.CheckedTrace.reduce
 #print axioms LLVOS.Protocol.Native.CheckedTrace.exchange_reduce
 #print axioms LLVOS.Protocol.Native.certify

@@ -649,7 +649,7 @@ define llo @boot() {
         order_b = order_b.replace("%second = reduce.add i64 %y", "%second = reduce.add i64 %x")
         program("order-a", order_a, [2], [2, 20])
         program("order-b", order_b, [2], [20, 2])
-        program("memory", memory, [1, 2, 3], [8, 14, 72], ["rma", "local", "messages"], 8)
+        program("memory", memory, [1, 2, 3], [8, 14, 72], ["local", "messages"], 8)
         # A wait without a destination prints and releases its result. A
         # stored field may be printed twice, including after another wait.
         program("prints", """system @clients = ring 3
@@ -778,7 +778,7 @@ define llo @boot() {{
             program(f"chunk-{route}", sliced, [2], [3 * 65537], [route])
         # More logical nodes than elements. Some ranks own no bytes.
         sparse = large.replace("ring 3", "ring 5").replace("210001", "2")
-        program("sparse", sparse, [3], [1], ["rma"], 2)
+        program("sparse", sparse, [3], [1], ["messages"], 2)
         # No reads or prints. Verification must still observe the last put,
         # an untouched write window and rank-dependent additive snapshots.
         silent = """system @users = ring 5
@@ -798,11 +798,11 @@ define llo @boot() {
   ret void
 }
 """
-        program("silent", silent, [1, 2, 3, 7], [], ["rma", "messages"])
+        program("silent", silent, [1, 2, 3, 7], [], ["messages"])
         # Exercise owner accounting with far more updates than snapshots.
         large_commit = silent.replace("i64 23 across", "i64 131079 across").replace(
             "count 15 on all", "count 131075 on all")
-        program("large-commit", large_commit, [3], [], ["rma", "messages"])
+        program("large-commit", large_commit, [3], [], ["messages"])
         print(f"Verified {len(list(traces.glob('*/rank-0.llvtrace')))} Window runs, {totals[0]} rank streams, "
               f"{totals[1]} events, {totals[2]} snapshots and {totals[3]} owner updates", flush=True)
         print(f"Verified {len(list(traces.glob('*/rank-0.llvproto')))} protocol runs, "
@@ -869,7 +869,7 @@ define llo @boot() {
             for path in (traces / f"{name}-3").glob(f"*{suffix}"):
                 lines = path.read_text().splitlines()
                 image = json.loads(lines[2])
-                check(image["version"] == 4, "expected ABI 4")
+                check(image["version"] == 5, "expected ABI 5")
                 # Reconstruct exactly the three fields of adapter 2 even if
                 # the current Program schema acquires more optional fields.
                 old = {k: image["program"][k] for k in ("layout", "workers", "ops")}
@@ -888,15 +888,16 @@ define llo @boot() {
         check("different program image" in error, error)
 
         # A full pre-grid run can be replayed. Keeping the run identifier
-        # while changing only one family to ABI 4 must fail.
+        # while changing only one family to ABI 5 must fail. lifetime.llo
+        # forces RMA so its routes also match the older policy.
         archived = directory / "abi3"
         archived.mkdir()
-        for path in (traces / "mixed-3").glob("*.llv*"):
-            payload = path.read_text().replace('"version":4}', '"version":3}')
+        for path in (traces / "lifetime-3").glob("*.llv*"):
+            payload = path.read_text().replace('"version":5}', '"version":3}')
             (archived / path.name).write_text(payload)
-        replay = [compiler, "--check-traces", directory / "mixed.llo", 3, archived, "--lifetime"]
+        replay = [compiler, "--check-traces", directory / "lifetime.llo", 3, archived, "--lifetime"]
         run(replay)
-        for path in (traces / "mixed-3").glob("*.llvtrace"):
+        for path in (traces / "lifetime-3").glob("*.llvtrace"):
             shutil.copyfile(path, archived / path.name)
         _, error = run(replay, success=False)
         check("different runs" in error, error)

@@ -122,8 +122,9 @@ flags, the image length and the global image in bounded chunks. Each rank compar
 bytes against its own image after applying the launch policy. A mismatch causes coordinated exit
 with status 2 before user code. Ranks still check readiness after local ORC
 preparation. All participants must speak the same startup protocol.
-Image and adapter revision 4 carry the absolute numeric instruction
-position into JIT callbacks for exchange, wait, reduction and memory.
+Image and adapter revision 5 carry the absolute numeric instruction
+position into JIT callbacks for spawn, exchange, wait, pointwise addition,
+reduction and memory.
 Each exchange carries the direction and one five-word row per local PID
 in the order PID, source PID, destination PID, receive rank, send rank.
 An absent endpoint or remote rank is encoded as the all-ones i64 word.
@@ -134,9 +135,11 @@ ranks agree on a common run identifier before user code.
 The [adapter](../native/Runtime.cpp) uses World tag 0 and one unsigned
 64-bit element per shift message. Both ends post in increasing logical source
 order within an exchange. The global issue order distinguishes exchanges
-sharing a tag. A join and a reduction each contribute one unsigned 64-bit
-value per physical rank. The projection supplies the owner rank of PID 0
-for reduction.
+sharing a tag. Each rank checks spawn joins against its local PID count
+for the target. Exchange joins and recorded spawn joins also sum the counts
+over World. Each membership sum and reduction contributes one unsigned
+64-bit value per physical rank. The projection supplies the owner rank of
+PID 0 for reduction.
 
 ## Proof scope
 
