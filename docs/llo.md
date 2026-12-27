@@ -206,8 +206,9 @@ order on one thread. Global issue order separates exchanges sharing tag 0,
 even at ring size two.
 
 The native compiler shares one local PID table across all `spawn` calls
-on a rank. Workers with up to 32 instructions before `ret` run inline.
-Longer jobs use the thread pool so that the main thread can make MPI
+on a rank. Acyclic workers with up to 32 instructions run inline.
+For imported workers the count includes phis and terminators.
+Workers with loops and larger jobs use the thread pool so the main thread can make MPI
 progress while waiting. Both paths copy arguments at spawn and publish
 the result only at the explicit `wait`. Each rank checks its local spawn
 count against its placement. Recording the process protocol also performs
@@ -471,7 +472,8 @@ each nonempty stencil interior. It evaluates the two edges with the scalar
 worker, evaluating a one-word shard only once. Short jobs run on the calling
 thread. The current bound is 64 local spans, 32 worker instructions and
 65,536 units of local work, estimated as words times (instructions + 3).
-Larger jobs use the pool. Both paths retain the loans through `wait`.
+Larger jobs and all workers with loops use the pool. Both paths retain
+the loans through `wait`.
 
 ### Cotangent accumulation
 

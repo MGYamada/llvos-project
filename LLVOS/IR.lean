@@ -148,8 +148,31 @@ structure Worker where
   graph? : Option SSA.Graph := none
   deriving DecidableEq, Repr
 
+/-- The runtime uses the same cutoff for range and stencil callbacks. -/
+def Worker.inlineLimit : Nat := 32
+
+/-- Process zero-indegree blocks. A jump to an earlier block in the
+    printed order can be acyclic, and a cycle can have multiple entries. -/
+def Worker.hasCycle (g : SSA.Graph) : Bool := Id.run do
+  let mut pending := Array.replicate g.size 0
+  for b in g do
+    for j in b.exit.targets do
+      if j ≥ g.size then return true
+      pending := pending.modify j (· + 1)
+  let mut ready := (Array.range g.size).filter fun i => pending[i]! == 0
+  for i in [:g.size] do
+    let some k := ready[i]? | return true
+    for j in g[k]!.exit.targets do
+      pending := pending.modify j (· - 1)
+      if pending[j]! == 0 then ready := ready.push j
+  return false
+
+/-- Static size only bounds the work of an acyclic worker. Mark even
+    small cycles as pooled so the MPI thread can continue making progress. -/
 def Worker.cost (w : Worker) : Nat :=
-  w.graph?.elim w.body.size (fun g => SSA.registers g g.size)
+  w.graph?.elim w.body.size fun g =>
+    let size := SSA.registers g g.size
+    if size ≤ inlineLimit && hasCycle g then inlineLimit + 1 else size
 
 instance : ToJson Worker where
   toJson w :=

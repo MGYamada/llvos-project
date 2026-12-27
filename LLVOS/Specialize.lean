@@ -172,7 +172,7 @@ def parts (p : Program) {n : Nat} (r : Fin n)
         if !used.contains worker then used := worker :: used
         fn := s!"@worker{worker}"
         members := s!"getelementptr (i64, ptr @pids, i64 {offset})"
-      let pooled := p.workers[worker]?.any fun w => w.cost > 32
+      let pooled := p.workers[worker]?.any fun w => w.cost > Worker.inlineLimit
       body := body ++ s!"  call void %spawn(ptr %ctx, i64 {step}, i64 {site}, ptr {fn}, " ++
         s!"ptr {members}, i64 {count}, i64 {kind}, i64 {value}, i64 {pooled.toNat})\n"
     | .exchange site src dir rows =>

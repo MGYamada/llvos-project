@@ -73,6 +73,59 @@ define llo @boot() {{
         check("worker reference execution exhausted its instruction limit" in err, err)
 
 
+COUNT = """define i64 @count(i64 %x) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %j = add i64 %i, 1
+  %c = icmp ult i64 %j, 5
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %j
+}
+"""
+
+
+def scheduling(c):
+    # @short jumps backwards in the listing, but the graph is acyclic.
+    source = COUNT + """define i64 @short(i64 %x) {
+entry:
+  br label %go
+done:
+  ret i64 %x
+go:
+  br label %done
+}
+define llo @boot() {
+  %s = spawn @count(i64 %pid) on all
+  %q = spawn @short(i64 1) on all
+  wait %q
+  wait %s
+  %a = alloc i64 4 across all
+  %b = alloc i64 4 across all
+  %j = launch @count(i64 %index) write %a
+  wait %j
+  %k = launch @count(i64 neighbors %a) write %b
+  wait %k
+  release %a
+  release %b
+  ret void
+}
+"""
+    image = c.build("scheduling", source)
+    ir, _ = run([c.compiler, "--emit-llvm", image[0], 2, 0], env=c.env)
+    spawn = [line for line in ir.splitlines() if "call void %spawn(" in line]
+    check(len(spawn) == 2 and spawn[0].endswith("i64 1)") and spawn[1].endswith("i64 0)"), spawn)
+    # Range and stencil commands put the scheduling cost before the input type.
+    commands = [line for line in ir.splitlines() if line.startswith("@mem") and
+                ("[i64 1," in line or "[i64 12," in line)]
+    check(len(commands) == 2 and all(int(line.rsplit("i64 ", 2)[1].split(",")[0]) > 32
+                                     for line in commands), commands)
+    out, _, _ = c.launch(image, 2)
+    check(rows(out) == {(r, r): [(1, 1), (0, 5)] for r in range(2)}, out)
+
+
 def dialects(c):
     text = """source_filename = "first
 define llo @boot() {
@@ -235,6 +288,7 @@ def main(launcher, config, assembler):
         c = Campaign(root, launcher, config)
         old_adapter(c, config)
         worker_limit(c)
+        scheduling(c)
         source = (ROOT / "examples/llvm-worker.llo").read_text()
         pure = root / "standalone.ll"
         pure.write_text(source.split("define llo ")[0])
