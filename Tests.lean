@@ -414,9 +414,9 @@ private def testCheckedProgram : IO Unit := do
   checkBad (fp #[typed, .memory (.launch 1 data 1 none)]) "type mismatch"
   checkBad (fp #[typed, .memory (.launch 1 floats 0 (some 0x100000000))]) "nonzero upper bits"
   checkBad (fp #[typed, .memory (.shardSum floats 1)]) "type mismatch"
-  checkBad (fp #[typed, .memory (.borrow 1 { read with view := floats })]) "one-word read"
+  checkBad (fp #[typed, .memory (.borrow 1 { read with view := floats, right := .write })]) "read access"
   checkBad (fp #[typed, .memory (.borrow 1 { add with view := { floats with count := 1 } })])
-    "one-word read"
+    "read access"
   checkBad (mk #[start, finish, .broadcast 1 0]) "follow its reduction"
   checkBad (mk #[start, finish, .reduce 1 0, .broadcast 2 0]) "follow its reduction"
   let buffer := { data with region := 1 }

@@ -106,6 +106,7 @@ inductive Operand where
 inductive Calculation where
   | binary (op : Binary) (lhs rhs : Operand)
   | fp (op : FPOp) (ty : ScalarType) (lhs rhs : Operand)
+  | olt (ty : ScalarType) (lhs rhs : Operand)
   | cast (src dst : ScalarType) (arg : Operand)
   deriving DecidableEq, Repr
 
@@ -116,6 +117,7 @@ instance : ToJson Calculation where
     | .binary op a b => Json.mkObj [("op", toJson op), ("lhs", toJson a), ("rhs", toJson b)]
     | .fp op t a b => Json.mkObj [("fp", toJson op), ("ty", toJson t),
         ("lhs", toJson a), ("rhs", toJson b)]
+    | .olt t a b => Json.mkObj [("olt", toJson t), ("lhs", toJson a), ("rhs", toJson b)]
     | .cast s t arg => Json.mkObj [("src", toJson s), ("dst", toJson t), ("arg", toJson arg)]
 
 instance : FromJson Calculation where
@@ -131,6 +133,9 @@ instance : FromJson Calculation where
     | false, false, true =>
       return .cast (← j.getObjValAs? ScalarType "src") (← j.getObjValAs? ScalarType "dst")
         (← j.getObjValAs? Operand "arg")
+    | false, false, false =>
+      return .olt (← j.getObjValAs? ScalarType "olt")
+        (← j.getObjValAs? Operand "lhs") (← j.getObjValAs? Operand "rhs")
     | _, _, _ => throw "expected exactly one worker instruction"
 
 /-- LLVM shifts by the operand width or more yield poison. Check both

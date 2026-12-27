@@ -34,6 +34,11 @@ private def resultType (regs : Array ScalarType) (step : Calculation) : Except S
     operand regs .i64 rhs
     step.checkShift
     return .i64
+  | .olt ty lhs rhs =>
+    floating ty
+    operand regs ty lhs
+    operand regs ty rhs
+    return .i64
   | .fp _ ty lhs rhs =>
     floating ty
     operand regs ty lhs
@@ -101,8 +106,8 @@ private def memoryTypes (p : Program) (types : Array ScalarType) (op : MemoryOp)
     appendType types id v.ty
   | .borrow id w =>
     requireType (← site types w.view.region) w.view.ty
-    if w.view.ty.isFloat && (w.right != .read || w.view.count != 1) then
-      throw "floating windows require a one-word read"
+    if w.view.ty.isFloat && w.right != .read then
+      throw "floating windows require read access"
     appendType types id w.view.ty
   | .sum handle id => appendType types id (← site types handle)
   | .shardSum v id =>

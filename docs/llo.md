@@ -377,9 +377,20 @@ index argument converts the unsigned absolute index directly to the
 declared precision, rounding once.
 
 Use a one-word read window and `window.load` to copy a floating value to
-the borrower's field, preserving signed zero and NaN payloads. Floating
-regions support only this read mode. Shard operations, `window.sum`,
-`window.put` and `window.add` still require integer storage.
+the borrower's field, preserving signed zero and NaN payloads.
+`window.sum f32` and `window.sum f64` reduce a read window in element order.
+Pairs at strides 1, 2, 4 and so on start at the first element of the
+window. The borrower combines complete subtrees as the fragments arrive.
+The order, rounding, signed zeros and NaN rules match `reduce.add`,
+regardless of placement or PID count. A singleton keeps its original bits.
+Shard operations, `window.put` and `window.add` require integer storage.
+
+An LLO worker may use `%flag = fcmp olt f64 %x, 0.0001` (also available
+for `f32`). It produces an `i64` equal to 1 for ordered less-than and
+0 otherwise. The two zeros compare equal and either operand being NaN
+makes the comparison false. [Jacobi convergence](../examples/jacobi-converge.llo)
+compares a replicated squared residual, sums the flags and branches on
+the count. A separate iteration limit stops the loop even for a NaN residual.
 
 LLO uses **element units** for the slice operations below. Lean converts
 them to byte ranges for placement. A count is positive and at most 2^60−1.
@@ -402,7 +413,7 @@ one arena in logical order. Some ranks can own zero elements.
 | `shard.fill i64 %v to %x` | Fill each PID's part of the region or slice with its own value from a live full field. |
 | `%w = borrow.window RIGHT %x on PID` | Lend the range to the indicated logical process. RIGHT is `read`, `write` or `add`. |
 | `%s = window.load TYPE %w` | Copy a single word from a read window into a field of the same type. |
-| `%s = window.sum i64 %w` | Sum a read window into a field belonging to its borrower. |
+| `%s = window.sum TYPE %w` | Sum a read window into a field belonging to its borrower. |
 | `window.put i64 K to %w` | Fill a write window with the literal K. |
 | `window.add i64 ARG to %w` | Snapshot one scalar per contributor and queue it for each element of the additive window. |
 | `close %w` | Consume this handle. The last additive handle on the allocation commits the group and returns all its loans. |

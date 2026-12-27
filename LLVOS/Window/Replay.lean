@@ -233,7 +233,7 @@ private def project (ix : Index d) (program : Array Op) (inputs : Reference.Wind
         events := events.push ⟨"read", i, id, #[dest]⟩
         if b.plan.ranks.head? == some r then
           let v := b.window.view
-          let sum := (prior.extract v.first v.stop).foldl (· + ·) 0
+          let sum := Reference.windowSum v prior
           result := some ⟨"result", i, id, #[sum.toNat]⟩
       else
         events := events.push ⟨"write", i, id, #[(write.getD 0).toNat]⟩

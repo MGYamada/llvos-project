@@ -54,7 +54,7 @@ class Memory {
     void stencil(Word id, const Word *data, Worker worker, RangeWorker range, Word cost, Word type);
     void await(Word id);
     void borrow(Word id, const Word *data);
-    Word transfer(Window &window, Word value);
+    Word transfer(Window &window, Word value, Word type = 0);
     void accumulate(Window &w);
     void close(Word id, bool commit);
     void release(Word id);

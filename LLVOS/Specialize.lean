@@ -42,6 +42,8 @@ private def instruction (i : Nat) : Calculation → String
     | .eq | .ult =>
       s!"  %cmp{i} = {rhs}\n  %v{i} = zext i1 %cmp{i} to i64\n"
     | _ => s!"  %v{i} = {rhs}\n"
+  | .olt ty a b =>
+    s!"  %cmp{i} = fcmp olt {scalar ty} {operand ty a}, {operand ty b}\n  %v{i} = zext i1 %cmp{i} to i64\n"
   | .fp op ty a b =>
     fpResult i ty s!"{op.mnemonic} {scalar ty} {operand ty a}, {operand ty b}"
   | .cast src dst a =>
@@ -215,6 +217,9 @@ def parts (p : Program) {n : Nat} (r : Fin n)
         reservations := reservations.eraseP (·.1 == id)
       | _ => pure ()
       let mut args := cmd.args r.val
+      if let .sum _ dest := action then
+        let ty := projection.ty dest
+        if ty.isFloat then args := args ++ [ty.code]
       let mut fn := "null"
       let mut rangeFn := "null"
       if let some k := cmd.worker then

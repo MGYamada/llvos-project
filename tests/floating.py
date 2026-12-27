@@ -407,6 +407,67 @@ def floating_regions(c):
         check([x for _, x in rows(out)[1, 1]] == ["f0x"+raw] + ["f0x"+quiet]*3, out)
 
 
+def convergence(c):
+    source = (ROOT / "examples/jacobi-converge.llo").read_text()
+    image = c.build("converge", source)
+    for n in (1, 2, 4):
+        out, _, _ = c.launch(image, n)
+        results = [v for stream in rows(out).values() for _, v in stream]
+        check(results.count(7) == 1 and results.count("f0x3f10000000000000") == 4, results)
+
+
+def region_sums(c):
+    for ty, fmt, nan, canonical, minus in [
+        ("f32", "f", "7f800123", "7fc00000", "80000000"),
+        ("f64", "d", "7ff0000000000123", "7ff8000000000000", "8000000000000000"),
+    ]:
+        def rounded(x):
+            return struct.unpack(">" + fmt, struct.pack(">" + fmt, x))[0]
+
+        def tree(first, stop):
+            row = [rounded(1 / (i+1)) for i in range(first, stop)]
+            while len(row) > 1:
+                row = [rounded(a+b) for a, b in zip(row[::2], row[1::2])] + (row[-1:] if len(row)%2 else [])
+            return "f0x" + struct.pack(">" + fmt, row[0]).hex()
+
+        module = f"""system @s = ring PIDS
+define {ty} @term({ty} %x) {{
+  %d = fadd {ty} %x, 1.0
+  %y = fdiv {ty} 1.0, %d
+  ret {ty} %y
+}}
+define {ty} @copy({ty} %x) {{
+  ret {ty} %x
+}}
+define i64 @negative({ty} %x) {{
+  %less = fcmp olt {ty} %x, 0.0
+  ret i64 %less
+}}
+define llo @boot() {{
+  %a = alloc {ty} 101 across all
+  %init = launch @term({ty} %index) write %a
+  wait %init
+"""
+        body = []
+        for i, (arg, span) in enumerate([(None, ""), (None, " from 5 count 71"),
+                                         ("-0.0", ""), ("f0x" + nan, ""), ("f0x" + nan, " from 9 count 1")]):
+            if arg:
+                body += [f"%t{i} = launch @copy({ty} {arg}) write %a", f"wait %t{i}"]
+            body += [f"%w{i} = borrow.window read %a{span} on 0 via messages",
+                     f"%s{i} = window.sum {ty} %w{i}", f"close %w{i}", f"print {ty} %s{i}"]
+        for i, arg in enumerate(["-0.0", "0.0", "f0x" + nan, "-1.0"]):
+            body += [f"%test{i} = spawn @negative({ty} {arg}) on 0", f"wait %test{i}"]
+        source = module + "\n".join(body + ["release %a", "ret void", "}"])
+        expected = [tree(0, 101), tree(5, 76), "f0x" + minus, "f0x" + canonical, "f0x" + nan, 0, 0, 0, 1]
+        for pids, sizes in [(7, range(1, 6)), (3, [4]), (1, [2])]:
+            image = c.build(f"sum-{ty}-{pids}", source.replace("PIDS", str(pids)))
+            for n in sizes:
+                options = {"LLVOS_PLACEMENT": "3,0,3,2,1,0,3"} if n == 4 and pids == 7 else {}
+                out, _, _ = c.launch(image, n, **options)
+                stream, = rows(out).values()
+                check([v for _, v in stream] == expected, (ty, n, out, expected))
+
+
 def all_reduce(c):
     # Reuse a cancellation-sensitive tree and compare every replica to the
     # scalar result. Include an idle rank and a nonzero physical root.
@@ -462,6 +523,8 @@ if __name__ == "__main__":
         identity_image(campaign)
         reductions(campaign)
         rounding_order(campaign)
+        convergence(campaign)
+        region_sums(campaign)
         all_reduce(campaign)
         floating_regions(campaign)
         print(f"Passed {campaign.count} traced MPI launches and untraced mixed-width exchange")

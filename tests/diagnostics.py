@@ -82,9 +82,10 @@ def floating(path):
     for op, hint in [("%k = launch @identity(i64 %index) write %x", "f32"),
                      ("%k = launch @fp(f64 1.0) write %x", "f32"),
                      ("%w = borrow.window add %x on 0", "window.load"),
-                     ("%w = borrow.window read %x on 0", "count 1"),
                      ("%s = shard.sum i64 %x", "window.load")]:
         problem(source(region, op), 7, hint)
+    problem(source(region, "%w = borrow.window read %x on 0", "%v = window.load f32 %w"),
+            8, "count 1", "invalid-range")
     problem(source(region, "%a = alloc f64 4 across all",
                    "%j = launch @fp(f32 neighbors %a) write %x"), 8, "alloc f32")
     for op in ["%s = window.load f64 %w", "%s = window.sum i64 %w"]:

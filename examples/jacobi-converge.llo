@@ -1,0 +1,52 @@
+; Periodic four-point Jacobi iteration, 4u[i] - u[i-1] - u[i+1] = 1.
+; Stop when the squared norm of the Jacobi update is below 0.0001.
+system @mesh = ring 4
+
+define f64 @step(f64 %sum) {
+  %rhs = fadd f64 %sum, 1.0
+  %u = fmul f64 %rhs, 0.25
+  ret f64 %u
+}
+define f64 @negative(f64 %x) {
+  %v = fsub f64 0.0, %x
+  ret f64 %v
+}
+define i64 @small(f64 %x) {
+  %flag = fcmp olt f64 %x, 0.0001
+  ret i64 %flag
+}
+define llo @boot() {
+entry:
+  %init = spawn @negative(f64 0.0) on all
+  %zero = wait %init
+  br label %loop
+loop:
+  %x = phi field [ %zero, %entry ], [ %y, %loop ]
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %l = iexchange f64 %x to prev
+  %r = iexchange f64 %x to next
+  %left = wait %l
+  %right = wait %r
+  %sum = field.add f64 %left, %right
+  %task = spawn @step(f64 %sum) on all
+  %y = wait %task
+  %neg = spawn @negative(f64 %x) on all
+  %minus = wait %neg
+  %delta = field.add f64 %y, %minus
+  %square = field.mul f64 %delta, %delta
+  %norm = reduce.add f64 %square on all
+  %test = spawn @small(f64 %norm) on all
+  %flags = wait %test
+  %votes = reduce.add i64 %flags on all
+  %converged = icmp eq i64 %votes, %nodes
+  %j = add i64 %i, 1
+  %limit = icmp eq i64 %j, 100
+  %stop = or i1 %converged, %limit
+  release %x
+  br i1 %stop, label %done, label %loop
+done:
+  %iterations = spawn @identity(i64 %j) on 0
+  wait %iterations
+  print f64 %norm
+  ret void
+}

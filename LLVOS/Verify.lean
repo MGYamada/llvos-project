@@ -382,8 +382,8 @@ def windowSpec (c : Context) (layout : Layout) (v : Slice) (access : String)
     | ["via", "rma"] => pure Route.rma
     | ["via", "shared"] => pure Route.shared
     | _ => throw <| diagnostic .windowMode "expected via local, shared, rma or messages"
-  if v.ty.isFloat && (right != .read || range.val.count != 1) then
-    throw <| diagnostic .typeMismatch "floating windows require a one-word read" []
+  if v.ty.isFloat && right != .read then
+    throw <| diagnostic .typeMismatch "floating windows require read access" []
       (some s!"Use 'borrow.window read %region from OFFSET count 1 on PID' and 'window.load {v.ty} %w'")
   let w : Window := ⟨range.val, user, right, route⟩
   w.checkMode.mapError (diagnostic .windowMode ·)
@@ -536,7 +536,7 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
     let (id, w) ← c.window win .read
     let load := words[2]? == some "window.load"
     let actual := w.view.ty
-    unless (← Parser.scalarType ty) == actual && (load || actual == .i64) do
+    unless (← Parser.scalarType ty) == actual do
       throw <| diagnostic .typeMismatch s!"incompatible read of {actual} window {win}" [win]
         (some s!"Use 'window.load {actual} {win}' for a single word")
     if load && w.view.count != 1 then

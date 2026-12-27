@@ -280,15 +280,49 @@ void Memory::message(const Window &w, const Fragment &f, Word offset, Word *buff
     if (trace) trace.data(step, w.id, buffer, count);
 }
 
-Word Memory::transfer(Window &w, Word value) {
+namespace {
+// The fragments arrive in logical order. Bit k of count identifies a
+// completed subtree of 2^k elements. Fold the remaining roots from the
+// smallest upward, without inserting a zero into an odd or singleton row.
+struct WindowSum {
+    Word sum = 0, count = 0;
+    Word roots[64];
+    void consume(const Word *p, size_t n, Word type) {
+        if (!type) {
+            sum = std::accumulate(p, p + n, sum);
+            return;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            Word x = p[i], k = 0;
+            for (Word m = count; m & 1; m >>= 1, ++k)
+                x = fieldOp(roots[k], x, type, 0);
+            roots[k] = x;
+            ++count;
+        }
+    }
+    Word finish(Word type) const {
+        if (!count) return sum;
+        Word result = 0, k = 0;
+        bool first = true;
+        for (Word m = count; m; m >>= 1, ++k) {
+            if (!(m & 1)) continue;
+            result = first ? roots[k] : fieldOp(roots[k], result, type, 0);
+            first = false;
+        }
+        return result;
+    }
+};
+} // namespace
+
+Word Memory::transfer(Window &w, Word value, Word type) {
     const bool isUser = world.rank == w.borrower;
-    Word sum = 0;
+    WindowSum sum;
     std::vector<Word> buffer;
     for (const auto &f : w.parts) {
         if (f.route == local || f.route == shared) {
             if (isUser) {
                 Word *p = mapped(w, f);
-                if (w.right == read) sum = std::accumulate(p, p + f.length, sum);
+                if (w.right == read) sum.consume(p, f.length, type);
                 else std::fill_n(p, f.length, value);
                 if (trace) {
                     trace.event(w.right == read ? "load" : "store", step, w.id, f.rank,
@@ -335,11 +369,11 @@ Word Memory::transfer(Window &w, Word value) {
                 }
             }
             if (isUser && w.right == read)
-                sum = std::accumulate(buffer.begin(), buffer.end(), sum);
+                sum.consume(buffer.data(), buffer.size(), type);
         }
     }
     if (w.mapped) sync(*w.arena, w.id);
-    return sum;
+    return sum.finish(type);
 }
 
 // Each participating rank contributes one partial sum per fragment. Only the
@@ -485,9 +519,10 @@ void Memory::execute(Word index, const Word *d, Word n, Worker worker, RangeWork
         break;
     case 4: {
         auto &w = windows.at(id);
-        require(n == 3 && w.right == read, "invalid window read");
+        require((n == 3 || (n == 4 && (d[3] == f32 || d[3] == f64))) && w.right == read,
+                "invalid window read");
         trace.event("read", step, id, d[2]);
-        Word sum = transfer(w, 0);
+        Word sum = transfer(w, 0, n == 4 ? d[3] : 0);
         auto field = std::make_shared<Field>();
         if (world.rank == w.borrower) {
             field->initialize(&w.user, 1, 1, sum);

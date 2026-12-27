@@ -127,6 +127,10 @@ private def calculation (env : Registers) (rhs : List String) :
       throw <| diagnostic .malformedInstruction s!"unsupported floating-point flag '{flag}'" []
         (some s!"Remove '{flag}' and use '{op} TYPE VALUE, VALUE' to round each operation separately")
   match rhs with
+  | ["fcmp", "olt", ty, x, ",", y] =>
+    let ty ← scalarType ty
+    unless ty.isFloat do throw <| diagnostic .typeMismatch "fcmp olt needs f32 or f64 operands"
+    return (.olt ty (← operand env ty x) (← operand env ty y), .i64)
   | [op, ty, x, ",", y] =>
     let ty ← scalarType ty
     if let some fp := fpOp? op then
