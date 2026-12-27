@@ -99,6 +99,17 @@ private def dialectLines (lines : List Line) : Std.HashSet Nat := Id.run do
       begin := none
   return result
 
+/-- Keep a repair suggestion for an unknown LLO operation. Some LLVM
+    integer operations also fit the simple worker grammar and require the
+    external reader even when the LLO parser calls them unknown. -/
+private def workerError? (d : Diagnostic) (lines : List Line) : Option Diagnostic := do
+  guard (d.code matches .unknownInstruction)
+  let n ← d.line
+  let l ← lines.find? (·.number == n)
+  let _ :: "=" :: op :: _ := l.words | none
+  guard (!["shl", "ashr", "udiv", "sdiv", "urem", "srem", "bitcast"].contains op)
+  return d
+
 /-- LLO-only files need no external LLVM reader. Otherwise remove exactly
     the top-level LLO lines, leaving blank lines at the original locations.
     The rest is one LLVM module, including unused helpers and metadata. -/
@@ -128,13 +139,15 @@ def parse (text : String) : IO (Except Diagnostic Source) := do
     layout := layout.push (if system.any (·.number == i) || dialect.contains i then line else "")
   let stub := "\ndefine llo @boot() {\nret void\n}\n"
   let body := Parser.bootLines boot
-  if let .ok base := Parser.parse (String.intercalate "\n" simple.toList ++ stub) then
-    if protocol.isEmpty && !(body.any fun l => ["br", "switch"].contains (l.words.headD "")) then
-      return legacy.map (fun s => ⟨s, []⟩)
-    return .ok ⟨{ base with boot := body }, protocol⟩
+  let fallback ← match Parser.parse (String.intercalate "\n" simple.toList ++ stub) with
+    | .ok base =>
+      if protocol.isEmpty && !(body.any fun l => ["br", "switch"].contains (l.words.headD "")) then
+        return legacy.map (fun s => ⟨s, []⟩)
+      return .ok ⟨{ base with boot := body }, protocol⟩
+    | .error d => pure (workerError? d lines)
   let parsed := Parser.parse (String.intercalate "\n" layout.toList ++ stub)
   let .ok base := parsed | return parsed.map (fun s => ⟨s, []⟩)
-  let ir ← Reader.canonical (String.intercalate "\n" llvm.toList)
+  let ir ← Reader.canonical (String.intercalate "\n" llvm.toList) fallback
   return do
     let imported ← importUsed { base with boot := body } (← ir)
     return ⟨imported, protocol⟩

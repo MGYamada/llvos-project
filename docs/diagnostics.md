@@ -70,6 +70,9 @@ straight-line language. Use [`LLVOS.parseInput`](../LLVOS/Input.lean) or
   produce `error` with `input-error`. Missing `@main`, unavailable definitions
   and target code generation errors are diagnosed during host compilation.
 * Mixed modules retain the original line numbers in the LLVM portion.
+  For an unknown LLO worker operation, the checker keeps the LLO repair
+  suggestion when LLVM rejects the same line or its tools are unavailable.
+  LLVM operations such as `shl` still require the LLVM reader.
   A valid LLVM function that cannot be replayed as a worker is diagnosed
   at the first `spawn` or `launch` that requests it. Follow any named
   callee in the message to inspect a transitive operation.

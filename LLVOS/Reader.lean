@@ -100,11 +100,13 @@ def check (bytes : ByteArray) : IO (Except Diagnostic Unit) := do
 
 /-- Parse mixed modules with the same verifier. Only the canonicalized
     function bodies used as workers enter the subset importer. -/
-def canonical (text : String) : IO (Except Diagnostic String) := do
-  let t ← tools
+def canonical (text : String) (fallback : Option Diagnostic := none) : IO (Except Diagnostic String) := do
+  let t ← try tools catch e =>
+    if let some d := fallback then return .error d
+    throw e
   IO.FS.withTempDir fun dir => do
     match ← assemble t text.toUTF8 dir true with
-    | .error d => return .error d
+    | .error d => return .error ((fallback.filter (·.line == d.line)).getD d)
     | .ok bc =>
       let r ← invoke (t.bin / "llvm-dis") #[bc.toString, "-o", "-"]
       if r.exitCode != 0 then throw <| IO.userError r.stderr
