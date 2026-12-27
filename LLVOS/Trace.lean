@@ -32,22 +32,40 @@ def Event.label (e : Event) :=
     | "exchange" | "copy" | "irecv" | "isend" | "received" | "wait" | "completed"
     | "join" | "published" | "group" | "job" | "job-done" | "read-loan" | "request"
     | "retired" | "waiting" | "read-return" | "waited" | "task" | "task-wait" | "task-done" => "ticket"
-    | "field" | "field-add" | "drop" => "field"
+    | "field" | "field-add" | "fp-field" | "drop" => "field"
+    | "fp-term" | "fp-stage" | "fp-irecv" | "fp-isend" | "fp-received" | "fp-completed"
+    | "fp-add" | "fp-begin" | "fp-request" | "fp-retired" | "fp-end" => "site"
     | "term" | "reduce" | "root" => "site"
     | _ => "handle"
   s!"{e.kind} step={e.step} {id}={e.handle}"
 
 def Event.fieldName (e : Event) (i : Nat) : String :=
   let names := match e.kind with
-    | "exchange" => #["input", "direction", "rows"]
+    | "exchange" => #["input", "direction", "rows", "type"]
     | "copy" => #["input", "direction", "source", "destination", "value"]
     | "irecv" | "isend" | "received" =>
-      #["input", "direction", "source", "destination", "peer", "tag", "count", "value", "issued"]
+      let header := #["input", "direction", "source", "destination", "peer", "tag", "count"]
+      header ++ (if e.kind == "irecv" then #["type"]
+                 else if e.kind == "isend" then #["value", "type"]
+                 else #["value", "issued", "type"])
     | "wait" | "join" => #["expected", "discard", "local count", "total"]
     | "completed" => #["issued", "requests"]
     | "published" | "root" => #["pid", "value"]
     | "term" => #["input", "pid", "value", "partial"]
     | "reduce" => #["input", "root", "count", "partial"]
+    | "fp-field" => #["left", "right", "type", "operator"]
+    | "fp-begin" => #["input", "type"]
+    | "fp-term" => #["input", "pid", "value"]
+    | "fp-stage" =>
+      if e.args.size == 3 then #["stride", "receives", "sends"]
+      else #["input", "type", "stride", "receives", "sends", "local pairs"]
+    | "fp-irecv" | "fp-isend" | "fp-received" =>
+      #["stride", "left", "right", "peer", "tag", "count", "type", "slot", "value"]
+    | "fp-request" => #["stride", "slot", "direction", "peer"]
+    | "fp-retired" => #["stride", "requests", "null requests"]
+    | "fp-completed" => #["stride", "requests"]
+    | "fp-add" => #["stride", "left", "right", "left value", "right value", "result"]
+    | "fp-end" => #["stride"]
     | "memory" => #["opcode"]
     | "init" => #["MPI major", "MPI minor", "thread level", "owner", "MPI main thread"]
     | "ready" => #["local vote", "global vote"]

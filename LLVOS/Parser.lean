@@ -1,7 +1,6 @@
 module
 
-public import LLVOS.IR
-public import LLVOS.Diagnostic
+public import LLVOS.FloatLiteral
 import Std.Data.HashSet.Basic
 
 public section
@@ -40,6 +39,29 @@ def number (s : String) (limit : Nat) : Except Diagnostic Nat := do
 def literal (s : String) : Except Diagnostic UInt64 := do
   return (← number s (2^64-1)).toUInt64
 
+def scalarType : String → Except Diagnostic ScalarType
+  | "i64" => .ok .i64
+  | "f32" => .ok .f32
+  | "f64" => .ok .f64
+  | ty => .error <| diagnostic .typeMismatch s!"unknown scalar type '{ty}'" []
+      (some "Use i64, f32 or f64")
+
+def typedLiteral (ty : ScalarType) (s : String) : Except Diagnostic UInt64 :=
+  if ty.isFloat then floatLiteral ty s
+  else (literal s).mapError fun d =>
+    { d with suggestion := some "Use an unsigned decimal integer in 0..18446744073709551615" }
+
+def requireType (expected actual : ScalarType) (site : String) (names : List String := []) :
+    Except Diagnostic Unit := do
+  unless actual == expected do
+    let hint := match expected, actual with
+      | .i64, _ => "Use an i64 value"
+      | _, .i64 => s!"Use an {expected} value or convert i64 with 'uitofp' in a worker"
+      | .f64, _ => "Use an f64 value or widen f32 with 'fpext' in a worker"
+      | .f32, _ => "Use an f32 value or narrow f64 with 'fptrunc' in a worker"
+    throw <| diagnostic .typeMismatch s!"type mismatch for {site}: expected {expected}, got {actual}"
+      names (some hint)
+
 private def layout : List String → Except Diagnostic Layout
   | ["system", id, "=", "flat"] => do
     name '@' id
@@ -64,7 +86,7 @@ private def layout : List String → Except Diagnostic Layout
     return .grid r c vertical horizontal
   | _ => .error <| diagnostic .syntaxError "expected a flat, ring COUNT or grid ROWS COLS system"
 
-private def binary (s : String) : Except Diagnostic Binary :=
+private def binary (s : String) (ty : ScalarType) : Except Diagnostic Binary :=
   match s with
   | "add" => .ok .add
   | "sub" => .ok .sub
@@ -75,39 +97,93 @@ private def binary (s : String) : Except Diagnostic Binary :=
   | "lshr" => .ok .lshr
   | "eq" => .ok .eq
   | "ult" => .ok .ult
-  | _ => .error <| diagnostic .unknownInstruction s!"unsupported i64 operation '{s}'" []
-      (some "Expected one of 'add', 'sub', 'mul', 'and', 'or', 'xor', 'lshr', 'eq', 'ult'")
+  | _ =>
+    let ops := if ty.isFloat then "'fadd', 'fsub', 'fmul', 'fdiv'"
+      else "'add', 'sub', 'mul', 'and', 'or', 'xor', 'lshr', 'eq', 'ult'"
+    .error <| diagnostic .unknownInstruction s!"unsupported {ty} operation '{s}'" []
+      (some s!"Expected one of {ops}")
 
-private def operand (env : List (String × Nat)) (s : String) : Except Diagnostic Operand := do
+private abbrev Registers := List (String × Nat × ScalarType)
+
+private def operand (env : Registers) (ty : ScalarType) (s : String) : Except Diagnostic Operand := do
   if s.startsWith "%" then
-    let some i := env.lookup s | throw <| diagnostic .invalidReference s!"unknown worker value {s}" [s]
+    let some (i, actual) := env.lookup s |
+      throw <| diagnostic .invalidReference s!"unknown worker value {s}" [s]
+    requireType ty actual s [s]
     return .reg i
-  return .lit (← literal s)
+  return .lit (← typedLiteral ty s)
+
+private def fpOp? : String → Option FPOp
+  | "fadd" => some .add
+  | "fsub" => some .sub
+  | "fmul" => some .mul
+  | "fdiv" => some .div
+  | _ => none
+
+private def calculation (env : Registers) (rhs : List String) :
+    Except Diagnostic (Calculation × ScalarType) := do
+  if let op :: flag :: _ := rhs then
+    if (fpOp? op).isSome && ["fast", "reassoc", "contract", "nnan", "ninf", "nsz", "arcp", "afn"].contains flag then
+      throw <| diagnostic .malformedInstruction s!"unsupported floating-point flag '{flag}'" []
+        (some s!"Remove '{flag}' and use '{op} TYPE VALUE, VALUE' to round each operation separately")
+  match rhs with
+  | [op, ty, x, ",", y] =>
+    let ty ← scalarType ty
+    if let some fp := fpOp? op then
+      unless ty.isFloat do
+        throw <| diagnostic .typeMismatch s!"{op} requires f32 or f64, got {ty}" []
+          (some "Use floating operands or convert i64 with 'uitofp' first")
+      return (.fp fp ty (← operand env ty x) (← operand env ty y), ty)
+    let intOp ← binary op ty
+    unless ty == .i64 do
+      throw <| diagnostic .typeMismatch s!"{op} requires i64, got {ty}" []
+        (some "Use i64 operands or a floating operation such as 'fadd', 'fsub', 'fmul' or 'fdiv'")
+    let step := Calculation.binary intOp (← operand env ty x) (← operand env ty y)
+    step.checkShift.mapError (diagnostic .invalidArgument ·)
+    return (step, ty)
+  | [op, src, x, "to", dst] =>
+    let src ← scalarType src
+    let dst ← scalarType dst
+    let valid ← match op with
+      | "uitofp" => pure (src == .i64 && dst.isFloat)
+      | "fpext" => pure (src == .f32 && dst == .f64)
+      | "fptrunc" => pure (src == .f64 && dst == .f32)
+      | _ =>
+        throw <| diagnostic .unknownInstruction s!"unsupported conversion '{op}'" []
+          (some "Use 'uitofp', 'fpext' or 'fptrunc'. Conversion to i64 is unavailable")
+    unless valid do
+      throw <| diagnostic .typeMismatch s!"invalid {op} conversion from {src} to {dst}" []
+        (some "Use 'uitofp i64 VALUE to f32' or 'to f64', 'fpext f32 VALUE to f64', or 'fptrunc f64 VALUE to f32'")
+    return (.cast src dst (← operand env src x), dst)
+  | _ =>
+    throw <| diagnostic .malformedInstruction "malformed worker calculation" []
+      (some "Expected 'OP TYPE VALUE, VALUE' or 'CAST TYPE VALUE to TYPE'")
 
 private def worker (head : Line) (body : List Line) : Except Diagnostic (String × Worker) := do
-  let ["define", "i64", id, "(", "i64", arg, ")", "{"] := head.words
-    | throw <| (diagnostic .syntaxError "expected 'define i64 @name(i64 %arg) {'").onLine head.number
+  let ["define", outTy, id, "(", inTy, arg, ")", "{"] := head.words
+    | throw <| (diagnostic .syntaxError "expected 'define TYPE @name(TYPE %arg) {'").onLine head.number
+  let input ← head.check (scalarType inTy)
+  let output ← head.check (scalarType outTy)
   head.check (name '@' id)
   head.check (name '%' arg)
   let some ret := body.getLast? |
-    throw <| (diagnostic .syntaxError s!"missing 'ret i64 VALUE' in {id}" [id]).onLine head.number
-  let mut env := [(arg, 0)]
+    throw <| (diagnostic .syntaxError s!"missing 'ret {output} VALUE' in {id}" [id]).onLine head.number
+  let mut env : Registers := [(arg, 0, input)]
   let mut code := #[]
   for line in body.dropLast do
-    let [reg, "=", op, "i64", x, ",", y] := line.words
-      | throw <| (diagnostic .malformedInstruction "expected '%reg = OP i64 VALUE, VALUE'").onLine line.number
+    let reg :: "=" :: rhs := line.words
+      | throw <| (diagnostic .malformedInstruction "expected '%reg = OP TYPE ...'").onLine line.number
     line.check (name '%' reg)
     if (env.lookup reg).isSome then
       throw <| (diagnostic .duplicateName s!"duplicate worker value {reg}" [reg]).onLine line.number
-    let step ← line.check do
-      let step := Calculation.mk (← binary op) (← operand env x) (← operand env y)
-      step.checkShift.mapError (diagnostic .invalidArgument ·)
-      return step
+    let (step, ty) ← line.check (calculation env rhs)
     code := code.push step
-    env := (reg, code.size) :: env
-  let ["ret", "i64", result] := ret.words |
-    throw <| (diagnostic .syntaxError "expected 'ret i64 VALUE'").onLine ret.number
-  return (id, ⟨code, ← ret.check (operand env result)⟩)
+    env := (reg, code.size, ty) :: env
+  let ["ret", ty, result] := ret.words |
+    throw <| (diagnostic .syntaxError s!"expected 'ret {output} VALUE'").onLine ret.number
+  let ty ← ret.check (scalarType ty)
+  ret.check (requireType output ty s!"return from {id}" [id])
+  return (id, ⟨code, ← ret.check (operand env output result), input, output⟩)
 
 structure Source where
   system : Layout
@@ -119,10 +195,10 @@ structure Source where
     on every expansion, including a direction with no active neighbors. -/
 private def expand (line : Line) : List Line :=
   match line.words with
-  | a :: "," :: b :: "," :: c :: "," :: d :: "=" :: "iexchange" :: "i64" :: src ::
+  | a :: "," :: b :: "," :: c :: "," :: d :: "=" :: "iexchange" :: ty :: src ::
       "to" :: "neighbors" :: rest =>
     [(a, "north"), (b, "south"), (c, "west"), (d, "east")].map fun (ticket, dir) =>
-      { line with words := [ticket, "=", "iexchange", "i64", src, "to", dir] ++ rest }
+      { line with words := [ticket, "=", "iexchange", ty, src, "to", dir] ++ rest }
   | _ => [line]
 
 /-- A stencil owns two linear tickets. Markers containing spaces cannot

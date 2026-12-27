@@ -84,6 +84,14 @@ structure Context where
   env : Environment := {}
   world : World := .cold
   next : Nat := 0
+  types : Std.TreeMap Nat ScalarType := {}
+
+/-- A ticket and its result share one site even when waits occur out of
+    issue order. Only floating sites need entries. -/
+def Context.withType (c : Context) (ty : ScalarType) : Context :=
+  { c with types := if ty.isFloat then c.types.insert c.next ty else c.types }
+
+def Context.typeOf (c : Context) (id : Nat) : ScalarType := c.types.getD id .i64
 
 def Context.set (c : Context) (name : String) (b : Binding) : Context :=
   { c with env := c.env.set name b }
@@ -103,6 +111,16 @@ def Context.field (c : Context) (v : String) : Except Diagnostic (Nat × Target 
   | some (.field _ _ .writer) => throw <| diagnostic .resourceState s!"field {v} has an exclusive borrow" [v]
   | some (.field id target access) => return (id, target, access)
   | _ => throw <| diagnostic .invalidReference s!"expected a live field, got {v}" [v]
+
+def Context.typedField (c : Context) (v : String) (ty : ScalarType) (op : Option String := none) :
+    Except Diagnostic (Nat × Target) := do
+  let (id, domain, _) ← c.field v
+  let actual := c.typeOf id
+  (Parser.requireType ty actual s!"field {v}" [v]).mapError fun d =>
+    match op with
+    | some name => { d with suggestion := some s!"Use '{name} {actual} {v}' to match the field type" }
+    | none => d
+  return (id, domain)
 
 def prerequisite (code : DiagnosticCode) (message action : String)
     (names : List String) : Diagnostic :=
@@ -173,21 +191,25 @@ def target (layout : Layout) (s : String) : Except Diagnostic Target := do
       throw <| diagnostic .invalidTarget s!"logical process {pid} outside grid of size {rows * cols}"
   return .one pid
 
-def argument (c : Context) (t : Target) (s participant : String) : Except Diagnostic Arg := do
+def argument (c : Context) (t : Target) (s participant : String) (ty : ScalarType) :
+    Except Diagnostic Arg := do
+  let systemValue := fun a => do
+    Parser.requireType ty .i64 s [s]
+    pure a
   match s with
-  | "%pid" => return .pid
-  | "%nodes" => return .nodes
-  | "%rank" => return .rank
-  | "%size" => return .size
+  | "%pid" => systemValue .pid
+  | "%nodes" => systemValue .nodes
+  | "%rank" => systemValue .rank
+  | "%size" => systemValue .size
   | _ =>
     if s.startsWith "%" then
-      let (id, domain, _) ← c.field s
+      let (id, domain) ← c.typedField s ty
       unless domain == .all || domain == t do
         let required := match t with | .all => "all PIDs" | .one i => s!"PID {i}"
         throw <| diagnostic .targetMismatch s!"field {s} does not cover {participant}" [s]
           (some s!"Use a field covering {required} or a literal")
       return .field id
-    return .lit (← Parser.literal s)
+    return .lit (← Parser.typedLiteral ty s)
 
 def conflicts (loan : Loan) (entry : String × Binding) : Bool :=
   entry.2.loan.any fun held => !loan.compatible held
@@ -324,11 +346,13 @@ inductive Instruction where
   | borrow (dst src access : String) (args : List String)
   | close (name : String)
   | release (name : String)
-  | spawn (job : String) (worker : Nat) (arg : Arg) (t : Target)
+  | spawn (job : String) (worker : Nat) (arg : Arg) (t : Target) (output : ScalarType)
   | exchange (job src : String) (field : Nat) (dir : Direction)
   | wait (job : String) (dest : Option String)
   | fieldAdd (dest : String) (left right : Nat)
   | reduce (dest : String) (field : Nat)
+  | fpField (dest : String) (left right : Nat) (ty : ScalarType) (op : FieldOp)
+  | fpReduce (dest : String) (field : Nat) (ty : ScalarType)
   | print (field : Nat)
   | sum (dest : String) (handle : Nat) (user : Target)
   | shardSum (dest src : String)
@@ -350,14 +374,16 @@ def forms : String → List String
   | "window.put" => ["window.put i64 LITERAL to %w"]
   | "window.add" => ["window.add i64 ARG to %w"]
   | "close" => ["close %w"]
-  | "spawn" => ["%g = spawn @worker(i64 ARG) on PID_OR_ALL"]
+  | "spawn" => ["%g = spawn @worker(i64 ARG) on PID_OR_ALL", "%g = spawn @worker(f32 ARG) on PID_OR_ALL",
+      "%g = spawn @worker(f64 ARG) on PID_OR_ALL"]
   | "wait" => ["wait %ticket", "%v = wait %ticket"]
   | "iexchange" =>
-    ["%t = iexchange i64 %v to DIRECTION [via host]",
-     "%n, %s, %w, %e = iexchange i64 %v to neighbors [via host]"]
-  | "field.add" => ["%v = field.add i64 %left, %right"]
-  | "reduce.add" => ["%v = reduce.add i64 %field"]
-  | "print" => ["print i64 %field"]
+    ["%t = iexchange TYPE %v to DIRECTION [via host]",
+     "%n, %s, %w, %e = iexchange TYPE %v to neighbors [via host]"]
+  | "field.add" => ["%v = field.add TYPE %left, %right"]
+  | "field.mul" => ["%v = field.mul f32 %left, %right", "%v = field.mul f64 %left, %right"]
+  | "reduce.add" => ["%v = reduce.add TYPE %field"]
+  | "print" => ["print i64 %field", "print f32 %field", "print f64 %field"]
   | "release" => ["release %name"]
   | "ret" => ["ret void"]
   | _ => []
@@ -380,56 +406,80 @@ def literalArg (value expected : String) : Except Diagnostic UInt64 :=
     if value.startsWith "%" then diagnostic .invalidArgument s!"invalid argument '{value}'" [value] (some expected)
     else { d with suggestion := some expected }
 
+def findWorker (p : Parser.Source) (fn : String) : Except Diagnostic (Nat × Worker) := do
+  let some k := p.workers.findFinIdx? (·.1 == fn) |
+    throw <| diagnostic .unknownWorker s!"unknown worker {fn}" [fn]
+  return (k.val, p.workers[k].2)
+
+def memoryType (op ty : String) : Except Diagnostic Unit := do
+  unless ty == "i64" do
+    throw <| diagnostic .typeMismatch s!"{op} requires i64, got {ty}" []
+      (some "Use i64 for memory operations. Process floating fields with 'spawn' instead")
+
+def memoryWorker (p : Parser.Source) (fn ty : String) : Except Diagnostic Nat := do
+  memoryType "launch" ty
+  let (k, w) ← findWorker p fn
+  unless w.input == .i64 && w.output == .i64 do
+    throw <| diagnostic .typeMismatch
+      s!"launch requires an i64 worker, but {fn} takes {w.input} and returns {w.output}" [fn]
+      (some "Use a worker with i64 input and output for launch and stencils")
+  return k
+
 def resolve (p : Parser.Source) (c : Context) (words : List String) :
     Except Diagnostic Instruction := do
   match words with
   | [a, ",", b, "=", "split", src, "at", k] => return .split a b src k
   | [dest, "=", "merge", a, ",", b] => return .merge dest a b
-  | [v, "=", alloc, "i64", count, "across", "all"] =>
+  | [v, "=", alloc, ty, count, "across", "all"] =>
     unless alloc == "alloc" || alloc == "alloc.shared" do throw (malformed words)
+    memoryType alloc ty
     return .alloc v (← Parser.number count (2^60-1)) (alloc == "alloc.shared")
   | ["stencil input", job, src] => return .startRead job src
   | ["stencil return", job] => return .finishRead job
-  | [job, "=", "launch", fn, "(", "i64", "neighbors", _, ")", "write", dst] =>
-    let some k := p.workers.findIdx? (·.1 == fn) |
-      throw <| diagnostic .unknownWorker s!"unknown worker {fn}" [fn]
-    return .stencil job dst k
-  | [v, "=", "launch", fn, "(", "i64", x, ")", "write", dst] =>
-    let some k := p.workers.findIdx? (·.1 == fn) |
-      throw <| diagnostic .unknownWorker s!"unknown worker {fn}" [fn]
+  | [job, "=", "launch", fn, "(", ty, "neighbors", _, ")", "write", dst] =>
+    return .stencil job dst (← memoryWorker p fn ty)
+  | [v, "=", "launch", fn, "(", ty, x, ")", "write", dst] =>
+    let k ← memoryWorker p fn ty
     let arg ← if x == "%index" then pure none
       else some <$> literalArg x "launch takes a literal or %index, or use neighbors %input for a stencil"
     return .launch v dst k arg
   | v :: "=" :: "borrow.window" :: access :: src :: rest =>
     return .borrow v src access rest
-  | [v, "=", "shard.sum", "i64", src] => return .shardSum v src
-  | ["shard.fill", "i64", src, "to", dst] =>
-    let (id, t, _) ← c.field src
+  | [v, "=", "shard.sum", ty, src] =>
+    memoryType "shard.sum" ty
+    return .shardSum v src
+  | ["shard.fill", ty, src, "to", dst] =>
+    memoryType "shard.fill" ty
+    let (id, t) ← c.typedField src .i64
     unless t == .all do
       throw <| diagnostic .targetMismatch "shard.fill requires one value per logical node" [src]
     return .shardFill dst id
-  | [v, "=", "window.sum", "i64", win] =>
+  | [v, "=", "window.sum", ty, win] =>
+    memoryType "window.sum" ty
     let (id, w) ← c.window win .read
     return .sum v id w.user
-  | ["window.put", "i64", value, "to", win] =>
+  | ["window.put", ty, value, "to", win] =>
+    memoryType "window.put" ty
     let (id, _) ← c.window win .write
     return .put id (← literalArg value "window.put takes a literal")
-  | ["window.add", "i64", value, "to", win] =>
+  | ["window.add", ty, value, "to", win] =>
+    memoryType "window.add" ty
     let some (.window id w) := c.env.lookup win |
       throw <| diagnostic .invalidReference s!"expected an open window, got {win}" [win]
     unless w.right.group?.isSome do throw <| wrongRight win w.right "add"
-    return .add id w.user (← argument c w.user value "window borrower")
+    return .add id w.user (← argument c w.user value "window borrower" .i64)
   | ["close", win] => return .close win
-  | [v, "=", "spawn", fn, "(", "i64", x, ")", "on", place] =>
-    let some worker := p.workers.findIdx? (·.1 == fn) |
-      throw <| diagnostic .unknownWorker s!"unknown worker {fn}" [fn]
+  | [v, "=", "spawn", fn, "(", ty, x, ")", "on", place] =>
+    let (worker, w) ← findWorker p fn
+    let ty ← Parser.scalarType ty
+    Parser.requireType w.input ty s!"argument of {fn}" [fn]
     let t ← target p.system place
-    return .spawn v worker (← argument c t x "spawn target") t
+    return .spawn v worker (← argument c t x "spawn target" ty) t w.output
   | [v, "=", "wait", group] => return .wait group (some v)
   | ["wait", group] => return .wait group none
-  | v :: "=" :: "iexchange" :: "i64" :: src :: "to" :: dir :: more =>
+  | v :: "=" :: "iexchange" :: ty :: src :: "to" :: dir :: more =>
     if let .flat := p.system then throw <| diagnostic .invalidTarget "exchange needs a ring or grid topology"
-    let (id, t, _) ← c.field src
+    let (id, t) ← c.typedField src (← Parser.scalarType ty) (some "iexchange")
     unless t == .all do
       throw <| diagnostic .targetMismatch "exchange requires one value per logical node" [src]
     let dir ← match dir with
@@ -445,19 +495,27 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
     unless more == [] || more == ["via", "host"] do
       throw <| diagnostic .invalidTarget "v0.1.0 supports CPU exchange only"
     return .exchange v src id dir
-  | [v, "=", "field.add", "i64", a, ",", b] =>
-    let (left, ta, _) ← c.field a
-    let (right, tb, _) ← c.field b
+  | [v, "=", op, ty, a, ",", b] =>
+    unless op == "field.add" || op == "field.mul" do throw (malformed words)
+    let ty ← Parser.scalarType ty
+    if op == "field.mul" && !ty.isFloat then
+      throw <| diagnostic .typeMismatch s!"field.mul requires f32 or f64, got {ty}" []
+        (some "Convert both fields to the same floating type with 'uitofp' in a worker")
+    let (left, ta) ← c.typedField a ty
+    let (right, tb) ← c.typedField b ty
     unless ta == .all && tb == .all do
-      throw <| diagnostic .targetMismatch "field.add requires two full fields" [a, b]
+      throw <| diagnostic .targetMismatch s!"{op} requires two full fields" [a, b]
         (some "Provide one value per logical PID on each side")
+    if ty.isFloat then return .fpField v left right ty (if op == "field.add" then .add else .mul)
     return .fieldAdd v left right
-  | [v, "=", "reduce.add", "i64", src] =>
-    let (id, t, _) ← c.field src
+  | [v, "=", "reduce.add", ty, src] =>
+    let ty ← Parser.scalarType ty
+    let (id, t) ← c.typedField src ty (some "reduce.add")
     unless t == .all do
       throw <| diagnostic .targetMismatch "reduce requires one value per logical node" [src]
+    if ty.isFloat then return .fpReduce v id ty
     return .reduce v id
-  | ["print", "i64", field] => return .print (← c.field field).1
+  | ["print", ty, field] => return .print (← c.typedField field (← Parser.scalarType ty) (some "print")).1
   | ["release", field] => return .release field
   | _ => throw (malformed words)
 
@@ -538,11 +596,11 @@ def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic 
       return (c.set field .consumed, some (.memory (.free view.region)))
     let (id, _, _) ← c.field field
     return (← c.access field .release, some (.release id))
-  | .spawn v k a t => do
-    return (← c.issue v (.group t), some (.spawn c.next k a t))
+  | .spawn v k a t ty => do
+    return (← (c.withType ty).issue v (.group t), some (.spawn c.next k a t))
   | .exchange v src id dir => do
     let c ← c.access src .borrowRead
-    return (← c.issue v (.request src), some (.exchange c.next id dir))
+    return (← (c.withType (c.typeOf id)).issue v (.request src), some (.exchange c.next id dir))
   | .wait group dest => do
     let (c, op) ← c.wait group dest
     return (c, some op)
@@ -550,6 +608,10 @@ def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic 
     return (← c.define v (.field c.next .all .owned), some (.fieldAdd c.next a b))
   | .reduce v id => do
     return (← c.define v (.field c.next (.one 0) .owned), some (.reduce c.next id))
+  | .fpField v a b ty op => do
+    return (← (c.withType ty).define v (.field c.next .all .owned), some (.fpField c.next a b ty op))
+  | .fpReduce v id ty => do
+    return (← (c.withType ty).define v (.field c.next (.one 0) .owned), some (.fpReduce c.next id ty))
   | .print id => .ok (c, some (.print id))
   | .shardSum dst src => do
     let view ← c.view src
@@ -589,7 +651,8 @@ def State.origins (s : State) : Std.HashMap String Nat := Id.run do
     | .split a b .. => lines := (lines.insert a n).insert b n
     | .shardSum dst .. | .merge dst .. | .alloc dst .. | .launch dst .. | .stencil dst ..
     | .borrow dst .. | .spawn dst .. | .exchange dst .. | .wait _ (some dst)
-    | .fieldAdd dst .. | .reduce dst .. | .sum dst .. => lines := lines.insert dst n
+    | .fieldAdd dst .. | .reduce dst .. | .fpField dst .. | .fpReduce dst .. | .sum dst .. =>
+      lines := lines.insert dst n
     | .startRead .. | .finishRead .. | .wait _ none | .close .. | .release .. | .print ..
     | .put .. | .add .. | .shardFill .. => pure ()
   return lines

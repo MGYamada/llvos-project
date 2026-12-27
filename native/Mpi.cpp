@@ -23,6 +23,14 @@ void mpi(int error) {
     fatal(text);
 }
 
+int receivedOne(const MPI_Status &status, MPI_Datatype type, int peer, int tag) {
+    int count = 0;
+    mpi(MPI_Get_count(&status, type, &count));
+    require(status.MPI_SOURCE == peer && status.MPI_TAG == tag && count == 1,
+            "unexpected MPI scalar receive");
+    return count;
+}
+
 void Pending::progress(bool blocking) {
     if (requests.empty() || completed) return;
     auto *out = capture ? capture->statuses.data() : MPI_STATUSES_IGNORE;
@@ -37,6 +45,12 @@ void Pending::progress(bool blocking) {
     }
     // A successful MPI_Testall retires the requests. A second completion
     // on the null requests would overwrite the original receive statuses.
+    if (completed && capture && capture->type == f32) {
+        // Wait may be much later than this first successful poll. Never
+        // inspect the receive buffers before MPI has returned ownership.
+        for (size_t i = 0; i < capture->receives.size(); ++i)
+            result->at(capture->receives[i].destination) = capture->wire32.at(i);
+    }
 }
 
 } // namespace llvos

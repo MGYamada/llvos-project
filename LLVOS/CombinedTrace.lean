@@ -22,9 +22,9 @@ structure Use where
   kind : String
 
 private def source (field : Nat) : Op → Option String
-  | .fieldAdd id .. | .exchange id .. | .spawn id .. => if id == field then some "published" else none
+  | .fieldAdd id .. | .fpField id .. | .exchange id .. | .spawn id ..
   | .memory (.shardSum _ id) => if id == field then some "published" else none
-  | .reduce id _ => if id == field then some "root" else none
+  | .reduce id _ | .fpReduce id .. => if id == field then some "root" else none
   | _ => none
 
 /-- Only values crossing from a process field into the Window protocol.

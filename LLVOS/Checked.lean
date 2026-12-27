@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.Borrow
+public import LLVOS.Types
 
 public section
 
@@ -241,12 +242,14 @@ end Env
       unless id == ticket do throw "wait result must use its own ticket"
       return env.set! ticket (.field members .owned)
     return env.set! ticket .consumed
-  | .fieldAdd dest a b =>
+  | .fieldAdd dest a b | .fpField dest a b .. =>
     let left ← field env a
     let right ← field env b
-    unless left.1 == .all && right.1 == .all do throw "field.add requires two full fields"
+    unless left.1 == .all && right.1 == .all do
+      throw (if let .fpField _ _ _ _ .mul := op then "field.mul requires two full fields"
+             else "field.add requires two full fields")
     fresh env dest (.field .all .owned)
-  | .reduce dest src =>
+  | .reduce dest src | .fpReduce dest src _ =>
     unless (← field env src).1 == .all do throw "reduction needs a full field"
     fresh env dest (.field (.one 0) .owned)
   | .print id =>
@@ -254,10 +257,6 @@ end Env
     return env
   | .release id => access env id .release
   | .memory op => memory p env op
-
-private def operand (limit : Nat) (x : Operand) : Except String Unit := do
-  if let .reg i := x then
-    unless i < limit do throw s!"undefined worker register {i}"
 
 private def header (p : Program) : Except String Unit := do
   if let .ring (.fixed m) := p.layout then
@@ -275,12 +274,7 @@ private def header (p : Program) : Except String Unit := do
       unless i > 0 && p.ops[i-1]? == some (.memory (.awaitTask (id+1))) do
         throw "stencil input return must follow its task wait"
     | _ => pure ()
-  for worker in p.workers do
-    for binding in worker.body, i in [:worker.body.size] do
-      operand (i+1) binding.lhs
-      operand (i+1) binding.rhs
-      binding.checkShift
-    operand (worker.body.size+1) worker.result
+  for worker in p.workers do workerTypes worker
 
 /-- The same numeric transitions are used for validation and for reasoning
     about an arbitrary prefix of the erased program. -/
@@ -302,7 +296,9 @@ private def finished (env : Env) : Except String Unit :=
 
 def validate (p : Program) : Except String Unit := do
   header p
-  finished (← run p {} 0 p.ops.toList)
+  let env ← run p {} 0 p.ops.toList
+  let _ ← p.siteTypes
+  finished env
 
 /-- Extract a complete replay and the final absence of pending resources. -/
 theorem validate_run {p : Program} (ok : validate p = .ok ()) :
@@ -312,7 +308,7 @@ theorem validate_run {p : Program} (ok : validate p = .ok ()) :
   cases eq : run p {} 0 p.ops.toList with
   | ok env =>
     refine ⟨env, rfl, Array.findIdx?_eq_none_iff.mp ?_⟩
-    simp only [eq, finished] at ok
+    cases types : p.siteTypes <;> simp only [eq, types, finished] at ok <;> try contradiction
     split at ok <;> first | assumption | contradiction
   | error => simp [eq] at ok
 
@@ -332,6 +328,17 @@ structure CheckedProgram where
   program : Program
   verified : Check.validate program = .ok ()
   shutdown : World.trace .cold program.lifecycle = some .closed
+
+/-- A checked image always supplies the site types needed at binding. -/
+theorem CheckedProgram.typed (p : CheckedProgram) :
+    ∃ types, p.program.siteTypes = .ok types := by
+  obtain ⟨_, replay, _⟩ := Check.validate_run p.verified
+  cases types : p.program.siteTypes with
+  | ok t => exact ⟨t, rfl⟩
+  | error =>
+    have ok := p.verified
+    unfold Check.validate at ok
+    cases h : Check.header p.program <;> simp [h, replay, types, Bind.bind, Except.bind] at ok
 
 def Program.check (p : Program) : Except String CheckedProgram :=
   match h : Check.validate p with
@@ -367,12 +374,15 @@ def configure (p : CheckedProgram) (placement hostLimit disabled : Option String
   ({ p.program with launch? := some policy } : Program).check
 
 /-- Bump on changes to the embedded program or native adapter ABI. -/
-def imageVersion : Nat := 5
+def imageVersion : Nat := 6
 
 private def encodeAt (p : CheckedProgram) (version : Nat) : String :=
   (Json.mkObj [("version", toJson version), ("program", toJson p.program)]).compress
 
 def encode (p : CheckedProgram) : String := p.encodeAt imageVersion
+
+/-- Before typed workers and floating-point fields. Offline replay only. -/
+def imageV5 (p : CheckedProgram) : String := p.encodeAt 5
 
 /-- Before size-based Window routing and the new instructions. -/
 def imageV4 (p : CheckedProgram) : String := p.encodeAt 4

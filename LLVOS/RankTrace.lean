@@ -50,10 +50,22 @@ private def legacyOp : Op → Bool
     | _ => false
   | _ => false
 
+private def integerWorker (worker : Worker) : Bool :=
+  worker.input == .i64 && worker.output == .i64 && worker.body.all fun step =>
+    step matches .binary ..
+
 private def images (p : CheckedProgram) (legacyWindow : Bool) : List (Nat × String) :=
-  let current := [(CheckedProgram.imageVersion, p.encode)]
+  let typed := [(CheckedProgram.imageVersion, p.encode)]
+  let integer := p.program.workers.all integerWorker && p.program.ops.all fun op =>
+    match op with
+    | .fpField .. | .fpReduce .. => false
+    | _ => true
+  if !integer then typed else
+  let current := typed ++ [(5, p.imageV5)]
   let legacy := p.program.ops.all legacyOp && p.program.workers.all fun worker =>
-    worker.body.all fun step => [Binary.add, .sub, .mul, .and, .or, .xor].contains step.op
+    worker.body.all fun step => match step with
+      | .binary op .. => [Binary.add, .sub, .mul, .and, .or, .xor].contains op
+      | _ => false
   if !legacy then current else
   let grid := current ++ [(4, p.imageV4)]
   match p.program.layout with

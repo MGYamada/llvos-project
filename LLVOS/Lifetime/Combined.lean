@@ -20,6 +20,14 @@ def processCall (e : RankTrace.Event) : Option RankTrace.Event :=
   | "irecv", _ :: _ :: _ :: _ :: peer :: _ => some { e with args := #[peer] }
   | "isend", _ :: _ :: _ :: _ :: peer :: _ => some { e with args := #[peer] }
   | "wait", _ | "join", _ => some { e with args := #[] }
+  | "fp-stage", [_, _, stride, recv, send, _] =>
+    some { e with args := #[stride, recv, send] }
+  | "fp-irecv", [stride, _, _, peer, _, _, _, slot] =>
+    some { e with kind := "fp-request", args := #[stride, slot, 0, peer] }
+  | "fp-isend", [stride, _, _, peer, _, _, _, slot, _] =>
+    some { e with kind := "fp-request", args := #[stride, slot, 1, peer] }
+  | "fp-completed", [stride, count] =>
+    some { e with kind := "fp-retired", args := #[stride, count, count] }
   | _, _ => none
 
 def processLease (e : RankTrace.Event) : Option RankTrace.Event :=
@@ -29,6 +37,7 @@ def processLease (e : RankTrace.Event) : Option RankTrace.Event :=
     some { e with kind := if send == 1 then "isend" else "irecv", args := #[peer] }
   | "waiting", _ => some { e with kind := "wait" }
   | "waited", _ => some { e with kind := "join" }
+  | "fp-stage", _ | "fp-request", _ | "fp-retired", _ => some e
   | _, _ => none
 
 def consumed (t : Trace) : List (Nat × Nat) :=
@@ -62,8 +71,10 @@ def windowLease (e : RankTrace.Event) : Option RankTrace.Event :=
     if e.handle == region then none else some { e with kind := "barrier", args := #[] }
   | _, _ => none
 
-/-- Wait consumption can reorder progress. Logical close precedes its MPI
-    actions in the Window stream and follows them in the lifetime stream. -/
+/-- Exchange consumption can reorder progress. Butterfly completions must
+    agree in order within the exact stage, including the count of cleared
+    slots. Logical close precedes its MPI actions in the Window stream and
+    follows them in the lifetime stream. -/
 structure ResourceLinks (protocol windows life : Trace) : Prop where
   posts : protocol.toList.filterMap processCall = life.toList.filterMap processLease
   completions : (consumed protocol).Perm (retired life)
@@ -82,7 +93,7 @@ def checkResources (protocol windows life : Trace) :
         else throw "Window closes disagree with lifetime trace"
       else throw "Window controls disagree with lifetime trace"
     else throw "consumed and retired MPI requests disagree"
-  else throw "exchange posts or waits disagree with lifetime trace"
+  else throw "exchange posts, waits or butterfly stages disagree with lifetime trace"
 
 structure FullRun (p : CheckedProgram) (n : Nat) extends Run p n where
   lifetime : Lifetime.Run p n .success
@@ -144,7 +155,8 @@ def readFullRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : I
 
 def verifyFullDirectory (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO String := do
   let run ← readFullRun p n directory
-  let batches := ((List.finRange n).map fun r => (retired (run.lifetime.events r)).length).sum
+  let batches := ((List.finRange n).map fun r =>
+    (run.lifetime.events r).toList.countP fun e => e.kind == "retired" || e.kind == "fp-retired").sum
   return s!"verified both protocols and lifetimes on {n} ranks, {batches} completed request batches"
 
 end LLVOS.CombinedTrace

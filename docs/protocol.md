@@ -51,6 +51,10 @@ Use `LLVOS.compile` for LLO, `Program.check` for constructed IR and
 numeric IR. The interpreter, specializer and LLVM emitter require a
 `CheckedProgram`. The raw `Program.decode` function is for data inspection.
 The versioned image stores the numeric IR without Lean proof terms.
+[Scalar validation](../LLVOS/Types.lean) checks the worker registers,
+input and result types, and the high bits of `f32` literals. It reserves
+the result type of each ticket at issue time. Waiting out of order
+preserves site types. The memory instructions require `i64`.
 
 ### Logical protocol and physical placement
 
@@ -83,8 +87,9 @@ cyclic inverse fibers.
 An explicit table is indexed in one pass. `Placement.buckets_eq` proves
 that each bucket equals the logical node list filtered by rank, in order.
 
-`Plan.project` creates a rank's local PIDs, exchange channels, completion
-sites, reduction roots and logical memory commands. [LLVM lowering](../LLVOS/Specialize.lean)
+`Plan.project` creates a rank's local PIDs, site types, exchange channels,
+completion sites, reduction roots, floating-point pair tables and logical
+memory commands. [LLVM lowering](../LLVOS/Specialize.lean)
 consumes this projection. [Storage planning](../LLVOS/Storage.lean) resolves
 the [window protocol](window-protocol.md), checks a compact schedule and
 emits the physical descriptors. Inspect that stage separately with
@@ -102,7 +107,7 @@ def compareFamilies (source : String) : Except String (Bool × Bool) := do
   let p ← compile source
   let plan ← Protocol.bind p 8
   let missing := fun r : Fin 8 =>
-    if r.val == 7 then Protocol.Projection.mk [] [] else plan.project r
+    if r.val == 7 then { plan.project r with steps := [] } else plan.project r
   return (plan.accepts plan.project, plan.accepts missing)
 ```
 
@@ -122,9 +127,11 @@ flags, the image length and the global image in bounded chunks. Each rank compar
 bytes against its own image after applying the launch policy. A mismatch causes coordinated exit
 with status 2 before user code. Ranks still check readiness after local ORC
 preparation. All participants must speak the same startup protocol.
-Image and adapter revision 5 carry the absolute numeric instruction
-position into JIT callbacks for spawn, exchange, wait, pointwise addition,
-reduction and memory.
+Image and adapter revision 6 carry worker signatures and typed calculations.
+JIT callbacks receive the scalar code where needed, with `0` for `i64`,
+`1` for `f32` and `2` for `f64`. The worker ABI still passes one 64-bit word
+each way. A floating result in a field has the same bits as the worker
+result. Each arithmetic instruction rounds separately.
 Each exchange carries the direction and one five-word row per local PID
 in the order PID, source PID, destination PID, receive rank, send rank.
 An absent endpoint or remote rank is encoded as the all-ones i64 word.
@@ -133,19 +140,45 @@ When [process](protocol-traces.md), [Window](window-traces.md),
 ranks agree on a common run identifier before user code.
 
 The [adapter](../native/Runtime.cpp) uses World tag 0 and one unsigned
-64-bit element per shift message. Both ends post in increasing logical source
+element per shift message, `MPI_UINT32_T` for `f32` and `MPI_UINT64_T` for
+`f64` and `i64`. Both ends post in increasing logical source
 order within an exchange. The global issue order distinguishes exchanges
 sharing a tag. Each rank checks spawn joins against its local PID count
 for the target. Exchange joins and recorded spawn joins also sum the counts
-over World. Each membership sum and reduction contributes one unsigned
+over World. Each membership sum and integer reduction contributes one unsigned
 64-bit value per physical rank. The projection supplies the owner rank of
 PID 0 for reduction.
+
+### Distributed floating-point sums
+
+[MPI 5.0](https://www.mpi-forum.org/docs/mpi-5.0/mpi50-report/node132.htm)
+permits `MPI_Reduce` to reorder additions. LLO fixes the
+[binary tree](llo.md#floating-point-reduction-order) by logical PID.
+`llvos --emit-protocol examples/floating.llo 3 1` shows the local
+`rounds` shared by all floating reductions on rank 1. Each entry lists
+the two surviving PIDs and the physical ranks that own them.
+
+At stride `s`, the survivor at `j` represents the prescribed subtree on
+`[j, min(j+s, M))` for `M` logical PIDs. When the right child exists and
+is remote, its owner sends one word of the field's width to the left
+owner on World tag 4. Each rank posts receives first, then sends, in
+increasing left PID order. It completes its requests with `MPI_Waitall`
+before consuming incoming bits or reusing the buffers. Colocated pairs
+are added locally. The next stride doubles. Only the owner of PID 0
+publishes a result. No global barrier or collection of all leaves is
+needed. Idle ranks have empty rows for all stages.
+
+With eight PIDs placed on ranks `[0,0,1,1,2,2,3,3]`, the four first
+additions are local. At stride 2, rank 1 sends to rank 0 and rank 3 sends
+to rank 2. At stride 4, rank 2 sends to rank 0. A prior exchange may
+remain outstanding while these stages run. Its tag and buffers are separate.
 
 ## Proof scope
 
 | Lean theorem | Property |
 | --- | --- |
 | `CheckedProgram.recheck` | Rechecking the contained program returns the same checked value. |
+| `CheckedProgram.typed` | Static admission produces a successful site type reconstruction. |
 | `Ownership.compile_ownership` | Every source prefix has an exact ownership partition, compatible loans and a matching numeric replay. |
 | `Ownership.compile_rank_prefix` | Each projected rank prefix of a compiled and bound program comes from a source cut satisfying the invariant. |
 | `Ownership.Numeric.checked_prefix` | Numeric validation alone gives allocation agreement, bounded loans and exclusion at every numeric cut. |
@@ -153,12 +186,15 @@ PID 0 for reduction.
 | `Direct.route_eq`, `endpoints`, `channel_fifo` | Endpoint-based delivery respects the selected short path. Projected rows agree on peers and logical sources. |
 | `Plan.partition`, `unique_pids` | All fibers together contain every logical PID exactly once. |
 | `Plan.fifo`, `accepted_fifo` | The full ordered sequences of exchange ticket, input, direction and source match between distinct ranks, including overlapping exchanges. |
-| `Plan.agreement`, `accepted_agreement` | World joins, reduction inputs and roots, and logical memory operations occur in the same order on every rank. |
+| `Plan.agreement`, `accepted_agreement` | World joins, integer reduction inputs and roots, and logical memory operations occur in the same order on every rank. |
 | `erase_project`, `accepted_shutdown` | Erasing routing metadata recovers the original numeric instructions. Accepted projections retain the closed abstract lifecycle. |
 | `exchange_bind`, `CheckedTrace.exchange`, `active_count` | The selected port determines the active senders. Each PID gets exactly one local copy, completed receive or boundary zero. |
 | `Aligned.fifo`, `Aligned.delivery`, `Aligned.agreement` | Observed requests agree with the projected queues and World order. All completed packets, including their payloads, match the sends. |
 | `CheckedTrace.wait`, `CheckedTrace.reduce` | Recorded memberships and partials cover the intended PIDs. Only the owner of PID zero publishes the logical sum. |
 | `CheckedTrace.exchange_reduce`, `exchangeValues_full` | Reduction uses every active source once and pads absent slots with zeros. Total ports preserve the entire input multiset and its modular sum. |
+| `Butterfly.leaves_interval`, `leaves_once`, `Execution.pair`, `Execution.carry` | Each ordered subtree contains each of its leaves once. Paired and unpaired survivors have the specified values for an arbitrary binary operation. |
+| `Aligned.fpStatuses`, `fpReceiveFits`, `exchangeReceiveFits` | Packet headers agree across peers and received words fit their checked widths. |
+| `CheckedTrace.fpField`, `fpReduce`, `fpReduce_eq` | Observed pointwise arithmetic, each floating addition and the single root agree with the tree. Equal PID-indexed inputs at the same precision give equal output bits across placements. |
 
 See the [axiom audit](../proofs/Audit.lean), [Lean tests](../Tests.lean) and
 [MPI tests](../tests/native.py). The latter compare JSON projections and LLVM
@@ -174,6 +210,8 @@ obligations and exact owner application of additive contributions. The
 [native checker](window-traces.md#lean-evidence) connects accepted rank
 observations to these projections and to the original program. The
 parser, serialization, LLVM emitter, JIT, native adapter and MPI progress
-remain trusted. Refinement of native memory visibility and full program
+remain trusted. The tree proofs assume the supplied binary operation.
+[Bit-pattern tests](../tests/floating.py) check the Lean and native
+floating primitives against independent expectations. Refinement of native memory visibility and full program
 behavior, general communicator subgroups, relay execution and deadlock
 freedom remain open.

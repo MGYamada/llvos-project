@@ -3,6 +3,7 @@ module
 import FinSystemProofs
 import LLVOS.Borrow
 import LLVOS.Ownership
+import LLVOS.Butterfly
 import LLVOS.Protocol
 import LLVOS.Protocol.VerifyTrace
 import LLVOS.CombinedTrace
@@ -33,6 +34,7 @@ import LLVOS.Specialize
 #print axioms LLVOS.Ownership.Numeric.lookup_settle
 #print axioms LLVOS.Ownership.Numeric.sites_settle
 #print axioms LLVOS.Ownership.initialized
+#print axioms LLVOS.Ownership.Frame.withType
 #print axioms LLVOS.Ownership.initial_safe
 #print axioms LLVOS.Ownership.Distinct.lookup
 #print axioms LLVOS.Ownership.Safe.exactly_one
@@ -131,6 +133,8 @@ import LLVOS.Specialize
 #print axioms LLVOS.Lifetime.Safe.prefix
 #print axioms LLVOS.Lifetime.Safe.cut
 #print axioms LLVOS.Lifetime.Safe.pending
+#print axioms LLVOS.Lifetime.Safe.fpPost
+#print axioms LLVOS.Lifetime.Safe.fpEnd
 #print axioms LLVOS.Lifetime.Safe.atDrain
 #print axioms LLVOS.Lifetime.Safe.release
 #print axioms LLVOS.Lifetime.Safe.drain
@@ -150,6 +154,10 @@ import LLVOS.Specialize
 #print axioms LLVOS.Protocol.Native.Aligned.agreement
 #print axioms LLVOS.Protocol.Native.Aligned.delivery
 #print axioms LLVOS.Protocol.Native.Aligned.statuses
+#print axioms LLVOS.Protocol.Native.Aligned.fpStatuses
+#print axioms LLVOS.Protocol.Native.Aligned.wireFits
+#print axioms LLVOS.Protocol.Native.Aligned.fpReceiveFits
+#print axioms LLVOS.Protocol.Native.Aligned.exchangeReceiveFits
 #print axioms LLVOS.Protocol.Native.ids_nodup
 #print axioms LLVOS.Protocol.Native.ids_count
 #print axioms LLVOS.Protocol.Native.fiber_partition
@@ -166,10 +174,37 @@ import LLVOS.Specialize
 #print axioms LLVOS.Protocol.Native.Accounted.reduction
 #print axioms LLVOS.Protocol.Native.Accounted.exchange_terms
 #print axioms LLVOS.Protocol.Native.Accounted.exchange_reduce
+#print axioms LLVOS.Butterfly.height_le_iff
+#print axioms LLVOS.Butterfly.level_succ_get
+#print axioms LLVOS.Butterfly.survivor_iff
+#print axioms LLVOS.Butterfly.xor_right
+#print axioms LLVOS.Butterfly.xor_left
+#print axioms LLVOS.Butterfly.level_get
+#print axioms LLVOS.Butterfly.subtree_carry
+#print axioms LLVOS.Butterfly.leaves_interval
+#print axioms LLVOS.Butterfly.leaves_once
+#print axioms LLVOS.Butterfly.reduce_leaves
+#print axioms LLVOS.Butterfly.reduce_singleton
+#print axioms LLVOS.Butterfly.reduce_distributed
+#print axioms LLVOS.Butterfly.Execution.project
+#print axioms LLVOS.Butterfly.Execution.live
+#print axioms LLVOS.Butterfly.Execution.pair
+#print axioms LLVOS.Butterfly.Execution.carry
+#print axioms LLVOS.Butterfly.Execution.final
+#print axioms LLVOS.Butterfly.Execution.placement_independent
+#print axioms LLVOS.Protocol.Native.fpTree_step
+#print axioms LLVOS.Protocol.Native.Accounted.fp_field
+#print axioms LLVOS.Protocol.Native.Accounted.fp_once
+#print axioms LLVOS.Protocol.Native.Accounted.fp_reduction
+#print axioms LLVOS.Protocol.Native.FPReduction.execution
+#print axioms LLVOS.Protocol.Native.FPReduction.packet
 #print axioms LLVOS.Protocol.Native.CheckedTrace.exchange
 #print axioms LLVOS.Protocol.Native.CheckedTrace.wait
 #print axioms LLVOS.Protocol.Native.CheckedTrace.fieldAdd
 #print axioms LLVOS.Protocol.Native.CheckedTrace.reduce
+#print axioms LLVOS.Protocol.Native.CheckedTrace.fpField
+#print axioms LLVOS.Protocol.Native.CheckedTrace.fpReduce
+#print axioms LLVOS.Protocol.Native.CheckedTrace.fpReduce_eq
 #print axioms LLVOS.Protocol.Native.CheckedTrace.exchange_reduce
 #print axioms LLVOS.Protocol.Native.certify
 #print axioms LLVOS.CombinedTrace.Run.samePlan
@@ -207,6 +242,7 @@ import LLVOS.Specialize
 #print axioms LLVOS.Memory.fragments_length
 #print axioms LLVOS.Memory.fragments_contained
 #print axioms LLVOS.CheckedProgram.recheck
+#print axioms LLVOS.CheckedProgram.typed
 #print axioms FinSystem.neighbor_inverse
 #print axioms FinSystem.Exchange.unique_source
 #print axioms FinSystem.Port.nodup_sources

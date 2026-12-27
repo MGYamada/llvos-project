@@ -43,6 +43,7 @@ export PATH="$PWD/.lake/build/bin:$PATH"
 llvos --version
 llvos --check examples/memory.llo
 llvos --run-ref examples/memory.llo 2
+llvos --run-ref examples/floating.llo 3
 llvos --emit-protocol examples/protocol.llo 2 0
 llvos --emit-windows examples/epochs.llo 3 1
 llvos --emit-llvm examples/memory.llo 2 1
@@ -59,6 +60,12 @@ The [ownership example](examples/ownership.llo) merges adjacent ranges
 from two different splits while a disjoint writer is still outstanding.
 Two identical readers and two independent additive epochs exercise the
 [source and numeric invariants](docs/ownership.md). Its sums are 20 and 82.
+
+The [mixed-precision dot product](examples/floating.llo) multiplies two
+`f32` fields and sums the widened products in `f64`. It prints
+`f0x4044000000000000` (40) and, after shifting the second field,
+`f0x4041000000000000` (34). The [floating-point rules](docs/llo.md#floating-point-values)
+fix rounding, NaN handling and the reduction order by logical PID.
 
 For a grid example, [field-add.llo](examples/field-add.llo) propagates a
 center pulse with four shifts and three pointwise additions per step.
@@ -134,7 +141,7 @@ llvos --check-window-trace examples/memory.llo 3 "$trace"
 For [exchange and reduction](docs/protocol-traces.md), capture two
 overlapping exchanges that share tag 0 and wait in reverse order. Lean
 checks all 14 deliveries and both sums, including intermediate values.
-Rebuild existing executables for image and adapter ABI 5.
+Rebuild existing executables for image and adapter ABI 6.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -230,10 +237,15 @@ llvos examples/mixed.llo -o build/mixed
   and inspect the [proof scope](docs/protocol.md#proof-scope).
 * [Native protocol replay](LLVOS/Protocol/VerifyTrace.lean) checks posting
   order, receive statuses and values, joins and the actual inputs to
-  `MPI_Reduce`. For accepted runs, `CheckedTrace.exchange_reduce` proves
+  integer `MPI_Reduce`. For accepted runs, `CheckedTrace.exchange_reduce` proves
   that the sum includes each active source once with zeros at boundaries.
   On a ring or a periodic axis this preserves the original sum. A separate
   [PMPI test](tests/protocol_profile.py) observes calls at the MPI boundary.
+* The [distributed butterfly](LLVOS/Butterfly.lean) pairs logical neighbors
+  from the low bit up. [Floating-point replay](LLVOS/Protocol/FPReduction.lean)
+  checks each contribution, rounded addition and root. For identical
+  inputs by PID, `CheckedTrace.fpReduce_eq` proves equality across placements.
+  [Bit-level tests](tests/floating.py) cover both precisions on native MPI.
 * [Window schedules](docs/window-protocol.md) connect original add instructions
   and logical PIDs to the owner of each word. Lean proves exact delivery at
   the final close and equality of the grouped i64 sum with the source sum.

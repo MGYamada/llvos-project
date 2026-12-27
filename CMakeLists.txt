@@ -123,6 +123,10 @@ if(BUILD_TESTING)
       "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
     set_tests_properties(${suite} PROPERTIES TIMEOUT 240)
   endforeach()
+  add_test(NAME floating COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/floating.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link"
+    "${LLVM_BINDIR}/llvm-as")
+  set_tests_properties(floating PROPERTIES TIMEOUT 300)
   add_test(NAME grid COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/grid.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
   set_tests_properties(grid PROPERTIES TIMEOUT 240)

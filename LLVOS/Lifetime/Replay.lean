@@ -57,6 +57,25 @@ private def requests (step ticket : Nat) (rows : List Protocol.Channel) (events 
       index := index + 1
   return out
 
+private def fpRounds (step dest rank : Nat) (rounds : Array (Array Protocol.Pair))
+    (events : Trace) : Trace := Id.run do
+  let mut out := events
+  let mut stride := 1
+  for pairs in rounds do
+    let recv := pairs.filter fun p => p.leftRank == rank && p.rightRank != rank
+    let send := pairs.filter fun p => p.rightRank == rank && p.leftRank != rank
+    out := out.push ⟨"fp-stage", step, dest, #[stride, recv.size, send.size]⟩
+    for pair in recv, slot in [:recv.size] do
+      out := out.push ⟨"fp-request", step, dest, #[stride, slot, 0, pair.rightRank]⟩
+    for pair in send, i in [:send.size] do
+      out := out.push ⟨"fp-request", step, dest, #[stride, recv.size + i, 1, pair.leftRank]⟩
+    let count := recv.size + send.size
+    if count > 0 then
+      out := out.push ⟨"fp-retired", step, dest, #[stride, count, count]⟩
+    out := out.push ⟨"fp-end", step, dest, #[stride]⟩
+    stride := stride * 2
+  return out
+
 private def control (decls : Window.Declarations) (c : Window.Obligation)
     (out : Trace) : Except String Trace := do
   let i := c.call.step
@@ -175,6 +194,15 @@ def body (plan : Protocol.Plan S n) (s : Window.Schedule plan.transport ops)
       fields := dest :: fields
       out := out.push ⟨"field-add", i, dest, #[a, b]⟩
       out := out.push ⟨"field", i, dest, #[localPlan.pids.length]⟩
+    | .fpField dest a b ty op =>
+      fields := dest :: fields
+      out := out.push ⟨"fp-field", i, dest, #[a, b, ty.code, op.code]⟩
+      out := out.push ⟨"field", i, dest, #[localPlan.pids.length]⟩
+    | .fpReduce dest src ty =>
+      fields := dest :: fields
+      out := out.push ⟨"fp-begin", i, dest, #[src, ty.code]⟩
+      out := fpRounds i dest r.val localPlan.rounds out
+      out := out.push ⟨"field", i, dest, #[(localPlan.pids.contains 0).toNat]⟩
     | .world (.sum dest _ root) =>
       fields := dest :: fields
       out := out.push ⟨"field", i, dest, #[if r.val == root then 1 else 0]⟩

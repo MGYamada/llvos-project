@@ -17,19 +17,69 @@ structure LLVM.Module where
 
 namespace LLVM
 
-private def operand : Operand → String
-  | .reg i => s!"%v{i}"
-  | .lit x => toString x
+private def scalar : ScalarType → String
+  | .i64 => "i64"
+  | .f32 => "float"
+  | .f64 => "double"
 
-private def kernel (id : Nat) (w : Worker) : String := Id.run do
-  let mut text := s!"define internal i64 @worker{id}(i64 %v0) " ++ "{\n"
-  for step in w.body, i in [1:w.body.size+1] do
-    let rhs := s!"{step.op.mnemonic} i64 {operand step.lhs}, {operand step.rhs}"
-    match step.op with
+private def operand (ty : ScalarType) : Operand → String
+  | .reg i => s!"%v{i}"
+  | .lit x => ty.format x
+
+/-- LLVM permits several NaN payloads. Canonicalize the result of each
+    floating operation, without touching mere moves or ABI bitcasts. -/
+private def fpResult (i : Nat) (ty : ScalarType) (rhs : String) : String :=
+  let t := scalar ty
+  let nan := if ty == .f32 then "f0x7fc00000" else "f0x7ff8000000000000"
+  s!"  %raw{i} = {rhs}\n  %nan{i} = fcmp uno {t} %raw{i}, %raw{i}\n" ++
+  s!"  %v{i} = select i1 %nan{i}, {t} {nan}, {t} %raw{i}\n"
+
+private def instruction (i : Nat) : Calculation → String
+  | .binary op a b =>
+    let rhs := s!"{op.mnemonic} i64 {operand .i64 a}, {operand .i64 b}"
+    match op with
     | .eq | .ult =>
-      text := text ++ s!"  %cmp{i} = {rhs}\n  %v{i} = zext i1 %cmp{i} to i64\n"
-    | _ => text := text ++ s!"  %v{i} = {rhs}\n"
-  return text ++ s!"  ret i64 {operand w.result}\n" ++ "}\n\n"
+      s!"  %cmp{i} = {rhs}\n  %v{i} = zext i1 %cmp{i} to i64\n"
+    | _ => s!"  %v{i} = {rhs}\n"
+  | .fp op ty a b =>
+    fpResult i ty s!"{op.mnemonic} {scalar ty} {operand ty a}, {operand ty b}"
+  | .cast src dst a =>
+    if src == .i64 then
+      s!"  %v{i} = uitofp i64 {operand src a} to {scalar dst}\n"
+    else
+      let op := if src == .f32 then "fpext" else "fptrunc"
+      fpResult i dst s!"{op} {scalar src} {operand src a} to {scalar dst}"
+
+/-- A worker still takes and returns one word. Arithmetic runs at its
+    declared precision. No fast-math, reassociation or contraction flags. -/
+private def kernel (id : Nat) (w : Worker) : String := Id.run do
+  let param := if w.input == .i64 then "%v0" else "%arg"
+  let mut text := s!"define internal i64 @worker{id}(i64 {param}) " ++ "{\n"
+  text := text ++ match w.input with
+    | .i64 => ""
+    | .f32 => "  %lo = trunc i64 %arg to i32\n  %v0 = bitcast i32 %lo to float\n"
+    | .f64 => "  %v0 = bitcast i64 %arg to double\n"
+  for step in w.body, i in [1:w.body.size+1] do
+    text := text ++ instruction i step
+  let result := operand w.output w.result
+  let exit := match w.output with
+    | .i64 => s!"  ret i64 {result}\n"
+    | .f32 => s!"  %bits = bitcast float {result} to i32\n" ++
+        "  %word = zext i32 %bits to i64\n  ret i64 %word\n"
+    | .f64 => s!"  %word = bitcast double {result} to i64\n  ret i64 %word\n"
+  return text ++ exit ++ "}\n\n"
+
+/-- All floating reductions on a rank share one table. A stage begins
+    with its local pair count, including zero for an idle rank. -/
+private def pairTable (rounds : Array (Array Protocol.Pair)) : String := Id.run do
+  let mut words := #[]
+  for stage in rounds do
+    words := words.push s!"i64 {stage.size}"
+    for pair in stage do
+      words := words.push s!"i64 {pair.left}" |>.push s!"i64 {pair.right}"
+        |>.push s!"i64 {pair.leftRank}" |>.push s!"i64 {pair.rightRank}"
+  let data := String.intercalate ", " words.toList
+  return s!"@pairs = private constant [{words.size} x i64] [{data}]\n"
 
 private def table (site : Nat) (rows : List Protocol.Channel) : String :=
   let slot := fun r : Option Nat => r.elim "-1" toString
@@ -47,6 +97,7 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
   let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n"
   let mut body := "define void @llvos_entry(ptr %ctx, ptr %spawn, ptr %wait, " ++
     "ptr %exchange, ptr %reduce, ptr %print, ptr %release, ptr %memory, ptr %fieldAdd) {\n"
+  if !projection.rounds.isEmpty then globals := globals ++ pairTable projection.rounds
   let localCount := projection.pids.length
   let mut needPids := false
   let mut used : List Nat := []
@@ -82,15 +133,24 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
       let ptr := if rows.isEmpty then "null" else s!"@routes{site}"
       if !rows.isEmpty then globals := globals ++ table site rows
       body := body ++ s!"  call void %exchange(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, " ++
-        s!"i64 {dir.code}, ptr {ptr}, i64 {rows.length})\n"
+        s!"i64 {dir.code}, ptr {ptr}, i64 {rows.length}, i64 {(projection.ty src).code})\n"
     | .world (.join site target dest) =>
       body := body ++ s!"  call void %wait(ptr %ctx, i64 {step}, i64 {site}, i64 {target.count m}, " ++
-        s!"i64 {if dest.isSome then 0 else 1})\n"
+        s!"i64 {if dest.isSome then 0 else 1}, i64 {(projection.ty site).code})\n"
     | .fieldAdd site a b =>
-      body := body ++ s!"  call void %fieldAdd(ptr %ctx, i64 {step}, i64 {site}, i64 {a}, i64 {b})\n"
+      body := body ++ s!"  call void %fieldAdd(ptr %ctx, i64 {step}, i64 {site}, i64 {a}, i64 {b}, i64 0, i64 0)\n"
+    | .fpField site a b ty op =>
+      body := body ++ s!"  call void %fieldAdd(ptr %ctx, i64 {step}, i64 {site}, i64 {a}, i64 {b}, " ++
+        s!"i64 {ty.code}, i64 {op.code})\n"
     | .world (.sum site src root) =>
-      body := body ++ s!"  call void %reduce(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, i64 {root})\n"
-    | .print site => body := body ++ s!"  call void %print(ptr %ctx, i64 {site})\n"
+      body := body ++ s!"  call void %reduce(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, " ++
+        s!"i64 {root}, i64 0, ptr null, i64 0)\n"
+    | .fpReduce site src ty =>
+      let ptr := if projection.rounds.isEmpty then "null" else "@pairs"
+      body := body ++ s!"  call void %reduce(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, " ++
+        s!"i64 {projection.root}, i64 {ty.code}, ptr {ptr}, i64 {projection.rounds.size})\n"
+    | .print site =>
+      body := body ++ s!"  call void %print(ptr %ctx, i64 {site}, i64 {(projection.ty site).code})\n"
     | .release site => body := body ++ s!"  call void %release(ptr %ctx, i64 {site})\n"
     | .memory action =>
       let cmd := commands[command]!

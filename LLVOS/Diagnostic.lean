@@ -12,7 +12,7 @@ inductive DiagnosticCode where
   | syntaxError | invalidIdentifier | invalidNumber | duplicateName | unknownWorker
   | unknownInstruction | malformedInstruction | invalidArgument | invalidTarget
   | invalidReference | consumedName | unknownTicket | alreadyWaited
-  | targetMismatch | windowRight | windowMode | invalidRange
+  | typeMismatch | targetMismatch | windowRight | windowMode | invalidRange
   | loanConflict | uncommittedEpoch | resourceState
   | unjoinedOperation | unclosedWindow | unreleasedAllocation
   | inputError | usageError
@@ -32,6 +32,7 @@ def DiagnosticCode.key : DiagnosticCode → String
   | .consumedName => "consumed-name"
   | .unknownTicket => "unknown-ticket"
   | .alreadyWaited => "already-waited"
+  | .typeMismatch => "type-mismatch"
   | .targetMismatch => "target-mismatch"
   | .windowRight => "window-right"
   | .windowMode => "window-mode"

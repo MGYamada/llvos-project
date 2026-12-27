@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.Memory
+public import LLVOS.Floating
 public import Lean.Data.Json.Parser
 public import Lean.Data.Json.Printer
 public import Lean.Data.Json.FromToJson.Basic
@@ -101,26 +102,67 @@ inductive Operand where
   | lit (value : UInt64)
   deriving DecidableEq, Repr, FromJson, ToJson
 
-structure Calculation where
-  op : Binary
-  lhs : Operand
-  rhs : Operand
-  deriving DecidableEq, Repr, FromJson, ToJson
+inductive Calculation where
+  | binary (op : Binary) (lhs rhs : Operand)
+  | fp (op : FPOp) (ty : ScalarType) (lhs rhs : Operand)
+  | cast (src dst : ScalarType) (arg : Operand)
+  deriving DecidableEq, Repr
+
+/-- Keep the original object shape for integer instructions. The checker
+    compares archived images byte for byte, including worker bodies. -/
+instance : ToJson Calculation where
+  toJson
+    | .binary op a b => Json.mkObj [("op", toJson op), ("lhs", toJson a), ("rhs", toJson b)]
+    | .fp op t a b => Json.mkObj [("fp", toJson op), ("ty", toJson t),
+        ("lhs", toJson a), ("rhs", toJson b)]
+    | .cast s t arg => Json.mkObj [("src", toJson s), ("dst", toJson t), ("arg", toJson arg)]
+
+instance : FromJson Calculation where
+  fromJson? j := do
+    let fields ← j.getObj?
+    match fields.contains "op", fields.contains "fp", fields.contains "arg" with
+    | true, false, false =>
+      return .binary (← j.getObjValAs? Binary "op")
+        (← j.getObjValAs? Operand "lhs") (← j.getObjValAs? Operand "rhs")
+    | false, true, false =>
+      return .fp (← j.getObjValAs? FPOp "fp") (← j.getObjValAs? ScalarType "ty")
+        (← j.getObjValAs? Operand "lhs") (← j.getObjValAs? Operand "rhs")
+    | false, false, true =>
+      return .cast (← j.getObjValAs? ScalarType "src") (← j.getObjValAs? ScalarType "dst")
+        (← j.getObjValAs? Operand "arg")
+    | _, _, _ => throw "expected exactly one worker instruction"
 
 /-- LLVM shifts by the operand width or more yield poison. Check both
     source and decoded instructions before any worker can execute. -/
 def Calculation.checkShift (step : Calculation) : Except String Unit := do
-  if let .lshr := step.op then
-    let .lit n := step.rhs | throw "lshr requires a literal shift count in 0..63"
+  if let .binary .lshr _ rhs := step then
+    let .lit n := rhs | throw "lshr requires a literal shift count in 0..63"
     if n ≥ 64 then throw s!"lshr shift count {n} is outside 0..63"
 
 structure Worker where
   body : Array Calculation
   result : Operand
-  deriving DecidableEq, Repr, FromJson, ToJson
+  input : ScalarType
+  output : ScalarType
+  deriving DecidableEq, Repr
 
-def Worker.identity : Worker := ⟨#[], .reg 0⟩
-def Worker.square : Worker := ⟨#[⟨.mul, .reg 0, .reg 0⟩], .reg 1⟩
+instance : ToJson Worker where
+  toJson w :=
+    let fields := [("body", toJson w.body), ("result", toJson w.result)]
+    if w.input == .i64 && w.output == .i64 then Json.mkObj fields
+    else Json.mkObj (("input", toJson w.input) :: ("output", toJson w.output) :: fields)
+
+instance : FromJson Worker where
+  fromJson? j := do
+    let fields ← j.getObj?
+    let body ← j.getObjValAs? (Array Calculation) "body"
+    let result ← j.getObjValAs? Operand "result"
+    if !fields.contains "input" && !fields.contains "output" then
+      return ⟨body, result, .i64, .i64⟩
+    return ⟨body, result, ← j.getObjValAs? ScalarType "input", ← j.getObjValAs? ScalarType "output"⟩
+
+def Worker.identity : Worker := ⟨#[], .reg 0, .i64, .i64⟩
+def Worker.square : Worker := ⟨#[.binary .mul (.reg 0) (.reg 0)], .reg 1, .i64, .i64⟩
 
 inductive Arg where
   | rank | size | pid | nodes | lit (value : UInt64) | field (id : Nat)
@@ -193,6 +235,8 @@ inductive Op where
   | exchange (ticket src : Nat) (dir : Direction)
   | wait (ticket : Nat) (target : Target) (dest : Option Nat)
   | fieldAdd (dest left right : Nat)
+  | fpField (dest left right : Nat) (ty : ScalarType) (op : FieldOp)
+  | fpReduce (dest src : Nat) (ty : ScalarType)
   | reduce (dest src : Nat)
   | print (field : Nat)
   | release (field : Nat)

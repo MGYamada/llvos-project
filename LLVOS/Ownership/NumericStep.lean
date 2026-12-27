@@ -289,12 +289,12 @@ theorem Sound.transition (h : Sound env m) {o : Op} (ok : Check.step p env o = .
     obtain ⟨_, read, ok⟩ := bind_ok.mp ok
     exact ⟨(h.access read).1.passive ok rfl rfl, trivial,
       (sites_passive ok rfl).trans (h.access read).2⟩
-  | fieldAdd =>
+  | fieldAdd | fpField =>
     obtain ⟨_, _, ok⟩ := bind_ok.mp ok
     obtain ⟨_, _, ok⟩ := bind_ok.mp ok
     split at ok <;> try contradiction
     exact ⟨h.passive ok rfl rfl, trivial, sites_passive ok rfl⟩
-  | reduce =>
+  | reduce | fpReduce =>
     obtain ⟨_, _, ok⟩ := bind_ok.mp ok
     split at ok <;> try contradiction
     exact ⟨h.passive ok rfl rfl, trivial, sites_passive ok rfl⟩

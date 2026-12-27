@@ -1,6 +1,6 @@
 module
 
-public import LLVOS.Protocol.Reduction
+public import LLVOS.Protocol.FPReduction
 
 public section
 
@@ -90,6 +90,53 @@ theorem CheckedTrace.fieldAdd (run : CheckedTrace p actual) {step dest left righ
   | world c => cases c <;> cases he
   | _ => cases he
 
+/-- Every PID-wise floating-point operation is accounted for using both
+    observed publications and the logical operands at that same PID. -/
+theorem CheckedTrace.fpField (run : CheckedTrace p actual)
+    {step dest left right : Nat} {ty : ScalarType} {op : FieldOp}
+    (src : p.program.ops[step]? = some (.fpField dest left right ty op)) :
+    fpMapped run.plan run.inputs actual dest left right ty op ∧
+    ∀ r, entries (actual r) "published" dest = (fiber run.plan r).map fun pid =>
+      (pid, op.eval ty (valueAt run.inputs left pid) (valueAt run.inputs right pid)) := by
+  obtain ⟨x, hx, he⟩ := run.atStep src
+  cases x with
+  | fpField =>
+    cases he
+    have hs := List.mem_of_getElem? hx
+    exact ⟨run.accounted.steps _ hs, run.accounted.fp_field hs⟩
+  | world c => cases c <;> cases he
+  | _ => cases he
+
+/-- Source publication, term coverage, ordered intermediate additions and
+    the unique root all refer to the same checked instruction. -/
+theorem CheckedTrace.fpReduce (run : CheckedTrace p actual)
+    {step dest src : Nat} {ty : ScalarType}
+    (op : p.program.ops[step]? = some (.fpReduce dest src ty)) :
+    FPReduction run.plan run.inputs actual dest src ty := by
+  obtain ⟨x, hx, he⟩ := run.atStep op
+  cases x with
+  | fpReduce =>
+    cases he
+    exact run.accounted.fp_reduction (List.mem_of_getElem? hx)
+  | world c => cases c <;> cases he
+  | _ => cases he
+
+/-- Identical observed leaves in PID order give bit-identical answers
+    even when the program images, placements or world sizes differ. -/
+theorem CheckedTrace.fpReduce_eq {q : CheckedProgram} {m : Nat} {other : Fin m → Trace}
+    (a : CheckedTrace p actual) (b : CheckedTrace q other)
+    {i j dest src dest' src' : Nat} {ty : ScalarType}
+    (op : p.program.ops[i]? = some (.fpReduce dest src ty))
+    (op' : q.program.ops[j]? = some (.fpReduce dest' src' ty))
+    (same : fpObserved actual src = fpObserved other src') :
+    (located actual "root" dest).map Prod.snd = (located other "root" dest').map Prod.snd := by
+  obtain ⟨_, _, _, lhs, left, _⟩ := (a.fpReduce op).root
+  obtain ⟨_, _, _, rhs, right, _⟩ := (b.fpReduce op').root
+  rw [same, rhs] at lhs
+  cases lhs
+  rw [left, right]
+  rfl
+
 /-- Every PID contributes once at the checked input site. Only the rank
     owning logical zero publishes the modular sum of the logical field. -/
 theorem CheckedTrace.reduce (run : CheckedTrace p actual) {step dest src : Nat}
@@ -157,10 +204,10 @@ def verifyDirectory (p : CheckedProgram) (n : Nat) (directory : System.FilePath)
     for e in t do
       match e.kind with
       | "copy" => copies := copies + 1
-      | "received" => messages := messages + 1
+      | "received" | "fp-received" => messages := messages + 1
       | "join" => joins := joins + 1
       | "reduce" => reductions := reductions + 1
-      | "term" => terms := terms + 1
+      | "term" | "fp-term" => terms := terms + 1
       | _ => pure ()
   return s!"verified {n} ranks, {total} events, {copies} local copies, {messages} messages, " ++
     s!"{joins} joins, {reductions} MPI_Reduce calls, {terms} terms"

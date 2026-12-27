@@ -36,11 +36,12 @@ window over the right slice here would require `wait %b`.
 One instruction or brace-delimited definition header per line. A semicolon
 starts a comment. Identifiers use a leading `@` for definitions and `%` for
 values, then a letter or underscore, followed by letters, digits, underscores
-or dots. Identifiers are case-sensitive. Numeric operands are unsigned decimal
-integers. Source numbers, CLI counts and ranks, placement entries, byte limits
+or dots. Identifiers are case-sensitive. Integer operands are unsigned decimal
+integers. Integer literals, CLI counts and ranks, placement entries, byte limits
 and decimal trace fields use only ASCII digits `0` through `9`. Leading zeros
 are allowed. Signs, spaces within a number and separators such as `_` are
-invalid. Values of type i64 wrap modulo 2^64. The program is a global,
+invalid. Values of type `i64` wrap modulo 2^64. Floating-point operands use
+[decimal or bit literals](#floating-point-values). The program is a global,
 straight-line sequence. No jumps or per-rank control flow are accepted.
 
 The optional system declaration comes first. Its name labels the single
@@ -63,7 +64,9 @@ and valid indices start at zero. Rank-dependent bounds are checked at launch.
 
 Each `(rank, PID)` produces an ordered list of `(site, result)` pairs.
 `print` and a `wait` without a destination both append records. Printing
-the same field twice produces two records. Output from different streams
+the same field twice produces two records. An integer result is unsigned
+decimal. A floating result is a fixed-width bit literal such as
+`result=f0x3dcccccd`. Output from different streams
 can interleave freely. The [native tests](../tests/native.py) compare these
 streams against sequential interpretation, including on the two VM guests.
 This check observes stdout separately from protocol replay, which also
@@ -142,7 +145,8 @@ define i64 @seed(i64 %x) {
 }
 ```
 
-Workers accept and return one i64. Each instruction binds a fresh register.
+Workers accept one argument and return one result. Their declared types
+can differ. Each instruction binds a fresh register. On `i64` operands,
 `add`, `sub`, `mul`, `and`, `or` and `xor` take two prior values or literals.
 `eq` and `ult` compare two such operands for equality and unsigned
 less-than, respectively. Both return i64 1 for true and 0 for false.
@@ -156,7 +160,7 @@ literal from 0 through 63. Shifting by 63 extracts the high bit. The
 [Life test](../tests/life.py) combines shifts with comparisons to evolve
 a glider on a periodic grid while keeping every cell at 0 or 1.
 
-The predefined workers are `@identity`, `@square` and `@fill`. The last
+The predefined `i64` workers are `@identity`, `@square` and `@fill`. The last
 returns its argument for use in a bulk write. User identifiers do not enter
 the generated LLVM module. The compiler assigns numeric register names.
 
@@ -195,6 +199,99 @@ count against its placement. Recording the process protocol also performs
 a World membership sum at each spawn wait. Exchange waits always perform
 this sum.
 
+### Floating-point values
+
+Use `f32` for IEEE binary32 and `f64` for binary64. A decimal literal can
+have a sign, decimal point and signed `e` or `E` exponent. Examples include
+`0.1`, `-0.0` and `1.0e-45`. Each decimal rounds directly to its declared
+precision, to nearest with ties to even. A nonzero decimal that would round
+to zero or infinity is an error. To specify exact bits, use `f0x` followed
+by exactly 8 or 16 hexadecimal digits. Both `print` and a destination-free
+`wait` emit this spelling with lowercase digits and leading zeros.
+
+| Value | `f32` | `f64` |
+| --- | --- | --- |
+| `0.1` | `f0x3dcccccd` | `f0x3fb999999999999a` |
+| Negative zero | `f0x80000000` | `f0x8000000000000000` |
+| Smallest positive subnormal | `f0x00000001` | `f0x0000000000000001` |
+| Positive infinity | `f0x7f800000` | `f0x7ff0000000000000` |
+| Canonical quiet NaN | `f0x7fc00000` | `f0x7ff8000000000000` |
+
+The argument of `spawn` must match the worker input type. Its ticket and
+the result of `wait` carry the output type. The built-in coordinates
+`%pid`, `%nodes`, `%rank` and `%size` are always `i64`. Use a worker for
+each explicit conversion. There is no implicit promotion or conversion
+from floating point to integer.
+
+| Worker instruction | Meaning |
+| --- | --- |
+| `%p = uitofp i64 %x to f32` | Convert unsigned `i64` directly to `f32` or, with `to f64`, to `f64`. |
+| `%d = fpext f32 %x to f64` | Widen to binary64. |
+| `%s = fptrunc f64 %x to f32` | Round to binary32. |
+| `%v = fadd f32 %p, 1.0` | Use `fadd`, `fsub`, `fmul` or `fdiv` for two operands of the same floating type. |
+
+All arithmetic and conversions round at the declared precision. Signed
+zeros, signed infinities and gradual underflow are supported. An arithmetic
+or conversion result that is NaN becomes the canonical quiet NaN above.
+Copies, including identity workers and exchanges, preserve all bits of
+the input, even a signaling NaN. Workers and fields store one 64-bit word.
+An `f32` occupies its low 32 bits with the high 32 bits zero.
+
+As in [LLVM's commutativity test](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/llvm/include/llvm/IR/Instruction.h#L807-L812),
+the two operands of a single floating addition or multiplication may be
+swapped. Subtraction and division preserve operand order. Reassociation
+and multiply-add contraction both change rounding points. LLO forbids
+both and emits no [LLVM fast-math flags](https://llvm.org/docs/LangRef.html#fast-math-flags).
+
+### Mixed-precision dot product
+
+[floating.llo](../examples/floating.llo) builds two `f32` fields from the
+logical PID. The following worker and boot instructions multiply at each
+PID and widen the rounded products before summing them.
+
+```llvm
+define f64 @widen(f32 %v) {
+  %d = fpext f32 %v to f64
+  ret f64 %d
+}
+```
+
+```llvm
+%products = field.mul f32 %xs, %ys
+%first = spawn @widen(f32 %products) on all
+%wide = wait %first
+%dot = reduce.add f64 %wide
+print f64 %dot
+```
+
+`field.add` and `field.mul` take two full fields of the same floating type.
+Each creates a fresh field of that type. `iexchange` supports both precisions
+with the same directions, waits and loans as `i64`. Each message carries
+4 bytes for `f32` or 8 for `f64`. The receiving PID determines the position
+in all subsequent operations.
+
+Run `llvos --run-ref examples/floating.llo 3`. Only PID 0 prints the sums.
+
+| Inputs in PID order | Products | Sum | Output |
+| --- | --- | --- | --- |
+| `[1,2,3,4]` and `[2,3,4,5]` | `[2,6,12,20]` | 40 | `f0x4044000000000000` |
+| Same first field, second sent `to next` | `[5,4,9,16]` | 34 | `f0x4041000000000000` |
+
+### Floating-point reduction order
+
+`reduce.add f32` and `reduce.add f64` sum a full field with a fixed
+low-bit-first butterfly. At strides `s = 1, 2, 4, ...`, pair each surviving
+`j = 0, 2s, 4s, ...` with `j XOR s`, which equals `j + s`. Add in the field's
+precision and keep the result at `j`. A missing partner leaves the value
+untouched. Five PIDs give `((x0 + x1) + (x2 + x3)) + x4`. One PID returns
+its input bits unchanged. An empty rank contributes no value.
+
+Only PID 0 receives the result. The [distributed protocol](protocol.md#distributed-floating-point-sums)
+fixes the tree by logical PID, so changing rank count or placement preserves
+the result when the input bits at every PID stay the same. A shift can change
+that order. For example, `[33554432, -33554432, 1]` in `f32` sums to 1.
+Sending it `to next` gives `[1, 33554432, -33554432]`, which sums to 0.
+
 ### Grid neighbors
 
 Use positive literal dimensions with `R*C ≤ 2^31−1` and zero-based
@@ -202,7 +299,7 @@ row-major coordinates. The directive `to neighbors` expands into four
 consecutive exchanges. Names are free to vary. Their positions specify
 **outgoing** directions in the fixed order north, south, west, east.
 Each result reads the node one step in the opposite direction. A missing
-source supplies the i64 value zero. A missing destination sends nothing.
+source supplies integer zero or floating-point `+0`. A missing destination sends nothing.
 Both slots stay in the plan and neither missing endpoint creates an MPI
 request. Waiting in reverse order preserves these associations.
 
@@ -214,8 +311,8 @@ produce 15. With `periodic rows` the north and south shifts each give
 same peer. A periodic axis of length one likewise has two self-copies.
 An open axis of length one has two zero-filled results.
 
-`field.add` reads two completed fields. They may be the same field or
-have outstanding exchange readers. Both remain live after the addition.
+`field.add` and `field.mul` read two completed fields. They may be the same field or
+have outstanding exchange readers. Both remain live after the operation.
 The operation pairs values by logical PID within each rank. It issues no
 MPI calls and creates an empty local result on an idle rank.
 
@@ -243,6 +340,11 @@ communicators are internal. LLO 1 exposes no subgroup collective or
 communicator-relative root.
 
 ## Distributed regions and windows
+
+Regions, Window operations, shards, bulk writes and stencils use `i64`.
+A `launch` worker must take and return `i64`. To compute with a `shard.sum`
+or `window.sum` in floating point, pass its result to a `spawn` worker
+that uses `uitofp`.
 
 LLO uses **element units** for the i64 slice operations below. Lean converts
 them to byte ranges for placement. A count is positive and at most 2^60−1.
@@ -412,8 +514,9 @@ completion and the lifetime of the underlying allocation.
   indices and treats transport qualifiers as abstract requests. Use small
   examples since the reference process holds every element.
 * `llvos --emit-protocol FILE N RANK` prints the [local projection](protocol.md#inspect-a-projection)
-  as JSON, including PID membership, exchange endpoints, collective sites and
-  logical memory commands. Physical memory routes are selected later.
+  as JSON, including PID membership, site types, exchange endpoints,
+  pairwise reduction stages, collective sites and logical memory commands.
+  Physical memory routes are selected later.
 * `llvos --emit-windows FILE N RANK` prints the [window projection](window-protocol.md)
   as JSON. It shows the handles, instruction indices, participants, fragment
   transfers and control obligations for that rank. The offline command

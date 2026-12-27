@@ -101,6 +101,10 @@ theorem Frame.clock (env : t.env = c.env) (next : c.next ≤ t.next) : Frame c t
 
 theorem Frame.refl (c : Context) : Frame c c := .clock rfl (Nat.le_refl _)
 
+/-- Recording the scalar type of the next site leaves all loans and tickets intact. -/
+theorem Frame.withType (c : Context) (ty : ScalarType) : Frame c (c.withType ty) :=
+  .clock rfl (Nat.le_refl _)
+
 theorem unused_ne (missing : c.env.lookup a = none) (old : c.env.lookup k = some b) :
     k ≠ a := by rintro rfl; rw [old] at missing; contradiction
 

@@ -215,15 +215,16 @@ theorem execute_preserves {instr : Instruction}
     obtain ⟨⟨ctx, cmd⟩, wait, ok⟩ := bind_ok.mp ok
     cases ok
     exact wait_preserves wait
-  | spawn job worker arg target =>
+  | spawn job worker arg target ty =>
     simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
     obtain ⟨_, issue, rfl, rfl⟩ := ok
-    exact (Frame.issue (token := .group target) (by simp) issue).preserves trivial
-      (fun _ => rfl) (fun _ _ e => e)
+    exact ((Frame.withType c ty).trans (Frame.issue (token := .group target)
+      (by simp) issue)).preserves trivial (fun _ => rfl) (fun _ _ e => e)
   | exchange job src field dir =>
     simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
-    obtain ⟨_, read, _, issue, rfl, rfl⟩ := ok
-    exact ((Frame.access read).trans (Frame.issue (token := .request src)
+    obtain ⟨u, read, _, issue, rfl, rfl⟩ := ok
+    have start := (Frame.access read).trans (Frame.withType u (u.typeOf field))
+    exact (start.trans (Frame.issue (token := .request src)
       (by simp) issue)).preserves trivial (fun _ => rfl) (fun _ _ e => e)
   | shardSum dst src =>
     simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
@@ -237,6 +238,11 @@ theorem execute_preserves {instr : Instruction}
     simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
     obtain ⟨_, defn, rfl, rfl⟩ := ok
     exact (Frame.field defn).preserves trivial (fun _ => rfl) (fun _ _ e => e)
+  | fpField dst field _ ty _ | fpReduce dst field ty =>
+    simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
+    obtain ⟨_, defn, rfl, rfl⟩ := ok
+    exact ((Frame.withType c ty).trans (Frame.field defn)).preserves trivial
+      (fun _ => rfl) (fun _ _ e => e)
   | print | put | add =>
     cases ok
     exact (Frame.refl _).preserves trivial (fun _ => rfl) (fun _ _ e => e)

@@ -24,10 +24,12 @@ namespace llvos {
 using Word = uint64_t;
 using Worker = Word (*)(Word);
 using Field = std::map<Word, Word>;
+constexpr Word f32 = 1, f64 = 2;
 
 [[noreturn]] void fatal(const char *reason);
 void mpi(int error);
 void require(bool condition, const char *reason);
+int receivedOne(const MPI_Status &status, MPI_Datatype type, int peer, int tag);
 
 struct World {
     int rank = 0;
@@ -64,11 +66,14 @@ public:
 
 // Receive requests precede send requests in each exchange. Preserve their
 // status on the first successful completion, even during a different wait.
+// FP exchanges also keep this state without tracing for wire validation.
 struct ExchangeCapture {
-    struct Slot { Word source, destination; };
-    Word issued, direction;
+    struct Slot { Word source, destination; int peer; };
+    Word issued = 0, direction = 0, type = 0;
     std::vector<Slot> receives;
     std::vector<MPI_Status> statuses;
+    // One stable uint32_t per f32 request, in MPI request order.
+    std::vector<uint32_t> wire32;
 };
 
 struct Pending {
@@ -88,13 +93,13 @@ struct Runtime;
 using Entry = void (*)(
     Runtime *,
     void (*)(Runtime *, Word, Word, Worker, const Word *, Word, Word, Word, Word),
-    void (*)(Runtime *, Word, Word, Word, Word),
-    void (*)(Runtime *, Word, Word, Word, Word, const Word *, Word),
-    void (*)(Runtime *, Word, Word, Word, Word),
-    void (*)(Runtime *, Word),
+    void (*)(Runtime *, Word, Word, Word, Word, Word),
+    void (*)(Runtime *, Word, Word, Word, Word, const Word *, Word, Word),
+    void (*)(Runtime *, Word, Word, Word, Word, Word, const Word *, Word),
+    void (*)(Runtime *, Word, Word),
     void (*)(Runtime *, Word),
     void (*)(Runtime *, Word, const Word *, Word, Worker),
-    void (*)(Runtime *, Word, Word, Word, Word));
+    void (*)(Runtime *, Word, Word, Word, Word, Word, Word));
 
 struct Runtime {
     const World &world;

@@ -8,12 +8,13 @@ rank that owns PID zero?
 ## Capture and check
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and rebuild the program with adapter ABI 5. Use a fresh private directory
+and rebuild the program with adapter ABI 6. Use a fresh private directory
 visible to all ranks. Files contain the checked image and application values.
-The checker also accepts complete version 4 images and version 3 images
-for Flat and ring programs. Every rank and trace kind in one run must
-agree on the image revision, run ID and placement. Grid programs require
-version 4 or later.
+For offline integer replay, the checker accepts complete version 5 images
+and programs expressible in version 4 or, for Flat and ring layouts,
+version 3. Every rank and trace kind in one run must agree on the image
+revision, run ID and placement. Any floating worker signature or operation
+requires version 6, including an identity worker with an empty body.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -125,8 +126,8 @@ destination PID. A peer is a physical rank.
 | `completed` | issue step, request count | All requests for a nonempty remote group completed |
 | `received` | header, peer, tag, count, value, issue step | Actual status, `MPI_Get_count` and received word in request order |
 | `join` | expected, discard, local, total | Membership counts passed to and returned by `MPI_Allreduce` |
-| `published` | PID, value | Actual local field after a wait (including print-and-discard), a pointwise addition or a shard sum (including empty shards) |
-| `term` | input, PID, value, running sum | One local contribution to `reduce.add` |
+| `published` | PID, value | Actual local field after a wait (including print-and-discard), pointwise operation or shard sum (including empty shards) |
+| `term` | input, PID, value, running sum | One local contribution to `reduce.add i64` |
 | `reduce` | input, root, count, partial | Completed `MPI_Reduce` with the local unsigned partial |
 | `root` | PID, value | Published result on the owner of logical PID zero |
 | `memory` | opcode | Position of a memory callback relative to joins and reductions |
@@ -137,9 +138,48 @@ completion. [Progress](../native/Mpi.cpp) retains the first successful
 running when the requests retire. The records expose completion at the
 ticket's wait, without imposing an order on background progress or clocks
 across ranks. A local-only ticket has no MPI completion record. A rank
-with no PIDs still participates in each recorded join and reduction with
-zero. Enabling `LLVOS_PROTOCOL_TRACE` adds the membership all-reduce for
+with no PIDs still participates in each recorded join and integer reduction
+with zero. Enabling `LLVOS_PROTOCOL_TRACE` adds the membership all-reduce for
 spawn joins. With recording off, those joins check local membership only.
+
+### Floating-point records
+
+To inspect a [mixed-precision dot product](llo.md#mixed-precision-dot-product),
+capture the run and inspect one rank's additions.
+
+```sh
+llvos examples/floating.llo -o build/floating
+trace=$(mktemp -d)
+LLVOS_PROTOCOL_TRACE="$trace" mpirun -np 3 ./build/floating
+llvos --check-protocol-trace examples/floating.llo 3 "$trace"
+grep '^fp-add ' "$trace/rank-0.llvproto"
+```
+
+Floating exchanges append a type code to `exchange`, `irecv`, `isend`
+and `received`. The code is 1 for `f32` (one `MPI_UINT32_T`) or 2 for
+`f64` (one `MPI_UINT64_T`). Integer records keep their original form.
+All values in trace records are unsigned decimal encodings of the raw
+bits. A copy preserves NaN payloads. An arithmetic result uses a canonical
+NaN. A 32-bit value must have zero high bits.
+
+Every event below has the step and destination site of its `fpReduce`
+instruction. The packet header is stride, left PID, right PID, peer,
+tag (4), count (1), type and local request slot. Slots start at zero
+in each stage. Receive slots precede send slots.
+
+| Event | Remaining fields | Observation |
+| --- | --- | --- |
+| `fp-term` | input, PID, bits | One local leaf in increasing PID order |
+| `fp-stage` | input, type, stride, receives, sends, local pairs | One row, including empty rows |
+| `fp-irecv` | packet header | Post a receive at the left owner |
+| `fp-isend` | packet header, bits | Send the right subtree's value |
+| `fp-completed` | stride, request count | Successful `MPI_Waitall` on a nonempty stage |
+| `fp-received` | packet header, bits | Completed receive with actual peer, tag and count |
+| `fp-add` | stride, left PID, right PID, left bits, right bits, result bits | Rounded addition at the left owner |
+
+An unpaired subtree carries its existing bits with no `fp-add` event.
+Only the rank owning PID 0 emits `root`. A singleton emits its leaf and
+root without a stage. Exchange tag 0 remains independent of all stages.
 
 ## Lean evidence
 
@@ -163,12 +203,19 @@ The pure `certify` function performs three checks.
    root results independently of event replay. [Delivery](../LLVOS/Protocol/Delivery.lean)
    proves exact active source and destination coverage and the equality of
    every join result to the sum of local counts.
-   [Reduction](../LLVOS/Protocol/Reduction.lean) regroups the PID values
+   [Integer reduction](../LLVOS/Protocol/Reduction.lean) regroups the PID values
    by rank using `CoTangent.i64_regroup` over addition modulo `2^64`.
+   [Floating reduction](../LLVOS/Protocol/FPReduction.lean) orders observed
+   publications by logical PID and checks every addition in the fixed tree.
+   `CheckedTrace.fpReduce` proves coverage and the unique result at PID 0.
+   `FPReduction.packet` connects every remote right operand to a matching
+   send, receive post and completion with the same precision and payload.
+   `CheckedTrace.fpReduce_eq` compares accepted runs with the same ordered
+   input bits and precision, including runs with different rank counts.
 
 The source-level theorems `CheckedTrace.exchange`, `wait` and `reduce`
 take an instruction lookup in the original checked program.
-`CheckedTrace.exchange_reduce` additionally shows that reducing an
+`CheckedTrace.exchange_reduce` additionally shows that reducing an integer
 exchanged field uses a permutation of the active source values padded
 with boundary zeros. Its sum is published once on the owner of PID zero.
 All sources are active for rings and wrapped axes. The [grid tests](../tests/grid.py)
@@ -185,7 +232,9 @@ establish the order in which the program printed its fields. The
 [test-only probe](../tests/protocol_probe.c) into a separate executable.
 It compares World peers, tags, counts, receive request ordinals, status
 and payloads, unsigned sum arguments, roots and results at 1, 2, 3 and
-8 ranks. A [two-rank test](../tests/progress.cpp) exercises both early
+8 ranks. Its 31-PID floating fixture also checks 32- and 64-bit
+transfers, stride order, partial values and completion during a CPU
+wait at 2 and 3 ranks. A [two-rank test](../tests/progress.cpp) exercises both early
 and blocking completion with the runtime's request handling code.
 The [integration suite](../tests/native.py) also folds 257 PIDs onto
 two and three ranks. It waits for a CPU task with three tickets pending

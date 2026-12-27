@@ -144,7 +144,7 @@ def verifyDirectory (p : CheckedProgram) (n : Nat) (directory : System.FilePath)
     let t := run.events r
     total := total + t.size
     acquired := acquired + ((changes t).filterMap takeKey).length
-    requests := requests + t.toList.countP (·.kind == "request")
+    requests := requests + t.toList.countP (fun e => e.kind == "request" || e.kind == "fp-request")
     finalized := finalized + t.toList.countP (·.kind == "finalized")
   let status := if result == .success then "success" else "coordinated rejection"
   return s!"verified {status} on {n} ranks, {total} events, {acquired} resources, " ++

@@ -332,10 +332,34 @@ private def testCheckedProgram : IO Unit := do
   let start := Op.spawn 0 0 .pid .all
   let finish := Op.wait 0 .all (some 0)
   checkBad unchecked "live field"
-  checkBad ⟨.flat, #[⟨#[], .reg 1⟩], #[], none⟩ "worker register"
+  checkBad ⟨.flat, #[⟨#[], .reg 1, .i64, .i64⟩], #[], none⟩ "worker register"
   for count in [Operand.reg 0, .lit 64, .lit 18446744073709551615] do
-    let worker : Worker := ⟨#[⟨.lshr, .reg 0, count⟩], .reg 1⟩
+    let worker : Worker := ⟨#[.binary .lshr (.reg 0) count], .reg 1, .i64, .i64⟩
     checkBad ⟨.flat, #[worker], #[], none⟩ "0..63"
+  -- Raw numeric images and the FFI must enforce the same types as source
+  -- admission, even for unused workers and fields exchanged through tickets.
+  let single : Worker := ⟨#[], .reg 0, .f32, .f32⟩
+  let fp := fun (ops : Array Op) => Program.mk (.ring (.fixed 2)) #[single, .identity] ops none
+  let badWorker := fun (step : Calculation) (reason : String) =>
+    checkBad ⟨.flat, #[⟨#[step], .reg 1, .f32, .f32⟩], #[], none⟩ reason
+  badWorker (.binary .add (.reg 0) (.lit 0)) "type mismatch"
+  badWorker (.fp .mul .i64 (.lit 0) (.lit 1)) "type mismatch"
+  badWorker (.fp .add .f64 (.reg 0) (.lit 0)) "type mismatch"
+  badWorker (.fp .sub .f32 (.reg 0) (.lit 0x100000000)) "nonzero upper bits"
+  badWorker (.cast .f32 .i64 (.reg 0)) "invalid cast"
+  badWorker (.cast .f32 .f32 (.reg 0)) "invalid cast"
+  badWorker (.cast .i64 .f32 (.reg 0)) "type mismatch"
+  checkBad ⟨.flat, #[{ single with output := .f64 }], #[], none⟩ "type mismatch"
+  checkBad ⟨.flat, #[{ single with result := .lit 0x100000000 }], #[], none⟩ "nonzero upper bits"
+  checkBad (fp #[start]) "type mismatch"
+  checkBad (fp #[.spawn 0 0 (.lit 0x100000000) .all]) "nonzero upper bits"
+  let xs := #[Op.spawn 0 0 (.lit 1) .all, finish]
+  for op in [Op.reduce 1 0, .fpReduce 1 0 .f64, .fieldAdd 1 0 0, .fpField 1 0 0 .f64 .mul,
+             .spawn 1 1 (.field 0) .all] do
+    checkBad (fp (xs.push op)) "type mismatch"
+  checkBad (fp (xs ++ #[.exchange 1 0 .next, .wait 1 .all (some 1), .reduce 2 1])) "type mismatch"
+  checkBad (mk #[start, finish, .fpField 1 0 0 .i64 .add]) "type mismatch"
+  checkBad (mk #[start, finish, .fpReduce 1 0 .i64]) "type mismatch"
   checkBad ⟨.ring (.fixed 0), #[], #[], none⟩ "ring size"
   checkBad ⟨.grid 0 1 false false, #[], #[], none⟩ "grid size"
   checkBad ⟨.grid 65536 65536 true true, #[], #[], none⟩ "grid size"
@@ -365,6 +389,13 @@ private def testCheckedProgram : IO Unit := do
   let inputs := #[alloc, .memory (.alloc dst), .memory (.startRead 2 data)]
   let launched := inputs.push (.memory (.stencil 3 dst 0 0))
   let done := launched.push (.memory (.awaitTask 3))
+  checkBad (fp #[alloc, .memory (.launch 1 data 0 none)]) "memory worker must use i64"
+  checkBad (fp launched) "memory worker must use i64"
+  let buffer := { data with region := 1 }
+  let write := xs.push (.memory (.alloc buffer))
+  checkBad (fp (write.push (.memory (.shardFill buffer 0)))) "type mismatch"
+  checkBad (fp (write ++ #[.memory (.borrow 2 { add with view := buffer, right := .accumulate 2 }),
+    .memory (.add 2 .all (.field 0))])) "type mismatch"
   checkBad (mk inputs) "missing stencil launch"
   checkBad (mk (inputs.push (.memory (.stencil 4 dst 0 0)))) "wrong stencil ticket"
   checkBad (mk (inputs.push (.memory (.stencil 3 dst 1 0)))) "invalid stencil"
@@ -401,6 +432,7 @@ private def testCheckedProgram : IO Unit := do
   rejects (CheckedProgram.decode checked.windowImageV2) "unsupported LLVOS image version 2"
   rejects (CheckedProgram.decode checked.imageV3) "unsupported LLVOS image version 3"
   rejects (CheckedProgram.decode checked.imageV4) "unsupported LLVOS image version 4"
+  rejects (CheckedProgram.decode checked.imageV5) "unsupported LLVOS image version 5"
   rejects (CheckedProgram.decode (wireImage good 99)) "unsupported LLVOS image version"
   rejects (CheckedProgram.decode good.encode) "version"
   let shared ← parseFile "examples/shared.llo"
@@ -519,7 +551,7 @@ define llo @boot() {
   let sparse ← IO.ofExcept (Protocol.bind p 6)
   ensure ((sparse.project 5).pids.isEmpty &&
     (sparse.project 0).obligations == (sparse.project 5).obligations) "idle rank obligations"
-  ensure (!sparse.accepts (fun r => if r.val == 5 then ⟨[], []⟩ else sparse.project r))
+  ensure (!sparse.accepts (fun r => if r.val == 5 then { sparse.project r with steps := [] } else sparse.project r))
     "idle participant dropped"
   let stencil ← parseFile "examples/stencil.llo"
   let ringPlan ← IO.ofExcept (Protocol.bind stencil 2)
@@ -873,6 +905,65 @@ define llo @boot() {
   rejects (checkFields plan inputs corrupt) "logical fields"
   IO.println "Pointwise addition, wrapped arithmetic and observed field sums passed"
 
+open Protocol.Native in
+private def testFloating : IO Unit := do
+  let p ← parseFile "examples/floating.llo"
+  ensure ((← IO.ofExcept (CheckedProgram.decode p.encode)).program == p.program) "typed image"
+  ensure ((← IO.ofExcept p.program.siteTypes) ==
+    #[.f32, .f32, .f32, .f32, .f64, .f64, .f32, .f64, .f64]) "ticket and result types"
+  let p ← IO.ofExcept (p.configure (some "2,0,0,2") none none)
+  ensure ((← IO.ofExcept (Reference.run p 3)) ==
+    #[⟨2, 0, 5, 0x4044000000000000, .f64⟩, ⟨2, 0, 8, 0x4041000000000000, .f64⟩])
+    "widened dot products before and after exchange"
+  let plan ← IO.ofExcept (Protocol.bind p 3)
+  let inputs ← IO.ofExcept (Reference.protocolInputs p 3)
+  let streams ← (List.finRange 3).mapM fun r => IO.ofExcept (expected plan inputs r)
+  let actual := fun r : Fin 3 => streams[r.val]?.getD #[]
+  let _ ← IO.ofExcept (certify p actual)
+  ensure ((actual 1).countP (·.kind == "fp-stage") == 4 &&
+    (actual 1).all (fun e => !["fp-add", "fp-term", "root"].contains e.kind)) "idle rank"
+  ensure ((fpAdds (actual 2) 5).map (fun e => (e.stride, e.left, e.right)) == [(1,0,1), (2,0,2)])
+    "PID 0 combines its two subtrees on rank 2"
+  let remove := fun (kind : String) (r : Fin 3) => (actual r).filter (·.kind != kind)
+  for kind in ["fp-stage", "fp-irecv", "fp-isend", "fp-received", "fp-completed"] do
+    rejects (checkAlignment plan (remove kind)) "pairwise reduction"
+  for kind in ["fp-term", "fp-add", "root", "published"] do
+    rejects (checkFields plan inputs (remove kind)) "logical fields"
+  let corrupt := fun (kind : String) (index value : Nat) (r : Fin 3) => (actual r).map fun e =>
+    if e.kind == kind then { e with args := e.args.set! index value } else e
+  rejects (checkAlignment plan (corrupt "fp-received" 8 0)) "between peers"
+  -- Identically corrupted endpoints agree with each other but disagree
+  -- with the right operand in the receiving owner's arithmetic record.
+  let wrong := fun (r : Fin 3) => (actual r).map fun e =>
+    if e.kind == "fp-isend" || e.kind == "fp-received" then
+      { e with args := e.args.set! 8 0 } else e
+  let _ ← IO.ofExcept (checkAlignment plan wrong)
+  rejects (checkFields plan inputs wrong) "logical fields"
+  rejects (checkAlignment plan (corrupt "fp-stage" 1 1)) "stages"
+  rejects (checkAlignment plan (corrupt "received" 7 0x100000000)) "exchange"
+  rejects (checkFields plan inputs (corrupt "fp-add" 5 0)) "logical fields"
+  rejects (compareRun plan inputs (corrupt "fp-add" 2 42)) "right expected"
+  -- The same input order must work without an identity, associativity
+  -- or commutativity, including an unpaired last element in an odd row.
+  for n in [0, 1, 3, 4, 5, 8, 31] do
+    let leaves := (List.range n).map (fun i => [i])
+    ensure (Butterfly.reduce (· ++ ·) leaves.toArray ==
+      (if n == 0 then none else some (List.range n))) s!"leaf order, n={n}"
+  let f := FPOp.add.eval .f32
+  let a := 0x4c000000
+  let b := 0xcc000000
+  let one := 0x3f800000
+  ensure (Butterfly.reduce f #[a, one, b, one] == some 0 &&
+    f (f (f a one) b) one == one && f (f a b) (f one one) == 0x40000000) "rounding order"
+  ensure (Butterfly.reduce f #[a, b, one] == some one &&
+    Butterfly.reduce f #[one, a, b] == some 0) "exchange changes the order of the leaves"
+  ensure (Butterfly.reduce f #[0xffa12345] == some 0xffa12345 &&
+    Butterfly.reduce f #[0xffa12345, 0] == some 0x7fc00000) "copy and arithmetic NaNs"
+  let x := 9007199791611905
+  ensure (castWord .i64 .f32 x == 0x5a000001 &&
+    castWord .f64 .f32 (castWord .i64 .f64 x) == 0x5a000000) "single rounding of uitofp"
+  IO.println "Floating-point bits, ordered butterfly, placement and observed arithmetic passed"
+
 private def testCombinedTrace : IO Unit := do
   let p ← parseFile "examples/mixed.llo"
   let plan ← IO.ofExcept (Protocol.bind p 3)
@@ -905,6 +996,13 @@ private def testLifetime : IO Unit := do
             .give .jit, .take (.group 1) [], .use (.field 2), .drain, .finalize true] do
     ensure (replay [] (field ++ [x])).isNone "invalid release, alias or shutdown"
   let done := field ++ [.give (.request 1 0)]
+  let fp : List Change := [.take .jit [], .take .workers [.jit],
+    .take (.fpBuffers 9 1) [.workers], .take (.fpRequest 9 1 0) [.fpBuffers 9 1]]
+  ensure (replay [] fp).isSome "outstanding butterfly request"
+  for x in [Change.give (.fpBuffers 9 1), .give (.fpRequest 9 2 0), .give (.request 9 0)] do
+    ensure (replay [] (fp ++ [x])).isNone "stage buffers, stride and request identity"
+  ensure (replay [] (fp ++ [.give (.fpRequest 9 1 0), .give (.fpBuffers 9 1)])).isSome
+    "retire requests before reusing stage buffers"
   ensure (replay [] (done ++ [.give (.field 0)])).isNone "Testall does not return the read loan"
   ensure (replay [] (done ++ [.give (.reader 1), .give (.group 1), .drain, .give (.field 0),
     .give .workers, .finalize true, .give .jit]) == some []) "field sweep and finalization"
@@ -1037,6 +1135,7 @@ def main : IO Unit := do
   testNativeTrace
   testNativeProtocol
   testFieldAdd
+  testFloating
   testCombinedTrace
   testLifetime
   testHosts
