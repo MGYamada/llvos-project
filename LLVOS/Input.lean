@@ -51,6 +51,8 @@ def Input.configure (input : Input) (placement limit disabled : Option String) :
   match input with
   | .llvm _ => return input
   | .llo p => return .llo (← p.configure placement limit disabled)
-  | .control p => return .control (← (← p.code.configure placement limit disabled).check)
+  | .control p =>
+    let configured ← (← p.code.configure placement limit disabled).check
+    return .control { configured with source := p.source }
 
 end LLVOS

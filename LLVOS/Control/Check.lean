@@ -260,14 +260,27 @@ def analyze (c : Code) : Except String (Analysis c) := do
       return ⟨idx, types, defs, entries, validated, start, coverage all⟩
   throw "incomplete control-flow admission"
 
+structure SourceSite where
+  line : Nat
+  name : String
+
+/-- Diagnostic information for placement-dependent checks. Only Code
+    goes into an executable or a trace. Decoded graphs have no source map. -/
+structure SourceMap where
+  file : String := ""
+  choices : Array SourceSite := #[]
+  blocks : Array SourceSite := #[]
+  extracts : Array (Array SourceSite) := #[]
+
 structure Checked where
   code : Code
   analysis : Analysis code
   admitted : analyze code = .ok analysis
+  source : SourceMap := {}
 
 def Code.check (c : Code) : Except String Checked :=
   match h : analyze c with
-  | .ok a => .ok ⟨c, a, h⟩
+  | .ok a => .ok ⟨c, a, h, {}⟩
   | .error s => .error s
 
 def Checked.program (p : Checked) := p.code.static p.analysis.cfg

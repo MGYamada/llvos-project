@@ -203,6 +203,15 @@ def compile (s : Mixed.Source) : Except Diagnostics Checked := do
   let code : Code := ⟨s.source.system, s.source.workers.map Prod.snd, syn.choices, syn.graph, blocks, none⟩
   let p ← code.check.mapError (locate syn code)
   Protocol.validate p.code |>.mapError (locate syn code)
-  return p
+  -- Explicit extracts retain their order even when a resource step
+  -- emits several actions. Implicit reads of reduction results have no PID.
+  let source : SourceMap := {
+    choices := s.protocols.toArray.map fun l => ⟨l.number, l.words[1]!⟩
+    blocks := syn.locations.map fun b => ⟨b.term.number, b.name⟩
+    extracts := syn.steps.map fun steps => steps.filterMap fun
+      | (line, .read field (some _)) => some ⟨line, field⟩
+      | _ => none
+  }
+  return { p with source }
 
 end LLVOS.Control.Source

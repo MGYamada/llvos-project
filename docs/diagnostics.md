@@ -83,9 +83,13 @@ straight-line language. Use [`LLVOS.parseInput`](../LLVOS/Input.lean) or
   cross the edge once, even if several outgoing branches mention it.
 * A rank named in a protocol needs a feasible path at source checking
   time. At launch, every feasible path for every actual rank must match
-  the projection. Errors include the offending rank and numeric block or
-  join when applicable. Compare these to `--emit-protocol FILE SIZE RANK`
-  for a valid placement. A rank with no logical PID may still need a
+  the projection. The reference and inspection commands locate an
+  inaccessible PID at the `extract` line and name its block and field.
+  A choice outside the world points to its declaration. Numeric block
+  and join IDs correspond to `--emit-protocol FILE SIZE RANK` for a
+  valid placement. Executable images omit source locations. To locate
+  a preparation error, run `llvos --run-ref FILE SIZE` with the same
+  `LLVOS_PLACEMENT`. A rank with no logical PID may still need a
   receipt to enter a World operation. See [decision.llo](../examples/decision.llo).
 * An instruction-limit diagnostic describes incomplete reference execution.
   The distributed path and its trace cannot be certified from that prefix.

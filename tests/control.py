@@ -348,6 +348,47 @@ done:
     print("Exchange readers, stencil-pair phis, returned loans and window phis passed", flush=True)
 
 
+def launch_locations(c):
+    source = """define llo @boot() {
+entry:
+  %t = spawn @identity(i64 7) on 0
+  %v = wait %t
+  %other = icmp eq i64 %rank, 1
+  br i1 %other, label %peek, label %join
+peek:
+  %x = extract i64 %v on 0
+  br label %join
+join:
+  ret void
+}
+"""
+    image = c.build("read", source)
+    path, _ = image
+    run([c.compiler, "--check", path], env=c.env)
+    run([c.compiler, "--run-ref", path, 1], env=c.env)
+    for option in ("--run-ref", "--emit-protocol", "--emit-windows", "--emit-llvm"):
+        args = [] if option == "--run-ref" else [0]
+        _, err = run([c.compiler, option, path, 2, *args], env=c.env, success=False)
+        check(f"{path}: line 8:" in err and "%peek" in err and "%v" in err
+              and "rank 1 cannot read PID 0 in block 1" in err, err)
+    _, log, _ = c.launch(image, 2, reject="cannot read PID 0")
+    check("llvos --run-ref FILE 2" in log and "LLVOS_PLACEMENT" in log, log)
+    _, _, capture = c.launch(image, 2, LLVOS_PLACEMENT="1,0")
+    # Renaming the source and shifting every line preserves the numeric image.
+    renamed = c.root / "renamed.llo"
+    renamed.write_text("\n\n" + source.replace("peek", "read").replace("%v", "%field"))
+    run([c.compiler, "--check-traces", renamed, 2, capture, "--lifetime"],
+        env=c.settings(LLVOS_PLACEMENT="1,0"))
+    # The first extract is legal. Point to the second, before the terminator.
+    renamed.write_text(source.replace("on 0\n  %v", "on all\n  %v")
+                       .replace("  %x =", "  %first = extract i64 %v on 1\n  %x ="))
+    _, err = run([c.compiler, "--run-ref", renamed, 2], env=c.env, success=False)
+    check("line 9:" in err and "cannot read PID 0" in err, err)
+    choice = ROOT / "examples/decision.llo"
+    _, err = run([c.compiler, "--run-ref", choice, 2], env=c.env, success=False)
+    check(f"{choice}: line 4:" in err and "%choice" in err and "outside MPI world" in err, err)
+
+
 def admission(c):
     source = """define llo @boot() {
 entry:
@@ -574,6 +615,7 @@ def main(launcher, config, assembler, probe):
     with tempfile.TemporaryDirectory(prefix="llvos control ") as d:
         c = Campaign(Path(d), launcher, config)
         entry_blocks(c)
+        launch_locations(c)
         loans(c, assembler)
         switches(c, assembler)
         fields(c)
