@@ -1,0 +1,42 @@
+; The prefix is ordinary LLVM. Both %i and %sum take their old values
+; on the back edge. No orchestration calls appear inside the worker.
+define i64 @triangular(i64 %n) {
+entry:
+  switch i64 %n, label %loop [
+    i64 0, label %zero
+    i64 1, label %one
+  ]
+zero:
+  ret i64 0
+one:
+  ret i64 1
+loop:
+  %i = phi i64 [ %n, %entry ], [ %next, %loop ]
+  %sum = phi i64 [ 0, %entry ], [ %total, %loop ]
+  %total = add i64 %sum, %i
+  %next = sub i64 %i, 1
+  %last = icmp eq i64 %next, 0
+  br i1 %last, label %done, label %loop
+done:
+  ret i64 %total
+}
+
+define i32 @main() {
+  %v = call i64 @triangular(i64 4)
+  %status = trunc i64 %v to i32
+  ret i32 %status
+}
+
+define llo @boot() {
+  %g = spawn @triangular(i64 %pid) on all
+  wait %g
+  %buf = alloc i64 5 across all
+  %task = launch @triangular(i64 %index) write %buf
+  wait %task
+  %view = borrow.window read %buf on 0 via messages
+  %sum = window.sum i64 %view
+  print i64 %sum
+  close %view
+  release %buf
+  ret void
+}

@@ -1,0 +1,126 @@
+module
+
+public import LLVOS.Parser
+
+public section
+
+/-! Dispatch on LLO syntax, independently of the filename. Keep pure LLVM
+    modules intact. In particular no synthesized entry, target triple, data
+    layout, or MPI dependencies belong on that path. -/
+
+namespace LLVOS.Reader
+open System
+
+def linkConfig : IO FilePath := do
+  if let some config ← IO.getEnv "LLVOS_LINK_CONFIG" then return config
+  let bin := (← IO.appPath).parent.getD "."
+  return bin / ".." / ".." / ".." / "build" / "native" / "llvos.link"
+
+/-- Only unquoted tokens can introduce LLO. LLVM strings (including quoted
+    identifiers) can span lines. An escaped quote is written as a hex byte. -/
+private def unquoted (line : String) (inside : Bool) : String × Bool := Id.run do
+  let mut quoted := inside
+  let mut out := ""
+  for c in line.toList do
+    if c == '"' then
+      quoted := !quoted
+      out := out.push '#'
+    else if !quoted then
+      if c == ';' then break
+      out := out.push c
+  return (out, quoted)
+
+def visible (text : String) : String := Id.run do
+  if !text.contains '"' then return text
+  let mut lines := #[]
+  let mut quoted := false
+  for line in text.splitOn "\n" do
+    let (body, inside) := unquoted line quoted
+    quoted := inside
+    lines := lines.push body
+  return String.intercalate "\n" lines.toList
+
+def markers (text : String) : Bool := Id.run do
+  let mut quoted := false
+  for line in text.splitOn "\n" do
+    let (start, inside) := unquoted line quoted
+    quoted := inside
+    match (start.splitToList Char.isWhitespace).filter (· != "") with
+    | "system" :: _ | "protocol" :: _ | "define" :: "llo" :: _ => return true
+    | _ => pure ()
+  return false
+
+structure Tools where
+  bin : FilePath
+  cc : String
+
+private def tools : IO Tools := do
+  let cc := (← IO.getEnv "CC").getD "cc"
+  let override ← IO.getEnv "LLVM_CONFIG"
+  if override.isNone then
+    let config := (← linkConfig).withExtension "llvm"
+    if ← config.pathExists then
+      if let bin :: compiler :: _ := (← IO.FS.readFile config).splitOn "\n" then
+        return ⟨bin, compiler⟩
+  let candidates := override.map (fun x => [x]) |>.getD
+    ["llvm-config-23", "llvm-config", "/opt/homebrew/opt/llvm/bin/llvm-config"]
+  for cmd in candidates do
+    try
+      let result ← IO.Process.output { cmd, args := #["--version", "--bindir"] }
+      if result.exitCode == 0 then
+        if let "23.1.7" :: bin :: _ := result.stdout.splitOn "\n" then
+          return ⟨bin, cc⟩
+    catch _ => pure ()
+  throw <| IO.userError "LLVM 23.1.7 tools missing. Set LLVM_CONFIG to the matching llvm-config"
+
+private def invoke (exe : FilePath) (args : Array String) : IO IO.Process.Output := do
+  unless ← exe.pathExists do
+    throw <| IO.userError s!"missing LLVM tool {exe}. Check LLVM_CONFIG"
+  IO.Process.output { cmd := exe.toString, args }
+
+/-- The assembler verifies SSA, metadata, types and all LLVM instructions.
+    Use a private file so '-' and leading dashes in user paths are literal. -/
+private def assemble (t : Tools) (bytes : ByteArray) (dir : FilePath) (save : Bool) :
+    IO (Except Diagnostic FilePath) := do
+  let input := dir / "input.ll"
+  let bc := dir / "input.bc"
+  IO.FS.writeBinFile input bytes
+  let flags := if save then #["-o", bc.toString] else #["--disable-output"]
+  let r ← invoke (t.bin / "llvm-as") (#[input.toString] ++ flags)
+  if r.exitCode == 0 then return .ok bc
+  let parts := r.stderr.splitOn (input.toString ++ ":")
+  let line := parts[1]?.bind fun s => ((s.splitOn ":").head?).bind decimalNat?
+  let reason := (r.stderr.replace input.toString "<input>").trimAscii.toString
+  return .error { diagnostic .syntaxError reason with line }
+
+def check (bytes : ByteArray) : IO (Except Diagnostic Unit) := do
+  let t ← tools
+  IO.FS.withTempDir fun dir => do
+    return (← assemble t bytes dir false).map (fun _ => ())
+
+/-- Parse mixed modules with the same verifier. Only the canonicalized
+    function bodies used as workers enter the subset importer. -/
+def canonical (text : String) : IO (Except Diagnostic String) := do
+  let t ← tools
+  IO.FS.withTempDir fun dir => do
+    match ← assemble t text.toUTF8 dir true with
+    | .error d => return .error d
+    | .ok bc =>
+      let r ← invoke (t.bin / "llvm-dis") #[bc.toString, "-o", "-"]
+      if r.exitCode != 0 then throw <| IO.userError r.stderr
+      return .ok r.stdout
+
+def link (bytes : ByteArray) (output : String) : IO Unit := do
+  let t ← tools
+  IO.FS.withTempDir fun dir => do
+    let bc ← IO.ofExcept (← assemble t bytes dir true)
+    let obj := dir / "module.o"
+    let r ← invoke (t.bin / "llc") #["-filetype=obj", "-relocation-model=pic",
+      bc.toString, "-o", obj.toString]
+    if r.exitCode != 0 then throw <| IO.userError s!"LLVM code generation failed: {r.stderr}"
+    let result ← IO.Process.output { cmd := t.cc, args := #[obj.toString, "-o", output] }
+    if result.exitCode != 0 then
+      throw <| IO.userError s!"host link failed (check @main, target and dependencies): {result.stderr}"
+    if !result.stderr.isEmpty then IO.eprint result.stderr
+
+end LLVOS.Reader

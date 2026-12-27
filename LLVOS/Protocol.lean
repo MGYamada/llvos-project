@@ -419,7 +419,7 @@ theorem gridPid_injective {rows cols : Nat} {x y : Fin rows × Fin cols}
   · have h := congrArg (· % cols) eq
     simpa [gridPid, Nat.mul_add_mod, Nat.mod_eq_of_lt x.2.isLt, Nat.mod_eq_of_lt y.2.isLt] using h
 
-private def resolve (types : Array ScalarType) (ops : List Op) (n : Nat) (hn : 0 < n)
+def resolve (types : Array ScalarType) (ops : List Op) (n : Nat) (hn : 0 < n)
     (rank : Nat → Fin n) (policy : Launch) :
     (layout : Layout) → Except String (Plan (system n layout) n)
   | .flat => do

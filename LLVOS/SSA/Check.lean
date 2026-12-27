@@ -1,0 +1,136 @@
+module
+
+public import LLVOS.SSA
+
+@[expose] public section
+
+namespace LLVOS.SSA
+
+structure Index where
+  preds : Array (List Nat)
+  /-- Bit i in row j means block i dominates block j. -/
+  dom : Array Nat
+  order : Array Nat
+
+def Index.dominates (idx : Index) (i j : Nat) : Bool := idx.dom[j]!.testBit i
+
+/-- Check the complete edge set before indexing it. Entry has no predecessor,
+    and every admitted block is reachable. Dead LLVM functions may still
+    be present in the input module without becoming distributed workers. -/
+def connected (g : Graph) : Bool :=
+  !g.isEmpty && g.all (fun b => b.exit.targets.all fun j => 0 < j && j < g.size)
+
+def edges (g : Graph) : List (Nat × Nat) :=
+  g.toList.zipIdx.flatMap fun (b, i) => b.exit.targets.map (i, ·)
+
+def addPred (a : Array (List Nat)) (edge : Nat × Nat) :=
+  a.modify edge.2 (edge.1 :: ·)
+
+def predecessors (g : Graph) :=
+  (edges g).foldl addPred (Array.replicate g.size [])
+
+def dominance (g : Graph) (preds : Array (List Nat)) : Except String (Array Nat × Array Nat) := do
+  let mut queue := #[0]
+  let mut seen := (Array.replicate g.size false).set! 0 true
+  for i in [:g.size] do
+    let some here := queue[i]? | throw "unreachable basic block in distributed code"
+    for j in g[here]!.exit.targets do
+      if !seen[j]! then
+        seen := seen.set! j true
+        queue := queue.push j
+  let all := 2^g.size - 1
+  let mut dom := (Array.replicate g.size all).set! 0 1
+  -- The descending intersection stabilizes after paths of length |V|-1.
+  for _ in [:g.size] do
+    let mut changed := false
+    for i in queue do
+      if i == 0 then continue
+      let row := (preds[i]!.foldl (fun d j => d &&& dom[j]!) all) ||| (1 <<< i)
+      if dom[i]! != row then
+        dom := dom.set! i row
+        changed := true
+    if !changed then return (dom, queue)
+  throw "dominance computation failed to converge"
+
+def index (g : Graph) : Except String Index := do
+  unless connected g do throw "missing block or illegal branch to entry"
+  let preds := predecessors g
+  let (dom, order) ← dominance g preds
+  return ⟨preds, dom, order⟩
+
+structure Definition where
+  bits : Nat
+  block : Nat
+  position : Nat
+  deriving Inhabited
+
+abbrev Defs := Array (Option Definition)
+
+def define (defs : Defs) (id bits block position : Nat) : Except String Defs := do
+  unless validWidth bits do throw s!"invalid integer width {bits}"
+  unless defs[id]? matches some none do throw s!"duplicate or invalid register {id}"
+  return defs.set! id (some ⟨bits, block, position⟩)
+
+def infer (g : Graph) (args : Nat) : Except String Defs := do
+  let mut defs : Defs := Array.replicate (registers g args) none
+  for i in [:args] do defs ← define defs i 64 0 0
+  for b in g, i in [:g.size] do
+    for p in b.phis do defs ← define defs p.dst p.bits i 0
+    for (id, e) in b.body, k in [1:b.body.size+1] do defs ← define defs id e.width i k
+  return defs
+
+def available (defs : Defs) (idx : Index) (block pos bits : Nat) : Value → Bool
+  | .lit v => validWidth bits && v ≤ mask bits
+  | .reg i =>
+    match defs[i]?.join with
+    | none => false
+    | some d => d.bits == bits &&
+        (if d.block == block then d.position < pos else idx.dominates d.block block)
+
+def use (defs : Defs) (idx : Index) (block pos bits : Nat) (v : Value) :
+    Except String Unit := do
+  unless available defs idx block pos bits v do
+    throw s!"invalid i{bits} operand {repr v} in block {block} (type or dominance)"
+
+def legal (boot : Bool) : Expr → Bool
+  | .binary op b _ y =>
+    if op == .lshr || op == .ashr || op == .shl then
+      match y with
+      | .lit amount => amount.toNat < b
+      | .reg .. => false
+    else true
+  | .cast op b d _ => if op == .trunc then d < b else b < d
+  | .external _ => boot
+  | _ => true
+
+def phiOK (g : Graph) (idx : Index) (defs : Defs) (i : Nat) (p : Phi) : Bool :=
+  !p.inputs.isEmpty && (p.inputs.toList.map Prod.fst).mergeSort == idx.preds[i]!.mergeSort &&
+    p.inputs.all fun (j, v) =>
+      available defs idx j (g[j]!.body.size + 1) p.bits v &&
+      (p.inputs.find? (·.1 == j)).map Prod.snd == some v
+
+def phisOK (g : Graph) (idx : Index) (defs : Defs) : Bool :=
+  g.toList.zipIdx.all fun (b, i) => b.phis.all (phiOK g idx defs i)
+
+def operands (g : Graph) (idx : Index) (defs : Defs) (boot : Bool) : Except String Unit := do
+  for b in g, i in [:g.size] do
+    for (_, e) in b.body, k in [1:b.body.size+1] do
+      unless legal boot e do throw s!"invalid cast, shift or external operation in block {i}"
+      for (bits, v) in e.uses do use defs idx i k bits v
+    for (bits, v) in b.exit.uses do use defs idx i (b.body.size+1) bits v
+    match b.exit with
+    | .ret v => unless v.isNone == boot do throw s!"invalid return type in block {i}"
+    | .switch bits _ _ cases =>
+      let keys := cases.toList.map Prod.fst
+      unless keys.Nodup && keys.all (· ≤ mask bits) do throw s!"invalid switch cases in block {i}"
+    | _ => pure ()
+
+/-- The same admission is used when decoding a saved graph. -/
+def validate (g : Graph) (boot := false) : Except String Index := do
+  let idx ← index g
+  let defs ← infer g (if boot then 3 else 1)
+  unless phisOK g idx defs do throw "phi inputs must match predecessor edges, types and dominance"
+  operands g idx defs boot
+  return idx
+
+end LLVOS.SSA

@@ -1,0 +1,25 @@
+; Keep one outstanding write on every entry to %loop.
+define llo @boot() {
+entry:
+  %buf = alloc i64 8 across all
+  %first = launch @fill(i64 2) write %buf
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %entry ], [ %next, %body ]
+  %job = phi ticket [ %first, %entry ], [ %again, %body ]
+  %more = icmp ult i64 %i, %size
+  br i1 %more, label %body, label %done
+body:
+  wait %job
+  %again = launch @fill(i64 5) write %buf
+  %next = add i64 %i, 1
+  br label %loop
+done:
+  wait %job
+  %w = borrow.window read %buf on 0
+  %sum = window.sum i64 %w
+  close %w
+  print i64 %sum
+  release %buf
+  ret void
+}

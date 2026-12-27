@@ -92,6 +92,29 @@ struct Pending {
 
 class Memory;
 struct Runtime;
+struct Control {
+    bool active = false;
+    Word next = 0;
+    Word replica = 0;
+    Word argumentSite = UINT64_MAX, argument = 0;
+    std::vector<Word> sites;
+    std::map<Word, Word> rounds;
+    struct Buffer {
+        Word generation;
+        std::vector<Word> cells;
+    };
+    std::map<Word, Buffer> buffers;
+    Word nextLocal = 0;
+    Word lookup(Word slot) const;
+    Word issue(Word slot);
+    Word resolve(Word slot, Word literal);
+    Word scratch(const World &, Word step, Word op, Word slot, Word offset, Word value);
+    void translate(std::vector<Word> &words);
+    Word choose(const World &, Word step, bool decide, Word id, Word value,
+                const Word *members, Word count);
+};
+
+using ControlFn = Word (*)(Runtime *, Word, Word, Word, const Word *, Word);
 using Entry = void (*)(
     Runtime *,
     void (*)(Runtime *, Word, Word, Worker, const Word *, Word, Word, Word, Word),
@@ -102,7 +125,8 @@ using Entry = void (*)(
     void (*)(Runtime *, Word),
     void (*)(Runtime *, Word, const Word *, Word, Worker, RangeWorker),
     void (*)(Runtime *, Word, Word, Word, Word, Word, Word),
-    void (*)(Runtime *, Word, Word, Word, Word, Word, const Word *, Word));
+    void (*)(Runtime *, Word, Word, Word, Word, Word, const Word *, Word),
+    ControlFn);
 
 struct Runtime {
     const World &world;
@@ -110,6 +134,7 @@ struct Runtime {
     std::map<Word, Pending> pending;
     std::map<Word, std::shared_ptr<Field>> fields;
     std::unique_ptr<Memory> memory;
+    Control flow;
     // High-level callbacks without a step argument use the next numeric
     // position. A spawn advances once for the whole local group.
     Word pc = 0;
@@ -117,7 +142,7 @@ struct Runtime {
     explicit Runtime(const World &world);
     ~Runtime();
     void execute(Entry entry);
-    void advance(Word step);
+    void advance(Word &step);
     void progress(Word step, Word site, Pending &group, bool blocking);
     Word complete(std::future<Word> &job, Word step);
     void publish(Word step, Word site, std::shared_ptr<Field> values);

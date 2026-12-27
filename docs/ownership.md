@@ -1,5 +1,39 @@
 # Ownership at every LLO instruction boundary
 
+## Control flow and transfers
+
+The [boot graph](control.md#linear-joins-and-loops) has one entry
+environment per block. A branch transfers ownership on its chosen edge.
+The verifier compares *all* incoming environments before accepting the
+graph, including loop back edges. It never derives a loan invariant by
+unrolling a particular number of iterations.
+
+* [`Names.transport`](../LLVOS/Control/Names.lean) preserves the partition
+  into named owners, backing and compatibility under a checked renaming
+  and its inverse. `Names.Prefix.step` uses the original source verifier.
+  `Prefix.safe` and `Prefix.unique` cover finite prefixes built from those
+  steps and checked edges, including name-only split and merge operations.
+* [`coverage`](../LLVOS/Control/Check.lean) connects every numeric block
+  in the admitted graph to the successful check of that block and all
+  its outgoing transfers. [`Checked.transfer`](../LLVOS/Control/Linear.lean)
+  gives distinct inputs and destinations, the same task state and a
+  permutation of the outstanding loan tickets. `Checked.same_header`
+  relates two incoming edges. `Checked.exit` requires a closed lifecycle,
+  no outstanding slot and no remaining private allocation.
+* [`linear_prefix`](../LLVOS/Control/Linear.lean) applies to every finite
+  sequence accepted by the numeric resource checker. The interpreter
+  produces a checked sequence with fresh dynamic sites on a completed run.
+  `Reference.Run.linear` covers every cut of that sequence and
+  `Reference.Run.returned` establishes an empty region map and no loans.
+  The [rank projection and receipt proofs](control.md#rank-protocols)
+  handle the separate right to execute the next communication.
+
+These are statements about the Lean models and their checks. The native
+implementation is tested by comparing its results with the interpreter
+and [replaying observed operations](control.md#inspection-and-replay).
+
+## Straight-line programs
+
 [`LLVOS.Ownership.compile_ownership`](../LLVOS/Ownership.lean) proves the
 R2 property for the straight-line CPU language. Its only premise is
 `LLVOS.compile text = .ok p`. It returns the parsed source and, for **every**

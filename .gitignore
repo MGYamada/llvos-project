@@ -31,3 +31,6 @@ __pycache__/
 !tests/fixtures/v0.1.0/rank-*.llvtrace
 !tests/fixtures/v0.1.0/rank-*.llvproto
 !tests/fixtures/v0.1.0/rank-*.llvlife
+!tests/fixtures/abi7/rank-*.llvtrace
+!tests/fixtures/abi7/rank-*.llvproto
+!tests/fixtures/abi7/rank-*.llvlife

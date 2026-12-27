@@ -1,0 +1,40 @@
+LLVOS_LIFETIME_TRACE 1 1 0 1798374562227048
+[]
+{"program":{"layout":{"ring":{"count":{"fixed":{"n":2}}}},"ops":[{"memory":{"action":{"alloc":{"view":{"count":8,"first":0,"region":0,"shared":false,"total":8}}}}},{"memory":{"action":{"launch":{"ticket":1,"value":"2","view":{"count":4,"first":0,"region":0,"shared":false,"total":8},"worker":2}}}},{"memory":{"action":{"launch":{"ticket":2,"value":"5","view":{"count":4,"first":4,"region":0,"shared":false,"total":8},"worker":2}}}},{"memory":{"action":{"awaitTask":{"ticket":1}}}},{"memory":{"action":{"borrow":{"id":3,"window":{"right":"read","route":"auto","user":{"one":{"pid":1}},"view":{"count":4,"first":0,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"sum":{"dest":4,"id":3}}}},{"print":{"field":4}},{"memory":{"action":{"close":{"commit":true,"id":3}}}},{"memory":{"action":{"awaitTask":{"ticket":2}}}},{"memory":{"action":{"borrow":{"id":5,"window":{"right":"read","route":"auto","user":{"one":{"pid":1}},"view":{"count":4,"first":2,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"sum":{"dest":6,"id":5}}}},{"memory":{"action":{"close":{"commit":true,"id":5}}}},{"print":{"field":6}},{"memory":{"action":{"borrow":{"id":7,"window":{"right":{"accumulate":{"group":7}},"route":"auto","user":{"one":{"pid":1}},"view":{"count":4,"first":2,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"add":{"contributors":{"one":{"pid":1}},"id":7,"value":{"lit":{"value":"10"}}}}}},{"memory":{"action":{"add":{"contributors":{"one":{"pid":1}},"id":7,"value":{"lit":{"value":"1"}}}}}},{"memory":{"action":{"close":{"commit":true,"id":7}}}},{"memory":{"action":{"borrow":{"id":8,"window":{"right":"read","route":"auto","user":{"one":{"pid":0}},"view":{"count":8,"first":0,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"sum":{"dest":9,"id":8}}}},{"print":{"field":9}},{"memory":{"action":{"close":{"commit":true,"id":8}}}},{"memory":{"action":{"free":{"region":0}}}}],"workers":[{"body":[],"result":{"reg":{"id":0}}},{"body":[{"lhs":{"reg":{"id":0}},"op":"mul","rhs":{"reg":{"id":0}}}],"result":{"reg":{"id":1}}},{"body":[],"result":{"reg":{"id":0}}}]},"version":7}
+init 0 0 5 0 1 1 1
+jit-open 0 0
+ready 0 0 1 1
+workers 0 0 2
+arena 0 0 8 0
+task 1 1 0
+task 2 2 0
+task-wait 3 1
+task-done 3 1 4 4
+window 4 3 0 0 0
+field 5 4 1
+unwindow 7 3
+closed-window 7 3 1
+task-wait 8 2
+task-done 8 2 4 4
+window 9 5 0 0 0
+field 10 6 1
+unwindow 11 5
+closed-window 11 5 1
+window 13 7 0 2 7
+committed 16 7 0 2 2
+unwindow 16 7
+closed-window 16 7 1
+window 17 8 0 0 0
+field 18 9 1
+unwindow 20 8
+closed-window 20 8 1
+arena-free 21 0
+drain 0 0 0 0 0 0 3
+drop 22 4 2
+drop 22 6 2
+drop 22 9 2
+joined 0 0 2 0
+finalize 0 0 1 1 1
+finalized 0 0 1
+jit-free 0 0
+end

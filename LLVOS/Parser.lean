@@ -183,7 +183,7 @@ private def worker (head : Line) (body : List Line) : Except Diagnostic (String 
     throw <| (diagnostic .syntaxError s!"expected 'ret {output} VALUE'").onLine ret.number
   let ty ← ret.check (scalarType ty)
   ret.check (requireType output ty s!"return from {id}" [id])
-  return (id, ⟨code, ← ret.check (operand env output result), input, output⟩)
+  return (id, ⟨code, ← ret.check (operand env output result), input, output, none⟩)
 
 structure Source where
   system : Layout
@@ -203,7 +203,7 @@ private def expand (line : Line) : List Line :=
 
 /-- A stencil owns two linear tickets. Markers containing spaces cannot
     be source tokens. Keep both steps at the original launch or wait line. -/
-private def bootLines (lines : List Line) : List Line := Id.run do
+def bootLines (lines : List Line) : List Line := Id.run do
   let mut jobs : Std.HashSet String := {}
   let mut out := #[]
   for line in lines do

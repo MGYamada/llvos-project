@@ -332,16 +332,26 @@ private def testCheckedProgram : IO Unit := do
   let start := Op.spawn 0 0 .pid .all
   let finish := Op.wait 0 .all (some 0)
   checkBad unchecked "live field"
-  checkBad ⟨.flat, #[⟨#[], .reg 1, .i64, .i64⟩], #[], none⟩ "worker register"
+  checkBad ⟨.flat, #[⟨#[], .reg 1, .i64, .i64, none⟩], #[], none⟩ "worker register"
   for count in [Operand.reg 0, .lit 64, .lit 18446744073709551615] do
-    let worker : Worker := ⟨#[.binary .lshr (.reg 0) count], .reg 1, .i64, .i64⟩
+    let worker : Worker := ⟨#[.binary .lshr (.reg 0) count], .reg 1, .i64, .i64, none⟩
     checkBad ⟨.flat, #[worker], #[], none⟩ "0..63"
+  let graphWorker := fun (graph : SSA.Graph) => {Worker.identity with graph? := some graph}
+  let invalidGraph := fun (graph : SSA.Graph) (reason : String) =>
+    checkBad ⟨.flat, #[graphWorker graph], #[], none⟩ reason
+  invalidGraph #[⟨#[], #[], .jump 1⟩] "missing block"
+  invalidGraph #[⟨#[], #[], .ret none⟩] "return type"
+  invalidGraph #[⟨#[], #[(1, .external 64)], .ret (some (.reg 1))⟩] "external operation"
+  invalidGraph #[⟨#[], #[(1, .cast .trunc 64 8 (.reg 0))], .ret (some (.reg 1))⟩] "type or dominance"
+  invalidGraph #[⟨#[], #[], .jump 1⟩, ⟨#[⟨1, 64, #[]⟩], #[], .ret (some (.reg 1))⟩] "phi inputs"
+  let returning := graphWorker #[⟨#[], #[], .ret (some (.reg 0))⟩]
+  checkBad ⟨.flat, #[{ returning with body := Worker.square.body }], #[], none⟩ "ambiguous worker"
   -- Raw numeric images and the FFI must enforce the same types as source
   -- admission, even for unused workers and fields exchanged through tickets.
-  let single : Worker := ⟨#[], .reg 0, .f32, .f32⟩
+  let single : Worker := ⟨#[], .reg 0, .f32, .f32, none⟩
   let fp := fun (ops : Array Op) => Program.mk (.ring (.fixed 2)) #[single, .identity] ops none
   let badWorker := fun (step : Calculation) (reason : String) =>
-    checkBad ⟨.flat, #[⟨#[step], .reg 1, .f32, .f32⟩], #[], none⟩ reason
+    checkBad ⟨.flat, #[⟨#[step], .reg 1, .f32, .f32, none⟩], #[], none⟩ reason
   badWorker (.binary .add (.reg 0) (.lit 0)) "type mismatch"
   badWorker (.fp .mul .i64 (.lit 0) (.lit 1)) "type mismatch"
   badWorker (.fp .add .f64 (.reg 0) (.lit 0)) "type mismatch"
@@ -442,8 +452,9 @@ private def testCheckedProgram : IO Unit := do
   rejects (CheckedProgram.decode checked.windowImageV2) "unsupported LLVOS image version 2"
   rejects (CheckedProgram.decode checked.imageV3) "unsupported LLVOS image version 3"
   rejects (CheckedProgram.decode checked.imageV4) "unsupported LLVOS image version 4"
-  rejects (CheckedProgram.decode checked.imageV6) "unsupported LLVOS image version 6"
   rejects (CheckedProgram.decode checked.imageV5) "unsupported LLVOS image version 5"
+  rejects (CheckedProgram.decode checked.imageV6) "unsupported LLVOS image version 6"
+  rejects (CheckedProgram.decode checked.imageV7) "unsupported LLVOS image version 7"
   rejects (CheckedProgram.decode (wireImage good 99)) "unsupported LLVOS image version"
   rejects (CheckedProgram.decode good.encode) "version"
   let shared ← parseFile "examples/shared.llo"
@@ -1131,6 +1142,57 @@ private def testHosts : IO Unit := do
     rejects (Host.checkAccess mixed.hosts (access kind 3)) "direct access"
   IO.println "Host identity, kernel separation, shared-domain placement and direct accesses passed"
 
+private def parseControl (text : String) : IO Control.Checked := do
+  let .control p ← IO.ofExcept (← parseInput text) | throw (IO.userError "expected boot graph")
+  let decoded ← IO.ofExcept (Control.Checked.decode p.code.encode)
+  ensure (decoded.code == p.code) "control image round-trip"
+  return decoded
+
+private def testControl : IO Unit := do
+  let p ← parseControl (← IO.FS.readFile "examples/control-loop.llo")
+  rejects (Control.Reference.run p 3 1) "instruction limit"
+  let alter := fun (i : Nat) (f : Control.Block → Control.Block) =>
+    Control.Checked.decode ({ p.code with blocks := p.code.blocks.modify i f }).encode
+  rejects (alter 1 (fun b => {b with edges := #[]})) "inconsistent control edges"
+  rejects (alter 1 (fun b => {b with actions := #[]})) "missing scalar actions"
+  rejects (alter 2 (fun b => {b with edges := b.edges.map fun e =>
+    {e with moves := e.moves ++ e.moves}})) "consumed twice"
+  rejects (alter 2 (fun b => {b with edges := b.edges.map fun e => {e with moves := #[]}}))
+    "invariant"
+  rejects (alter 2 (fun b => {b with actions := b.actions.push (.resource (.print 0))}))
+    "observation"
+  let noBack := p.code.scalar.modify 1 fun b =>
+    { b with phis := b.phis.map fun phi => {phi with inputs := phi.inputs.pop} }
+  rejects (Control.Checked.decode { p.code with scalar := noBack }.encode) "phi inputs"
+  let source ← IO.FS.readFile "examples/jacobi.llo"
+  let split := source.replace "  wait %j"
+    "  %small = icmp eq i64 %size, 1\n  br i1 %small, label %a, label %b\na:\n  wait %j\n  br label %end\nb:\n  wait %j\n  br label %end\nend:"
+  let stencil ← parseControl split
+  for i in [1, 2] do
+    let changed := stencil.code.blocks.modify i fun b =>
+      {b with actions := b.actions.filter fun a => !(a matches .resource (.memory (.finishRead ..)))}
+    rejects (Control.Checked.decode {stencil.code with blocks := changed}.encode) "stencil"
+  let choice ← parseControl (← IO.FS.readFile "examples/choices.llo")
+  let a ← IO.ofExcept (Control.Reference.run choice 4)
+  let b ← IO.ofExcept (Control.Reference.run choice 4 (reverseDelivery := true))
+  ensure (a.events == b.events && a.out == b.out && a.path.program == b.path.program)
+    "receipt order cannot affect continuation"
+  let d : Control.Rights.Notice := ⟨5, 7, 3, 1⟩
+  let receive := fun r => Control.Rights.Receipt.mk d r
+  let resume := Control.Rights.resume d [0, 2]
+  ensure (resume [receive 0] == none && resume [receive 2, receive 0] == some (8, 1))
+    "no early continuation"
+  ensure (resume [receive 0, receive 0] == none && resume [receive 1, receive 2] == none &&
+    resume [⟨{d with generation := 6}, 0⟩, receive 2] == none &&
+    resume [⟨{d with value := 0}, 0⟩, receive 2] == none) "rights use exact delivery identities"
+  let spin : SSA.Graph := #[⟨#[], #[], .jump 1⟩, ⟨#[], #[], .jump 1⟩]
+  discard <| IO.ofExcept (SSA.validate spin)
+  rejects (SSA.run spin 0 3) "instruction limit"
+  let swap : Array SSA.Phi :=
+    #[⟨0, 64, #[(1, .reg 1)]⟩, ⟨1, 64, #[(1, .reg 0)]⟩]
+  ensure ((← IO.ofExcept (SSA.enter swap 1 #[12, 23])) == #[23, 12]) "parallel phi swap"
+  IO.println "Control image, back-edge loans, linear receipts, simultaneous phi and fuel passed"
+
 def main : IO Unit := do
   testSystems
   testMemory
@@ -1139,6 +1201,7 @@ def main : IO Unit := do
   testDiagnostics
   testCoTangent
   testCheckedProgram
+  testControl
   testLaunch
   testGrid
   testProtocol

@@ -1,0 +1,29 @@
+; Run on four ranks. Only ranks 3 and 0 participate in this decision.
+protocol %choice = choice i1 from 3 to [0]
+
+define llo @boot() {
+entry:
+  %tickets = spawn @identity(i64 %rank) on all
+  %values = wait %tickets
+  switch i64 %rank, label %independent [
+    i64 3, label %sender
+    i64 0, label %receiver
+  ]
+sender:
+  %x = extract i64 %values on 3
+  %ok = icmp eq i64 %x, 3
+  %sent = decide i1 %ok, %choice
+  br label %exit
+receiver:
+  %got = receive i1 %choice
+  br i1 %got, label %selected, label %exit
+selected:
+  print i64 %values
+  br label %exit
+independent:
+  print i64 %values
+  br label %exit
+exit:
+  release %values
+  ret void
+}

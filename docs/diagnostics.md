@@ -53,12 +53,41 @@ exchanges. Several entries can share a prerequisite.
 A partial allocation needs a merge before release. An allocation with
 outstanding loans needs those loans returned before release. The list order
 does not prescribe a repair order. A missing brace points to the opening
-definition, and a missing `@boot` points to the end of the input.
+definition. An input with only ordinary LLVM may omit `@boot`.
 
 Without `--json`, success prints `FILE.llo: OK` on stdout. Failure prints
 only the first diagnostic on stderr. Lean callers can use
 [`LLVOS.compileDetailed`](../LLVOS/Verify.lean) to get structured errors.
-`LLVOS.compile` keeps its string error interface. Both use the same verifier.
+`LLVOS.compile` keeps its string error interface. Both handle the original
+straight-line language. Use [`LLVOS.parseInput`](../LLVOS/Input.lean) or
+`LLVOS.parseBytes` for the CLI's LLVM, mixed and control-graph dispatch.
+
+## LLVM and control flow
+
+* Plain LLVM uses the pinned assembler and verifier. A parse error keeps
+  its input line and the LLVM message, with the column when available.
+  Module-wide verifier errors can have a null line. Missing LLVM tools
+  produce `error` with `input-error`. Missing `@main`, unavailable definitions
+  and target code generation errors are diagnosed during host compilation.
+* Mixed modules retain the original line numbers in the LLVM portion.
+  A valid LLVM function that cannot be replayed as a worker is diagnosed
+  at the first `spawn` or `launch` that requests it. Follow any named
+  callee in the message to inspect a transitive operation.
+* A scalar `phi` needs an input of the declared width available on every
+  incoming edge. A linear `phi` must transfer a live name with matching
+  loan conditions. For an invariant mismatch, inspect the named edge,
+  the merge line and the first predecessor's state. A pending ticket can
+  cross the edge once, even if several outgoing branches mention it.
+* A rank named in a protocol needs a feasible path at source checking
+  time. At launch, every feasible path for every actual rank must match
+  the projection. Errors include the offending rank and numeric block or
+  join when applicable. Compare these to `--emit-protocol FILE SIZE RANK`
+  for a valid placement. A rank with no logical PID may still need a
+  receipt to enter a World operation. See [decision.llo](../examples/decision.llo).
+* An instruction-limit diagnostic describes incomplete reference execution.
+  The distributed path and its trace cannot be certified from that prefix.
+  For a replay mismatch, compare the rank, event, dynamic site and decision
+  generation against the [recording guide](control.md#inspection-and-replay).
 
 ## Codes
 

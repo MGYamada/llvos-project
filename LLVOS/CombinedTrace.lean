@@ -113,15 +113,17 @@ theorem Run.reduce_add (run : Run p n) {i step handle dest src : Nat}
   rw [value] at link
   exact ⟨root, zero, by simpa [Target.includes] using link⟩
 
-def readRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO (Run p n) := do
-  let protocol ← Protocol.Native.readRun p n directory
-  let windows ← Window.Native.readRun p n directory (allowLegacy := false)
+def combine (protocol : Protocol.Native.Run p n) (windows : Window.Native.Run p n) : IO (Run p n) := do
   let .isTrue launch := decEq protocol.id windows.id
     | throw (IO.userError "protocol and Window traces belong to different runs")
   let .isTrue domains := decEq protocol.domains windows.domains
     | throw (IO.userError "protocol and Window traces have different domain maps")
   let links ← IO.ofExcept (checkLinks p protocol.events windows.events)
   return ⟨protocol, windows, launch, domains, links.down⟩
+
+def readRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO (Run p n) := do
+  combine (← Protocol.Native.readRun p n directory)
+    (← Window.Native.readRun p n directory (allowLegacy := false))
 
 def verifyDirectory (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO String := do
   let run ← readRun p n directory

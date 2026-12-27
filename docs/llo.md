@@ -1,6 +1,8 @@
 # LLO 1 • implemented CPU fragment
 
-This is the language accepted by the current compiler. The
+This page describes distributed instructions. See [LLVM input and control
+flow](control.md) for standalone modules, worker import, basic blocks,
+linear `phi`, loop invariants and decision protocols. The
 [release plan](v0.1.0.md) and [GPU memory design](distributed-gpu-memory.md)
 describe the wider project.
 
@@ -33,20 +35,24 @@ window over the right slice here would require `wait %b`.
 
 ## Syntax and identity
 
-One instruction or brace-delimited definition header per line. A semicolon
+Use one LLO instruction or brace-delimited definition header per line.
+A semicolon
 starts a comment. Identifiers use a leading `@` for definitions and `%` for
 values, then a letter or underscore, followed by letters, digits, underscores
-or dots. Identifiers are case-sensitive. Integer operands are unsigned decimal
+or dots. Identifiers are case-sensitive. Integer operands of the original
+process and memory instructions are unsigned decimal
 integers. Integer literals, CLI counts and ranks, placement entries, byte limits
 and decimal trace fields use only ASCII digits `0` through `9`. Leading zeros
 are allowed. Signs, spaces within a number and separators such as `_` are
 invalid. Values of type `i64` wrap modulo 2^64. Floating-point operands use
-[decimal or bit literals](#floating-point-values). The program is a global,
-straight-line sequence. No jumps or per-rank control flow are accepted.
+[decimal or bit literals](#floating-point-values). LLVM scalar instructions
+also accept negative integer literals and `i1` booleans. A sequence ending
+with `ret void` is the simplest boot program. A graph can use `br`, `switch`,
+`phi` and multiple returns, including [rank-specific paths](control.md#rank-protocols).
 
-The optional system declaration comes first. Its name labels the single
-logical system. Zero or more worker definitions precede the required
-`define llo @boot() { ... ret void }` block.
+The optional system declaration names the single logical system. Put
+protocol declarations and worker definitions before the distributed entry
+`define llo @boot() {`. Ordinary LLVM modules can omit this entry entirely.
 
 | Declaration | Logical nodes and default placement |
 | --- | --- |
@@ -57,8 +63,9 @@ logical system. Zero or more worker definitions precede the required
 | `system @s = grid R C periodic rows` | Wrap the row coordinate for north/south. Use `periodic cols` for west/east or `periodic both` for a torus. |
 
 A PID is a logical process ID. A site is a compiler-allocated operation ID.
-The output format is `rank=R pid=P site=S result=V`. Sites are stable across
-placements of the same program. Process counts, ranks and PIDs fit the
+The output format is `rank=R pid=P site=S result=V`. The same sequence of
+issued operations gets the same sites across placements. A graph allocates
+fresh dynamic sites in execution order on every visit. Process counts, ranks and PIDs fit the
 positive-size MPI C world model. Concretely, counts are at most 2^31−1
 and valid indices start at zero. Rank-dependent bounds are checked at launch.
 
@@ -100,8 +107,10 @@ files can be checked with `--rejected`.
   64-bit decimal bound applies to every domain. It is optional and can
   be combined with the independent rank-local `LLVOS_ARENA_LIMIT_BYTES`.
   Count each owned shard once, whether private or shared. With a host
-  limit, all members rendezvous after each arena release before they
-  reuse capacity. A 17-word region consumes 136 bytes even when its
+  limit, all members rendezvous after each distributed arena release before they
+  reuse capacity. [Rank-private storage](control.md#memory-budgets) has
+  separate accounting and its release never performs MPI calls.
+  A 17-word region consumes 136 bytes even when its
   ranks own 80 and 56 bytes. Two such regions need 272 bytes while both
   live and only 136 when one is released before the next allocation.
 * `LLVOS_WINDOW_DISABLE=rma,shared` removes named remote Window transports
@@ -164,7 +173,9 @@ a glider on a periodic grid while keeping every cell at 0 or 1.
 
 The predefined `i64` workers are `@identity`, `@square` and `@fill`. The last
 returns its argument for use in a bulk write. User identifiers do not enter
-the generated LLVM module. The compiler assigns numeric register names.
+the generated distributed LLVM module. The compiler assigns numeric register
+names. [Imported workers](control.md#llvm-workers) may also use basic blocks
+and narrower integer operations. LLVM `icmp` yields an `i1`.
 
 | Form | Effect |
 | --- | --- |
@@ -181,6 +192,7 @@ the generated LLVM module. The compiler assigns numeric register names.
 | `release %v` | Retire a field that has no active loans. Owned fields also expire at return. |
 
 ARG can be a literal, a covering field, `%pid`, `%nodes`, `%rank` or `%size`.
+An `i64` worker can also take a uniform integer computed in the boot graph.
 The last two refer to physical MPI coordinates. Worker arguments are copied
 by value. Names are single-assignment even after release. Exchange requires
 a full field and a direction supported by its layout. `next` and `prev`

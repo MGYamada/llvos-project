@@ -1,0 +1,23 @@
+LLVOS_PROTOCOL_TRACE 1 1 0 1798374562227048
+[]
+{"program":{"layout":{"ring":{"count":{"fixed":{"n":2}}}},"ops":[{"memory":{"action":{"alloc":{"view":{"count":8,"first":0,"region":0,"shared":false,"total":8}}}}},{"memory":{"action":{"launch":{"ticket":1,"value":"2","view":{"count":4,"first":0,"region":0,"shared":false,"total":8},"worker":2}}}},{"memory":{"action":{"launch":{"ticket":2,"value":"5","view":{"count":4,"first":4,"region":0,"shared":false,"total":8},"worker":2}}}},{"memory":{"action":{"awaitTask":{"ticket":1}}}},{"memory":{"action":{"borrow":{"id":3,"window":{"right":"read","route":"auto","user":{"one":{"pid":1}},"view":{"count":4,"first":0,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"sum":{"dest":4,"id":3}}}},{"print":{"field":4}},{"memory":{"action":{"close":{"commit":true,"id":3}}}},{"memory":{"action":{"awaitTask":{"ticket":2}}}},{"memory":{"action":{"borrow":{"id":5,"window":{"right":"read","route":"auto","user":{"one":{"pid":1}},"view":{"count":4,"first":2,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"sum":{"dest":6,"id":5}}}},{"memory":{"action":{"close":{"commit":true,"id":5}}}},{"print":{"field":6}},{"memory":{"action":{"borrow":{"id":7,"window":{"right":{"accumulate":{"group":7}},"route":"auto","user":{"one":{"pid":1}},"view":{"count":4,"first":2,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"add":{"contributors":{"one":{"pid":1}},"id":7,"value":{"lit":{"value":"10"}}}}}},{"memory":{"action":{"add":{"contributors":{"one":{"pid":1}},"id":7,"value":{"lit":{"value":"1"}}}}}},{"memory":{"action":{"close":{"commit":true,"id":7}}}},{"memory":{"action":{"borrow":{"id":8,"window":{"right":"read","route":"auto","user":{"one":{"pid":0}},"view":{"count":8,"first":0,"region":0,"shared":false,"total":8}}}}}},{"memory":{"action":{"sum":{"dest":9,"id":8}}}},{"print":{"field":9}},{"memory":{"action":{"close":{"commit":true,"id":8}}}},{"memory":{"action":{"free":{"region":0}}}}],"workers":[{"body":[],"result":{"reg":{"id":0}}},{"body":[{"lhs":{"reg":{"id":0}},"op":"mul","rhs":{"reg":{"id":0}}}],"result":{"reg":{"id":1}}},{"body":[],"result":{"reg":{"id":0}}}]},"version":7}
+memory 0 0 0
+memory 1 1 1
+memory 2 2 1
+memory 3 1 2
+memory 4 3 3
+memory 5 3 4
+memory 7 3 7
+memory 8 2 2
+memory 9 5 3
+memory 10 5 4
+memory 11 5 7
+memory 13 7 3
+memory 14 7 6
+memory 15 7 6
+memory 16 7 7
+memory 17 8 3
+memory 18 8 4
+memory 20 8 7
+memory 21 0 8
+end

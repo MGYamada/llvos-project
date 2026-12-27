@@ -76,8 +76,8 @@ def pulse(c, periodic):
             sources = {p: p.read_text() for p in capture.glob("rank-0.llv*")}
             for version in (5, 4):
                 for trace, text in sources.items():
-                    check('"version":7}' in text, text)
-                    trace.write_text(text.replace('"version":7}', '"version":%d}' % version))
+                    check('"version":8}' in text, text)
+                    trace.write_text(text.replace('"version":8}', '"version":%d}' % version))
                 _, err = run([c.compiler, "--check-traces", image[0], n, capture, "--lifetime"],
                              env=c.settings(**options), success=version == 5)
                 if version == 4:

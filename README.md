@@ -8,14 +8,17 @@ at launch.
 
 The [v0.1.1 release notes](docs/v0.1.1-release-notes.md) cover floating-point
 workers, deterministic distributed sums, bulk stencils and source diagnostics.
-The development branch adds [replicated sums](docs/llo.md#floating-point-reduction-order)
-and [floating-point stencils](examples/jacobi-f64.llo). **Rebuild the runtime
-and relink programs** when upgrading to image and adapter ABI 7. The last
-release used ABI 6. Offline replay accepts its captures. Use the exact Git
-revision when comparing test results.
+The development branch adds [LLVM input and runtime control](docs/control.md),
+[replicated sums](docs/llo.md#floating-point-reduction-order) and
+[floating-point stencils](examples/jacobi-f64.llo). **Rebuild the runtime
+and relink distributed programs** for image and adapter ABI 8. Offline
+replay still accepts matching ABI 7 and earlier captures. Use the exact
+Git revision when comparing test results.
 
-LLVOS compiles one `.llo` file into one native executable.
-The launcher reads the world size and rank from MPI, calls the embedded Lean
+Plain LLVM IR can use either `.ll` or `.llo`. LLVOS checks it with LLVM
+23.1.7 and can link a host executable using the module's own `@main`.
+With `define llo @boot()`, LLVOS builds a distributed executable. Its
+launcher reads the world size and rank from MPI, calls the embedded Lean
 specializer and JITs one local module with LLVM ORC. Compute nodes need
 compatible MPI and system libraries, plus LLVM for shared builds.
 They do not need the Lean compiler,
@@ -47,6 +50,8 @@ llvos --check examples/memory.llo
 llvos --run-ref examples/memory.llo 2
 llvos --run-ref examples/floating.llo 3
 llvos --run-ref examples/jacobi-f64.llo 3
+llvos --run-ref examples/feedback.llo 4
+LLVOS_PLACEMENT=3,0,2,3,0 llvos --run-ref examples/decision.llo 4
 llvos --emit-protocol examples/protocol.llo 2 0
 llvos --emit-windows examples/epochs.llo 3 1
 llvos --emit-llvm examples/memory.llo 2 1
@@ -76,10 +81,35 @@ center pulse with four shifts and three pointwise additions per step.
 [jacobi.llo](examples/jacobi.llo) updates a complete array in one worker
 launch, exchanging one word in each direction across each remote boundary.
 
+## Use LLVM input and runtime control
+
+Use the same compiler to verify an LLVM library, link a host entry point
+or reuse an integer worker. The following commands only need the Lake
+build, LLVM 23.1.7 tools and the system C linker driver.
+
+```sh
+export LLVM_CONFIG="$(command -v llvm-config)"
+echo 'define i32 @main() { ret i32 0 }' > hello.ll
+llvos --check hello.ll
+llvos hello.ll -o hello
+./hello
+llvos --run-ref examples/llvm-worker.llo 3
+```
+
+[control.llo](examples/control.llo) chooses which task writes a region and
+uses one `phi ticket` and one `wait` for both alternatives.
+[feedback.llo](examples/feedback.llo) passes a reduction result to the
+next iteration. In [decision.llo](examples/decision.llo), rank 3 decides
+whether to continue. Each receiver explicitly consumes its right with
+`receive`. The compiler supplies the acknowledgements and synchronization.
+[subgroup.llo](examples/subgroup.llo) limits that exchange to two ranks.
+See [the control guide](docs/control.md) for their launch and replay commands.
+
 ## Build the native compiler and runtime
 
 Use CMake 3.24 or later, C++17, LLVM 23.1.7 with
-`llvm-config`, and an implementation of **MPI standard 5.0**. CTest also uses
+`llvm-config`, `llvm-as`, `llvm-dis` and `llc`, and an implementation
+of **MPI standard 5.0**. CTest also uses
 Python 3.9 or later. The reference build uses MPICH 5.0.3. A product version
 such as Open MPI 5.0.11 does not establish support for MPI standard 5.0.
 
@@ -144,7 +174,7 @@ llvos --check-window-trace examples/memory.llo 3 "$trace"
 For [exchange and reduction](docs/protocol-traces.md), capture two
 overlapping exchanges that share tag 0 and wait in reverse order. Lean
 checks all 14 deliveries and both sums, including intermediate values.
-Rebuild existing executables for image and adapter ABI 7.
+Rebuild existing distributed executables for image and adapter ABI 8.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -234,6 +264,12 @@ llvos examples/mixed.llo -o build/mixed
   per live word at every source cut, including erased splits and merges.
   It matches outstanding loan tickets across erasure and carries the
   exclusion rule through [CPU placement](LLVOS/Ownership/Placement.lean).
+* [Control-flow admission](LLVOS/Control/Check.lean) checks every edge
+  against its destination's entry state. [Linear transfers](LLVOS/Control/Linear.lean)
+  preserve outstanding tickets on branches and back edges. [Rank projections](LLVOS/Control/Protocol.lean)
+  account for decisions and [receipt rights](LLVOS/Control/Rights.lean).
+  [Replay](LLVOS/Control/Replay.lean) recomputes the path from logical data
+  and checks it against each rank's recorded events.
 * [FinSystem ports](FinSystem/Port.lean) and [protocol projections](LLVOS/Protocol.lean)
   establish matching peer queues, PID coverage, World operation order and
   recovery of the original instructions. Try [two overlapping exchanges](examples/protocol.llo)
@@ -276,7 +312,7 @@ llvos examples/mixed.llo -o build/mixed
   exercised MPI across virtual hosts. Physical cluster performance and
   hardware fabric behavior remain untested.
   Native code, the FFI, LLVM, MPI, progress and the generated code remain
-  trusted. CUDA execution, arbitrary LLVM input, dynamic process creation
+  trusted. CUDA execution, arbitrary LLVM as distributed workers, dynamic process creation
   and the full [MPI inventory](docs/mpi-5.0-procedures.csv) are outside this
   prototype. Use trusted input and native dependencies only.
 

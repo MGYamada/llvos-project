@@ -1,6 +1,12 @@
 module
 
 public import LLVOS.Specialize
+public import LLVOS.Launcher
+public import LLVOS.Input
+public import LLVOS.Control.Reference
+public import LLVOS.Control.Replay
+public import LLVOS.Control.Linear
+public import LLVOS.SSA.Sound
 public import LLVOS.Reference
 public import LLVOS.Verify
 public import LLVOS.Ownership

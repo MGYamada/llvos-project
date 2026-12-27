@@ -19,6 +19,7 @@ private def Operand.read (env : Array UInt64) : Operand → Except String UInt64
   | .reg i => expect env[i]? s!"unknown worker register {i}"
 
 def Worker.eval (worker : Worker) (x : UInt64) : Except String UInt64 := do
+  if let some graph := worker.graph? then return ← SSA.run graph x
   let mut env := #[x]
   for step in worker.body do
     let result ← match step with
@@ -41,12 +42,12 @@ instance : ToString Output where
 
 namespace Reference
 
-private structure Field where
+structure Field where
   target : Target
   values : Array UInt64
   ty : ScalarType
 
-private abbrev Store := List (Nat × Field)
+abbrev Store := List (Nat × Field)
 
 private def lookup (env : Store) (site : Nat) : Except String Field :=
   expect (env.lookup site) s!"missing field at site {site}"
@@ -68,7 +69,7 @@ private def outputs (n site : Nat) (rank : Nat → Fin n) (f : Field) : Array Ou
     if f.target.includes i then out := out.push ⟨(rank i).val, i, site, f.values[i]!, f.ty⟩
   return out
 
-private structure Heap where
+structure Heap where
   regions : List (Nat × Array UInt64) := []
   windows : List (Nat × (Window × UInt64)) := []
 
@@ -215,83 +216,115 @@ private def predecessor (layout : Layout) (m pid : Nat) (dir : Direction) : Opti
     | .east => guard (pc || j > 0); return i * cols + (j+cols-1) % cols
     | _ => none
 
+/-- One execution state for the linear interpreter and the dynamic
+    orchestration interpreter. Partial heaps stay encapsulated here. -/
+structure Machine where
+  private env : Store := []
+  private heap : Heap := {}
+  out : Array Output := #[]
+  private inputs : WindowInputs := {}
+  private fields : Std.HashMap Nat (Array UInt64) := {}
+
+def Machine.initial : Machine := {}
+
+private def compute (p : Program) {n : Nat} (rank : Nat → Fin n) (capture : Capture)
+    (state : Machine) (i : Nat) (op : Op) : Except String Machine := do
+  let m := p.layout.size n
+  let mut env := state.env
+  let mut heap := state.heap
+  let mut out := state.out
+  let mut inputs := state.inputs
+  let mut fields := state.fields
+  match op with
+  | .spawn site k a t =>
+    let some w := p.workers[k]? | throw s!"unknown worker {k}"
+    let mut values := #[]
+    for pid in [:m] do
+      if t.includes pid then
+        values := values.push (← w.eval (← argument env n m pid rank a))
+      else values := values.push 0
+    env := (site, ⟨t, values, w.output⟩) :: env
+  | .exchange site src dir =>
+    let f ← lookup env src
+    let mut values := #[]
+    for pid in [:m] do
+      let value := (predecessor p.layout m pid dir).elim 0 (fun j => f.values[j]!)
+      values := values.push value
+    env := (site, ⟨.all, values, f.ty⟩) :: env
+  | .wait site _ dest =>
+    let f ← lookup env site
+    if capture == .protocol then fields := fields.insert site f.values
+    env := env.eraseP (·.1 == site)
+    if let some id := dest then env := (id, f) :: env
+    else out := out ++ outputs n site rank f
+  | .fieldAdd site a b =>
+    let left ← lookup env a
+    let right ← lookup env b
+    let values := left.values.zipWith (· + ·) right.values
+    if capture == .protocol then fields := fields.insert site values
+    env := (site, ⟨.all, values, .i64⟩) :: env
+  | .fpField site a b ty op =>
+    let left ← lookup env a
+    let right ← lookup env b
+    let values := left.values.zipWith (op.eval ty) right.values
+    if capture == .protocol then fields := fields.insert site values
+    env := (site, ⟨.all, values, ty⟩) :: env
+  | .broadcast site src =>
+    let f ← lookup env src
+    let values := Array.replicate m f.values[0]!
+    if capture == .protocol then fields := fields.insert site values
+    env := (site, ⟨.all, values, f.ty⟩) :: env
+  | .fpReduce site src ty =>
+    let f ← lookup env src
+    let some sum := Butterfly.reduce (FieldOp.add.eval ty) f.values
+      | throw "empty floating-point reduction"
+    let values := #[sum]
+    if capture == .protocol then fields := fields.insert site values
+    env := (site, ⟨.one 0, values, ty⟩) :: env
+  | .reduce site src =>
+    let f ← lookup env src
+    let value := #[f.values.foldl (· + ·) 0]
+    if capture == .protocol then fields := fields.insert site value
+    env := (site, ⟨.one 0, value, .i64⟩) :: env
+  | .print site => out := out ++ outputs n site rank (← lookup env site)
+  | .release site => env := env.eraseP (·.1 == site)
+  | .memory action =>
+    if capture == .window then inputs ← observe inputs action i n m rank env heap
+    let (h, e) ← heap.execute p n rank env action
+    heap := h
+    env := e
+    if capture == .protocol then
+      if let .shardSum _ dest := action then fields := fields.insert dest (← lookup env dest).values
+    if capture == .window then
+      match action with
+      | .shardFill v _ | .shardSum v _ =>
+        inputs := { inputs with before := inputs.before.insert i (← h.region v.region) }
+      | _ => pure ()
+  return ⟨env, heap, out, inputs, fields⟩
+
+def Machine.step (state : Machine) (p : Program) {n : Nat} (rank : Nat → Fin n)
+    (i : Nat) (op : Op) : Except String Machine :=
+  compute p rank .none state i op
+
+def Machine.read (state : Machine) (site pid : Nat) : Except String UInt64 := do
+  let f ← lookup state.env site
+  unless f.target.includes pid do throw "PID outside field"
+  expect f.values[pid]? "missing control operand"
+
+def Machine.display (state : Machine) {n : Nat} (rank : Nat → Fin n)
+    (here site : Nat) : Except String Machine := do
+  let f ← lookup state.env site
+  let rows := (outputs n site rank f).filter (·.rank == here)
+  return { state with out := state.out ++ rows }
+
 private def interpret (checked : CheckedProgram) (n : Nat) (capture : Capture) :
     Except String (Array Output × WindowInputs × ProtocolInputs) := do
   let p := checked.program
   let rank ← p.checkLaunch n
-  let m := p.layout.size n
-  let mut env : Store := []
-  let mut heap : Heap := {}
-  let mut out := #[]
-  let mut inputs : WindowInputs := {}
-  let mut fields : Std.HashMap Nat (Array UInt64) := {}
+  let mut state : Machine := {}
   for op in p.ops, i in [:p.ops.size] do
-    match op with
-    | .spawn site k a t =>
-      let some w := p.workers[k]? | throw s!"unknown worker {k}"
-      let mut values := #[]
-      for pid in [:m] do
-        if t.includes pid then
-          values := values.push (← w.eval (← argument env n m pid rank a))
-        else values := values.push 0
-      env := (site, ⟨t, values, w.output⟩) :: env
-    | .exchange site src dir =>
-      let f ← lookup env src
-      let mut values := #[]
-      for pid in [:m] do
-        let value := (predecessor p.layout m pid dir).elim 0 (fun j => f.values[j]!)
-        values := values.push value
-      env := (site, ⟨.all, values, f.ty⟩) :: env
-    | .wait site _ dest =>
-      let f ← lookup env site
-      if capture == .protocol then fields := fields.insert site f.values
-      env := env.eraseP (·.1 == site)
-      if let some id := dest then env := (id, f) :: env
-      else out := out ++ outputs n site rank f
-    | .fieldAdd site a b =>
-      let left ← lookup env a
-      let right ← lookup env b
-      let values := left.values.zipWith (· + ·) right.values
-      if capture == .protocol then fields := fields.insert site values
-      env := (site, ⟨.all, values, .i64⟩) :: env
-    | .fpField site a b ty op =>
-      let left ← lookup env a
-      let right ← lookup env b
-      let values := left.values.zipWith (op.eval ty) right.values
-      if capture == .protocol then fields := fields.insert site values
-      env := (site, ⟨.all, values, ty⟩) :: env
-    | .broadcast site src =>
-      let f ← lookup env src
-      let values := Array.replicate m f.values[0]!
-      if capture == .protocol then fields := fields.insert site values
-      env := (site, ⟨.all, values, f.ty⟩) :: env
-    | .fpReduce site src ty =>
-      let f ← lookup env src
-      let some sum := Butterfly.reduce (FieldOp.add.eval ty) f.values
-        | throw "empty floating-point reduction"
-      let values := #[sum]
-      if capture == .protocol then fields := fields.insert site values
-      env := (site, ⟨.one 0, values, ty⟩) :: env
-    | .reduce site src =>
-      let f ← lookup env src
-      let value := #[f.values.foldl (· + ·) 0]
-      if capture == .protocol then fields := fields.insert site value
-      env := (site, ⟨.one 0, value, .i64⟩) :: env
-    | .print site => out := out ++ outputs n site rank (← lookup env site)
-    | .release site => env := env.eraseP (·.1 == site)
-    | .memory action =>
-      if capture == .window then inputs ← observe inputs action i n m rank env heap
-      let (h, e) ← heap.execute p n rank env action
-      heap := h
-      env := e
-      if capture == .protocol then
-        if let .shardSum _ dest := action then fields := fields.insert dest (← lookup env dest).values
-      if capture == .window then
-        match action with
-        | .shardFill v _ | .shardSum v _ =>
-          inputs := { inputs with before := inputs.before.insert i (← h.region v.region) }
-        | _ => pure ()
-  return (out, inputs, ⟨fields⟩)
+    state ← compute p rank capture state i op
+  return (state.out, state.inputs, ⟨state.fields⟩)
 
 /-- Eager evaluation is observable only at wait. Source data is immutable
     and the verifier enforces completion before each use of a result. -/
