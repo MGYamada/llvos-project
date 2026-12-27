@@ -179,15 +179,40 @@ def expected_sends(rank, ranks):
     return calls
 
 
+def floating_ranks(n):
+    # Alternation gives 15 incoming messages per exchange on each rank.
+    # Parity of the PID's set bits puts every tree pair on different ranks
+    # at every stride. Rank 1 is idle and rank 2 owns the root.
+    check(n in (2, 3), n)
+    if n == 2:
+        return [i % 2 for i in range(31)]
+    return [2 if bin(i).count("1") % 2 == 0 else 0 for i in range(31)]
+
+
+def check_floating(capture, n):
+    """Check the same 31-PID protocol on one host or two Linux guests."""
+    ranks = floating_ranks(n)
+    early = 0
+    for rank in range(n):
+        protocol = list(events(capture / f"rank-{rank}.llvproto"))
+        stages = [e[4:6] for e in protocol if e[0] == "fp-stage"]
+        check(stages == [(ty, 1 << i) for ty in (1, 2) for i in range(5)], stages)
+        expected = fp_calls(protocol, events(capture / f"rank-{rank}.llvlife"))
+        actual = (capture / f"rank-{rank}.pmpi").read_text().splitlines()
+        check(actual == expected, (rank, actual, expected))
+        sends = [line for line in actual if line.startswith("isend ")]
+        wanted = expected_sends(rank, ranks)
+        check(sends == wanted, (rank, sends, wanted))
+        early += sum(line.startswith("completed ") and line.endswith(" 0") for line in actual)
+    return early
+
+
 def floating(compiler, launcher, directory, env):
     source, exe = directory / "fp.llo", directory / "fp"
     source.write_text(FP_SOURCE)
     run([compiler, source, "-o", exe], env=env)
-    # Alternation gives 15 incoming messages per exchange on each rank.
-    # Parity of the PID's set bits puts every tree pair on different ranks
-    # at every stride. Rank 1 is idle and rank 2 owns the root.
-    for n, ranks in [(2, [i % 2 for i in range(31)]),
-                     (3, [2 if bin(i).count("1") % 2 == 0 else 0 for i in range(31)])]:
+    for n in (2, 3):
+        ranks = floating_ranks(n)
         capture = directory / f"fp-{n}"
         capture.mkdir()
         job = dict(env, LLVOS_TEST_PROTOCOL="fp", LLVOS_PLACEMENT=",".join(map(str, ranks)),
@@ -197,18 +222,7 @@ def floating(compiler, launcher, directory, env):
         out, _ = run([launcher, "-np", n, exe], cwd=directory, env=job)
         check(rows(out) == rows(reference), (out, reference))
         run([compiler, "--check-traces", source, n, capture, "--lifetime"], env=job)
-        early = 0
-        for rank in range(n):
-            protocol = list(events(capture / f"rank-{rank}.llvproto"))
-            stages = [e[4:6] for e in protocol if e[0] == "fp-stage"]
-            check(stages == [(ty, 1 << i) for ty in (1, 2) for i in range(5)], stages)
-            expected = fp_calls(protocol, events(capture / f"rank-{rank}.llvlife"))
-            actual = (capture / f"rank-{rank}.pmpi").read_text().splitlines()
-            check(actual == expected, (rank, actual, expected))
-            sends = [line for line in actual if line.startswith("isend ")]
-            wanted = expected_sends(rank, ranks)
-            check(sends == wanted, (rank, sends, wanted))
-            early += sum(line.startswith("completed ") and line.endswith(" 0") for line in actual)
+        early = check_floating(capture, n)
         print(f"PMPI matched f32/f64 exchanges and five reduction stages at N={n}, "
               f"{early} early completions", flush=True)
 

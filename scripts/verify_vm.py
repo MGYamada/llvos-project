@@ -85,7 +85,8 @@ def verify(root, name):
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", *inputs]).decode()
     files = compare_archive(setup / "project.tar.gz", {p: Path(p) for p in tracked.split("\0") if p})
     report = json.loads((campaign / "report.json").read_text())
-    require(report["complete"] and report["suite"] == 2, "Missing current VM suite")
+    require(report["complete"] and report.get("suite") == 3 and len(report["jobs"]) == 77,
+            "Expected all 77 jobs from VM suite 3")
     with tarfile.open(setup / "mpi.tar.gz") as bundle:
         for path in ("lib/libmpi.so.12", "bin/hydra_pmi_proxy"):
             require(digest(bundle.extractfile(path).read()) == report[path], f"Wrong {path}")

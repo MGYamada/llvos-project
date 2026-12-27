@@ -124,5 +124,6 @@ a trusted **private** mirror on `main`. Use a dedicated `llvos-vm` runner and
 restrict access to the `vm-qualification` environment. Keep self-hosted
 runners off the public repository, following
 [GitHub's runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
-A successful single-host check or an offline replay of an earlier capture
-cannot qualify a newer candidate for [R6](v0.1.0-release-review.md#r6-qualify-the-release-candidate).
+For [v0.1.1](v0.1.1-release-notes.md#release-checks), require successful
+single-host jobs and a fresh [suite 3 campaign](multihost.md#candidate-campaign)
+on the same revision. Earlier captures remain useful for replay testing.

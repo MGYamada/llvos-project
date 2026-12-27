@@ -324,7 +324,7 @@ and three pointwise additions per step. After four steps the rows are
 
 ### Participation and routes
 
-Flat, rings and rectangular grids are the executable layouts in v0.1.0.
+The executable layouts are flat systems, rings and rectangular grids.
 Each logical edge uses a zero-hop copy or one direct physical hop.
 General quivers, trees, hypercubes and relay execution remain future work.
 The topology grants no memory rights.
