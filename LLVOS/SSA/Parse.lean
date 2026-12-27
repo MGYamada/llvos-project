@@ -20,7 +20,7 @@ def syntaxAt (l : Line) (s : String) := (diagnostic .syntaxError s).onLine l.num
 
 private def brackets (ws : List String) : List String :=
   ws.flatMap fun w =>
-    if w.contains '[' || w.contains ']' then
+    if !w.contains '"' && (w.contains '[' || w.contains ']') then
       (((w.replace "[" " [ ").replace "]" " ] ").splitOn " ").filter (· != "")
     else [w]
 

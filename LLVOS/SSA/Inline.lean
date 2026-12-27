@@ -25,6 +25,17 @@ private structure Function where
   fast : Bool
   blocks : Array Text.Block
 
+/-- Remove only recognized, non-semantic attachments. llvm-dis prints
+    metadata references as !N. Process the suffix from right to left. -/
+private def stripMetadata : List String → Except Diagnostic (List String)
+  | ref :: kind :: "," :: rest => do
+    if kind.startsWith "!" && ref.startsWith "!" && (decimalNat? (ref.drop 1).toString).isSome then
+      unless ["!dbg", "!llvm.loop", "!prof", "!unpredictable", "!annotation"].contains kind do
+        throw <| diagnostic .invalidArgument s!"unsupported instruction metadata {kind}"
+      stripMetadata rest
+    else return (ref :: kind :: "," :: rest).reverse
+  | ws => .ok ws.reverse
+
 private def prepare (m : Module) (name : String) : Except Diagnostic Function := do
   let some defn := m.defs[name]? |
     throw <| diagnostic .unknownWorker s!"cannot check call to {name} without a local definition" [name]
@@ -49,8 +60,7 @@ private def prepare (m : Module) (name : String) : Except Diagnostic Function :=
       throw <| diagnostic .invalidArgument s!"unsupported function attribute {w} in {name}"
   let mut clean := #[]
   for l in defn.body do
-    let mut ws := l.words
-    if let _ :: "!dbg" :: "," :: rest := ws.reverse then ws := rest.reverse
+    let ws ← stripMetadata l.words.reverse
     clean := clean.push { l with words := ws }
   let bs ← Text.blocks clean.toList (if arg == "%0" then "%1" else "%0")
   return ⟨arg, before.contains "fastcc", bs⟩
@@ -74,7 +84,7 @@ private def call? (l : Line) : Option Call := do
   guard (target.startsWith "@")
   return ⟨dst, target, value, fast⟩
 
-/-- Scope names contain spaces, which cannot occur inside source tokens.
+/-- Generated prefixes contain unquoted spaces and cannot be LLVM names.
     A continuation is the new predecessor for all outgoing edges of the
     original block, including a back edge to the same source block. -/
 private def qualify (scope x : String) : String :=

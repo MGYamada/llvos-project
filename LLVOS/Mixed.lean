@@ -19,12 +19,35 @@ private def calls (body : List Line) : List (String × Nat) :=
     | _ :: "=" :: "spawn" :: fn :: _ | _ :: "=" :: "launch" :: fn :: _ => some (fn, l.number)
     | _ => none
 
+/-- llvm-dis escapes embedded quotes and newlines as hex bytes. Keep the
+    surrounding quotes so a label and its uses have the same spelling. -/
+private def canonicalLines (ir : String) : Array Line := Id.run do
+  let mut lines := #[]
+  for (line, number) in (ir.splitOn "\n").zipIdx 1 do
+    let mut words := #[]
+    let mut word := ""
+    let mut quoted := false
+    for c in line.toList do
+      if c == '"' then
+        quoted := !quoted
+        word := word.push c
+      else if quoted then word := word.push c
+      else if c == ';' then break
+      else if c.isWhitespace || "(),={}[]".contains c then
+        if !word.isEmpty then words := words.push word
+        word := ""
+        if !c.isWhitespace then words := words.push (String.singleton c)
+      else word := word.push c
+    if !word.isEmpty then words := words.push word
+    if !words.isEmpty then lines := lines.push (Line.mk number words.toList)
+  return lines
+
 private def importUsed (base : Parser.Source) (ir : String) : Except Diagnostic Parser.Source := do
   let used := calls base.boot
   let mut m : SSA.Inline.Module := {}
   let mut header : Option Line := none
   let mut body := #[]
-  for l in Parser.tokenize ir do
+  for l in canonicalLines ir do
     if let some head := header then
       if l.words != ["}"] then
         body := body.push l

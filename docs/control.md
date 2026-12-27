@@ -78,7 +78,9 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
 
 * Imported functions take one `i64` and return one `i64`. Direct calls
   to compatible definitions in the same module can be inlined. Formal
-  parameters and local names are fresh for each call. A continuation
+  parameters and local names are fresh for each call. Quoted LLVM
+  parameters, registers and labels may contain spaces and punctuation.
+  A continuation
   `phi` merges return values, including multiple returns on a back edge.
   Expansion checks the whole call chain and bounds it at 64 levels and
   65,536 source instructions counted with repeated calls.
@@ -94,6 +96,10 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
   undefined operands. Such functions can still be part of a standalone
   LLVM module. Existing [LLO floating workers](llo.md#floating-point-values)
   retain their conversions, precision and rounding rules.
+* After LLVM verification, the importer discards instruction attachments
+  of kinds `!dbg`, `!llvm.loop`, `!prof`, `!unpredictable` and `!annotation`,
+  including combinations on one instruction. Other kinds are rejected
+  by name. For example, `!range` can make a result poison.
 * Labels and registers become numbers in the stored graph. The verifier
   checks widths, definitions, dominance, successors, reachable blocks,
   and the exact incoming edges of each `phi`. It repeats these checks

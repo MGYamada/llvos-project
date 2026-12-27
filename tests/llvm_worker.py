@@ -126,6 +126,82 @@ define llo @boot() {
     check(rows(out) == {(r, r): [(1, 1), (0, 5)] for r in range(2)}, out)
 
 
+def quoted_names(c):
+    source = r"""define i64 @plus(i64 %"input value") {
+"entry block":
+  %"next value" = call i64 @"add seven"(i64 %"input value")
+  br label %"end; block[]"
+"end; block[]":
+  %"res,ult" = phi i64 [ %"next value", %"entry block" ]
+  ret i64 %"res,ult"
+}
+define internal i64 @"add seven"(i64 %"x (in)") {
+"entry; []":
+  %"x [out]\22" = add i64 %"x (in)", 7
+  ret i64 %"x [out]\22"
+}
+define llo @boot() {
+  %job = spawn @plus(i64 5) on all
+  wait %job
+  ret void
+}
+"""
+    out, _, _ = c.launch(c.build("quoted", source), 2)
+    check(rows(out) == {(r, r): [(0, 12)] for r in range(2)}, out)
+
+
+def metadata(c):
+    plain = COUNT + """define llo @boot() {
+  %job = spawn @count(i64 5) on all
+  wait %job
+  ret void
+}
+"""
+    tags = ", !dbg !10, !llvm.loop !0, !prof !2, !unpredictable !3, !annotation !4"
+    marked = plain.replace("%x) {", "%x) !dbg !8 {").replace("label %done", "label %done" + tags)
+    marked += """!0 = distinct !{!0, !1}
+!1 = !{!"llvm.loop.mustprogress"}
+!2 = !{!"branch_weights", i32 4, i32 1}
+!3 = !{}
+!4 = !{!"loop annotation"}
+!llvm.dbg.cu = !{!5}
+!llvm.module.flags = !{!6}
+!5 = distinct !DICompileUnit(language: DW_LANG_C, file: !7, producer: "test", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!6 = !{i32 2, !"Debug Info Version", i32 3}
+!7 = !DIFile(filename: "count.c", directory: ".")
+!8 = distinct !DISubprogram(name: "count", scope: !7, file: !7, line: 1, type: !9, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !5)
+!9 = !DISubroutineType(types: !3)
+!10 = !DILocation(line: 2, column: 1, scope: !8)
+"""
+    out, _, capture = c.launch(c.build("marked", marked), 2)
+    check(rows(out) == {(r, r): [(0, 5)] for r in range(2)}, out)
+    # Removing the attachments must preserve the entire numeric image.
+    path = c.root / "plain.llo"
+    path.write_text(plain)
+    run([c.compiler, "--check-traces", path, 2, capture, "--lifetime"], env=c.env)
+
+    restricted = """define internal i64 @helper(i64 %x) {
+  ret i64 %x
+}
+define i64 @count(i64 %x) {
+  %v = call i64 @helper(i64 %x), !range !0, !annotation !1
+  ret i64 %v
+}
+define llo @boot() {
+  %job = spawn @count(i64 5) on all
+  wait %job
+  ret void
+}
+!0 = !{i64 0, i64 10}
+!1 = !{!"example"}
+"""
+    for tag in ("!range", "!unknown"):
+        path.write_text(restricted.replace("!range", tag))
+        out, _ = run([c.compiler, "--check", path, "--json"], success=False, env=c.env)
+        diag, = json.loads(out)["diagnostics"]
+        check("unsupported instruction metadata " + tag in diag["message"], diag)
+
+
 def dialects(c):
     text = """source_filename = "first
 define llo @boot() {
@@ -289,6 +365,8 @@ def main(launcher, config, assembler):
         old_adapter(c, config)
         worker_limit(c)
         scheduling(c)
+        quoted_names(c)
+        metadata(c)
         source = (ROOT / "examples/llvm-worker.llo").read_text()
         pure = root / "standalone.ll"
         pure.write_text(source.split("define llo ")[0])
