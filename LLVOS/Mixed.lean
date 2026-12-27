@@ -2,7 +2,6 @@ module
 
 public import LLVOS.Reader
 public import LLVOS.SSA.Inline
-public import LLVOS.Verify
 
 public section
 
@@ -14,20 +13,6 @@ open Parser (Line)
 structure Source where
   source : Parser.Source
   protocols : List Line := []
-
-def Source.dynamic (s : Source) : Bool :=
-  !s.protocols.isEmpty || s.source.boot.dropLast.any fun l =>
-    match l.words with
-    | [name] => name.endsWith ":"
-    | "br" :: _ | "switch" :: _ | "ret" :: _ | "decide" :: _ => true
-    | _ :: "=" :: op :: _ => SSA.Text.scalar op ||
-        ["phi", "receive", "decide", "extract", "alloc.local", "local.load"].contains op
-    | _ => false
-
-def Source.linear (s : Source) : Except Diagnostics CheckedProgram := do
-  unless s.source.boot.getLast?.map (·.words) == some ["ret", "void"] do
-    throw (diagnostic .syntaxError "expected 'ret void' before closing @boot").single
-  Verify.verify { s.source with boot := s.source.boot.dropLast }
 
 private def calls (body : List Line) : List (String × Nat) :=
   body.filterMap fun l => match l.words with
@@ -91,14 +76,12 @@ private def dialectLines (lines : List Line) : Std.HashSet Nat := Id.run do
       begin := none
   return result
 
-/-- Legacy files keep their Lean-only checker. Otherwise remove exactly
+/-- LLO-only files need no external LLVM reader. Otherwise remove exactly
     the top-level LLO lines, leaving blank lines at the original locations.
     The rest is one LLVM module, including unused helpers and metadata. -/
 def parse (text : String) : IO (Except Diagnostic Source) := do
-  let legacy := Parser.parse text
-  if let .ok src := legacy then
-    let n := (text.splitOn "\n").length
-    return .ok ⟨{ src with boot := src.boot ++ [⟨n-1, ["ret", "void"]⟩] }, []⟩
+  let legacy := Parser.parseWithReturn text
+  if let .ok src := legacy then return .ok ⟨src, []⟩
   let lines := Parser.tokenize (Reader.visible text)
   let (before, rest) := lines.span (fun l => l.words != ["define", "llo", "@boot", "(", ")", "{"])
   let start :: rest := rest | return legacy.map (fun s => ⟨s, []⟩)

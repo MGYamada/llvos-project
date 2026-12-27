@@ -52,9 +52,10 @@ lexical SSA and the split and merge operations erased from the image.
 The [ownership proof](ownership.md) relates every source prefix to the
 numeric checker and recovers a source prefix at every rank-plan boundary.
 
-Use `LLVOS.compile` for LLO, `Program.check` for constructed IR and
-`CheckedProgram.decode` for an embedded image. All three paths check the
-numeric IR. The interpreter, specializer and LLVM emitter require a
+Use `LLVOS.parseInput` for the full language including [control flow](control.md).
+Use `LLVOS.compile` for straight-line LLO, `Program.check` for constructed IR and
+`CheckedProgram.decode` for an embedded straight-line image. Each checks
+the numeric IR. The straight-line interpreter, specializer and LLVM emitter require a
 `CheckedProgram`. The raw `Program.decode` function is for data inspection.
 The versioned image stores the numeric IR without Lean proof terms.
 [Scalar validation](../LLVOS/Types.lean) checks the worker registers,

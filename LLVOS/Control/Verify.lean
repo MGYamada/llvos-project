@@ -108,6 +108,9 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
     Except Diagnostic (Verify.State × Array Action) := do
   let mut state : Verify.State := { context := ctx }
   let mut actions := #[]
+  -- Carry the cursor across iterations. Reading the old code array's size
+  -- across Verify.step keeps it shared and copies every prefix on append.
+  let mut emitted := 0
   for (n, step) in steps do
     match step with
     | .scalar a => actions := actions.push a
@@ -115,23 +118,32 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
       let (id, _) ← (state.context.typedField field .i64).mapError (·.onLine n)
       actions := actions.push (.read id pid)
     | .resource l arg =>
-      let start := state.code.size
       state ← Verify.step source state l
       if let ["wait", job] := l.words then
         if let some (.inputRead ..) := state.context.env.lookup (Verify.inputKey job) then
           state ← Verify.step source state ⟨n, ["stencil return", job]⟩
-      for h : k in [start:state.code.size] do
+      for h : k in [emitted:state.code.size] do
         if let .print id := state.code[k] then actions := actions.push (.observe id)
         else if let some x := arg then actions := actions.push (.apply state.code[k] x)
         else actions := actions.push (.resource state.code[k])
+      emitted := state.code.size
   return (state, actions)
 
-private def locate (syn : Syntax) (msg : String) : Diagnostics := Id.run do
+private def locate (syn : Syntax) (code : Code) (msg : String) : Diagnostics := Id.run do
   let d := diagnostic .resourceState msg
   let some rest := (msg.splitOn "block ")[1]? | return d.single
   let some index := decimalNat? (rest.takeWhile Char.isDigit).toString | return d.single
   let some b := syn.locations[index]? | return d.single
   let mut line := b.term.number
+  if msg.startsWith "rank-dependent worker input" then
+    -- Only on rejection, recover the first marked argument from the same
+    -- analysis as Protocol.splits. Earlier launches may be uniform.
+    if let .ok (marked, _) := Protocol.rankDependence code (Protocol.decisionResults code) then
+      for (n, step) in syn.steps[index]! do
+        if let .resource _ (some arg) := step then
+          if Protocol.bit marked arg then
+            line := n
+            break
   if msg.contains "private" || msg.contains "choice" || msg.contains "receive" then
     if let some site := b.body.find? fun l => l.words.any (fun w =>
         ["alloc.local", "local.load", "local.store", "decide", "receive"].contains w) then
@@ -189,8 +201,8 @@ def compile (s : Mixed.Source) : Except Diagnostics Checked := do
       if prev.isNone then entries := entries.set! dest (some ctx)
     blocks := blocks.set! i ⟨actions, edges⟩
   let code : Code := ⟨s.source.system, s.source.workers.map Prod.snd, syn.choices, syn.graph, blocks, none⟩
-  let p ← code.check.mapError (locate syn)
-  Protocol.validate p.code |>.mapError (locate syn)
+  let p ← code.check.mapError (locate syn code)
+  Protocol.validate p.code |>.mapError (locate syn code)
   return p
 
 end LLVOS.Control.Source

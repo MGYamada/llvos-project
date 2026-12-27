@@ -48,6 +48,49 @@ def values(output):
     return [v for seq in rows(output).values() for _, v in seq]
 
 
+def entry_blocks(c):
+    fixture = ROOT / "tests/fixtures/abi8-control"
+    source = (fixture / "replica.llo").read_text()
+    image = c.build("replica", source)
+    out, _, fresh = c.launch(image, 1)
+    check(values(out) == [4, 4], out)
+    embedded = (fresh / "rank-0.llvproto").read_text().splitlines()[2]
+    check("program" in json.loads(embedded), embedded)
+    # The archived graph contains flow events. A new run of the same source
+    # can use a field argument and has a straight-line image.
+    for command in ("protocol", "window", "lifetime"):
+        run([c.compiler, f"--check-{command}-trace", image[0], 1, fixture], env=c.env)
+    for capture in (fixture, fresh):
+        report, _ = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"], env=c.env)
+        check(("control path matched" in report) == (capture == fixture), report)
+    other = c.root / "changed.llo"
+    other.write_text(source.replace("i64 2", "i64 3"))
+    _, error = run([c.compiler, "--check-traces", other, 1, fixture], env=c.env, success=False)
+    check("different program image" in error, error)
+
+    implicit = """define llo @boot() {
+  %buf = alloc i64 4 across all
+  %job = launch @fill(i64 %size) write %buf
+  wait %job
+  %w = borrow.window read %buf on 0
+  %sum = window.sum i64 %w
+  close %w
+  print i64 %sum
+  release %buf
+  ret void
+}
+"""
+    image = c.build("implicit", implicit)
+    out, _, capture = c.launch(image, 3)
+    check(values(out) == [12], out)
+    explicit = c.root / "explicit.llo"
+    explicit.write_text(implicit.replace("{\n", "{\nentry:\n"))
+    run([c.compiler, "--check-traces", explicit, 3, capture, "--lifetime"], env=c.env)
+    for text in (implicit, explicit.read_text()):
+        bad(c, text.replace("%size", "%rank"), "rank-dependent worker input")
+    print("Single-block launch, ABI 8 graph and straight-line replay passed", flush=True)
+
+
 def loans(c, assembler):
     source = example("control")
     image = c.build("choice", source)
@@ -513,6 +556,7 @@ def subgroup(c, config, probe):
 def main(launcher, config, assembler, probe):
     with tempfile.TemporaryDirectory(prefix="llvos control ") as d:
         c = Campaign(Path(d), launcher, config)
+        entry_blocks(c)
         loans(c, assembler)
         switches(c, assembler)
         fields(c)

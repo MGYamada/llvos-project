@@ -1,7 +1,7 @@
 module
 
 public import LLVOS.Control.Verify
-public import LLVOS.Control.Protocol
+public import LLVOS.Control.Lower
 
 public section
 
@@ -17,25 +17,32 @@ inductive Input where
 def distributedSource (bytes : ByteArray) : Option String :=
   (String.fromUTF8? bytes).filter Reader.markers
 
-def parseDistributed (text : String) : IO (Except Diagnostics Input) := do
+/-- Every boot, including an implicit single block, passes the same SSA,
+    resource and rank-protocol checks. Replay can request the original graph
+    for ABI 8 captures made before single-block lowering. -/
+def parseDistributed (text : String) (keepGraph := false) : IO (Except Diagnostics Input) := do
   let src ← Mixed.parse text
   return do
     let s ← src.mapError Diagnostic.single
-    if !s.dynamic then return .llo (← s.linear)
-    return .control (← Control.Source.compile s)
+    let p ← Control.Source.compile s
+    if !keepGraph then
+      if let some program := p.straightLine? then
+        let checked ← program.check.mapError fun msg => (diagnostic .resourceState msg).single
+        return .llo checked
+    return .control p
 
 /-- LLVM comments and quoted byte strings need not be UTF-8. Preserve the
     input verbatim through verification, code generation and IR output. -/
-def parseBytes (bytes : ByteArray) : IO (Except Diagnostics Input) := do
-  if let some text := distributedSource bytes then return ← parseDistributed text
+def parseBytes (bytes : ByteArray) (keepGraph := false) : IO (Except Diagnostics Input) := do
+  if let some text := distributedSource bytes then return ← parseDistributed text keepGraph
   match ← Reader.check bytes with
   | .ok () => return .ok (.llvm bytes)
   | .error d =>
     -- Keep the historical opening-line diagnostic for empty LLO worker
     -- bodies, but only after the standard LLVM reader has rejected them.
     if let some text := String.fromUTF8? bytes then
-      if let .error ds := compileDetailed text then
-        if ds.primary.reason.startsWith "missing 'ret " then return .error ds
+      if let .error err := Parser.parseWithReturn text then
+        if err.reason.startsWith "missing 'ret " then return .error err.single
     return .error d.single
 
 def parseInput (text : String) : IO (Except Diagnostics Input) := parseBytes text.toUTF8

@@ -80,8 +80,16 @@ private def testMemory : IO Unit := do
   ensure ((World.trace .cold [.init, .drain, .finalize, .close, .finalize]).isNone) "one-shot shutdown"
   IO.println "Distributed ranges and lifetimes passed"
 
+-- Compare the CLI's checked graph lowering with the straight-line compiler
+-- used by compile_ownership, including print positions and exact site IDs.
+private def checkStraightLine (text : String) : IO CheckedProgram := do
+  let original ← IO.ofExcept (compile text)
+  let .llo p ← IO.ofExcept (← parseInput text) | throw (IO.userError "expected straight-line image")
+  ensure (p.encode == original.encode) "straight-line image changed"
+  return p
+
 private def parseFile (path : String) : IO CheckedProgram := do
-  IO.ofExcept (compile (← IO.FS.readFile path))
+  checkStraightLine (← IO.FS.readFile path)
 
 private def testCompiler : IO Unit := do
   for file in ["concept/squares.llo", "examples/hello.llo", "examples/reduce.llo",
@@ -148,7 +156,7 @@ private def testCompiler : IO Unit := do
 -- each source cut, including several cuts with the very same numeric prefix.
 private def checkOwnershipCuts (text : String) (results : Array UInt64) : IO Unit := do
   let src ← IO.ofExcept (Parser.parse text)
-  let checked ← IO.ofExcept (compile text)
+  let checked ← checkStraightLine text
   let p := checked.program
   for n in [:src.boot.length + 1] do
     let s ← IO.ofExcept (Verify.run src Verify.initial (src.boot.take n))
@@ -1148,6 +1156,44 @@ private def parseControl (text : String) : IO Control.Checked := do
   ensure (decoded.code == p.code) "control image round-trip"
   return decoded
 
+private def testBootEntry : IO Unit := do
+  let label := fun text : String => text.replace "@boot() {\n" "@boot() {\nentry:\n"
+  let dynamic := fun (text : String) => do
+    let implicitBlock ← parseControl text
+    let explicitBlock ← parseControl (label text)
+    ensure (implicitBlock.code == explicitBlock.code) "entry label changed the graph"
+    return implicitBlock
+  let replica ← IO.FS.readFile "tests/fixtures/abi8-control/replica.llo"
+  let simple := replica.replace "entry:\n" ""
+  let p ← checkStraightLine simple
+  let .llo q ← IO.ofExcept (← parseInput replica) | throw (IO.userError "expected lowered replica")
+  ensure (p.encode == q.encode) "entry label changed the straight-line image"
+  let released := simple.replace "  %j =" "  release %s\n  %j ="
+  let scalar ← dynamic released
+  ensure ((← IO.ofExcept (Control.Reference.run scalar 3)).out.map (·.result) == #[4, 4])
+    "replicated scalar outlives its field"
+  let fill := fun (arg : String) =>
+    s!"%buf = alloc i64 4 across all\n%job = launch @fill(i64 {arg}) write %buf\n" ++
+    "wait %job\n%w = borrow.window read %buf on 0\n%sum = window.sum i64 %w\n" ++
+    "close %w\nprint i64 %sum\nrelease %buf\n"
+  let withSum := released.replace "release %s\n" ("release %s\n" ++ fill "%s")
+  let both ← dynamic withSum
+  ensure ((← IO.ofExcept (Control.Reference.run both 3)).out.map (·.result) == #[16, 4, 4])
+    "use a released replica's scalar for launch and spawn"
+  let boot := fun body => "system @s = ring 5\ndefine llo @boot() {\n" ++ body ++ "ret void\n}"
+  for (arg, expected) in [("%size", 12), ("%nodes", 20)] do
+    let g ← dynamic (boot (fill arg))
+    ensure ((← IO.ofExcept (Control.Reference.run g 3)).out.map (·.result) == #[expected])
+      s!"uniform launch with {arg}"
+  let rank := boot (fill "%rank")
+  for source in [rank, label rank] do
+    rejects ((← parseInput source).mapError toString) "rank-dependent worker input"
+  -- Even an unused PID read needs a placement check at launch.
+  let read ← dynamic (boot "%t = spawn @identity(i64 1) on 0\n%v = wait %t\n%x = extract i64 %v on 0\n")
+  rejects (Control.Reference.run read 2) "rank-local extraction"
+  discard <| dynamic (boot "%a = alloc.local i64 1\nrelease %a\n")
+  IO.println "Implicit and explicit boot entry, replica lifetime and image compatibility passed"
+
 private def testControl : IO Unit := do
   let p ← parseControl (← IO.FS.readFile "examples/control-loop.llo")
   rejects (Control.Reference.run p 3 1) "instruction limit"
@@ -1201,6 +1247,7 @@ def main : IO Unit := do
   testDiagnostics
   testCoTangent
   testCheckedProgram
+  testBootEntry
   testControl
   testLaunch
   testGrid

@@ -1,0 +1,24 @@
+LLVOS_PROTOCOL_TRACE 1 1 0 1798397922326097
+[]
+{"control":{"blocks":[{"actions":[{"resource":{"op":{"spawn":{"arg":{"lit":{"value":"2"}},"target":"all","ticket":0,"worker":0}}}},{"resource":{"op":{"wait":{"dest":0,"target":"all","ticket":0}}}},{"resource":{"op":{"reduce":{"dest":1,"src":0}}}},{"resource":{"op":{"broadcast":{"dest":2,"src":1}}}},{"read":{"field":2,"pid":null}},{"resource":{"op":{"release":{"field":1}}}},{"apply":{"arg":{"reg":{"id":3}},"op":{"spawn":{"arg":{"lit":{"value":"0"}},"target":"all","ticket":3,"worker":0}}}},{"resource":{"op":{"wait":{"dest":3,"target":"all","ticket":3}}}},{"observe":{"field":3}}],"edges":[]}],"choices":[],"layout":{"ring":{"count":{"fixed":{"n":2}}}},"scalar":[{"body":[[3,{"external":{"bits":64}}]],"exit":{"ret":{"v":null}},"phis":[]}],"workers":[{"body":[],"result":{"reg":{"id":0}}},{"body":[{"lhs":{"reg":{"id":0}},"op":"mul","rhs":{"reg":{"id":0}}}],"result":{"reg":{"id":1}}},{"body":[],"result":{"reg":{"id":0}}}]},"version":8}
+flow-block 0 0
+wait 1 0 2 0
+join 1 0 2 0 2 2
+published 1 0 0 2
+published 1 0 1 2
+term 2 1 0 0 2 2
+term 2 1 0 1 2 4
+reduce 2 1 0 0 1 4
+root 2 1 0 4
+broadcast 3 2 1 0 0 4
+published 3 2 0 4
+published 3 2 1 4
+flow-read 4 2 18446744073709551615 4
+flow-argument 5 3 4
+wait 6 3 2 0
+join 6 3 2 0 2 2
+published 6 3 0 4
+published 6 3 1 4
+flow-print 7 3
+flow-ret 7 0
+end

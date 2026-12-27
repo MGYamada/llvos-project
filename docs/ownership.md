@@ -34,6 +34,15 @@ and [replaying observed operations](control.md#inspection-and-replay).
 
 ## Straight-line programs
 
+The CLI admits every `@boot` through the [graph verifier](../LLVOS/Control/Verify.lean).
+It uses `Verify.step` for resource instructions and `Check.step` for their
+numeric operations. [Single-block lowering](../LLVOS/Control/Lower.lean)
+produces a `Program` that must pass the original numeric checker.
+The pure Lean API `LLVOS.compile` retains its original straight-line
+domain and theorem statements. [Regression tests](../Tests.lean) compare
+its encoded images with the CLI's images and inspect the ownership cuts
+for the lowered ownership and stencil examples.
+
 [`LLVOS.Ownership.compile_ownership`](../LLVOS/Ownership.lean) proves the
 R2 property for the straight-line CPU language. Its only premise is
 `LLVOS.compile text = .ok p`. It returns the parsed source and, for **every**

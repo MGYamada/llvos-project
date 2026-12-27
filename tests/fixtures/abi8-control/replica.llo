@@ -1,0 +1,11 @@
+system @s = ring 2
+define llo @boot() {
+entry:
+  %t = spawn @identity(i64 2) on all
+  %v = wait %t
+  %s = reduce.add i64 %v on all
+  %j = spawn @identity(i64 %s) on all
+  %r = wait %j
+  print i64 %r
+  ret void
+}

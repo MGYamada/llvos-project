@@ -102,8 +102,11 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
 ## Boot blocks and runtime values
 
 A label occupies its own line, such as `entry:`. The implicit first
-block of `@boot` is `%0`. The entry has no predecessor. Each block
-starts with its `phi` instructions and ends with exactly one of the
+block of `@boot` is `%0`. The entry has no predecessor. Both forms use
+the [same graph verifier](../LLVOS/Control/Verify.lean), even for a single
+block. For example, `%job = launch @fill(i64 %size) write %buf` works
+with either spelling. A `launch` using `%rank` is rejected in both cases.
+Each block starts with its `phi` instructions and ends with exactly one of the
 following terminators. Put the closing brace on a separate line.
 
 ```llvm
@@ -313,7 +316,21 @@ that path. Use `--check-lifetime-trace FILE SIZE DIRECTORY --rejected`
 for a failed preparation vote.
 
 The numeric image and native adapter use ABI 8. The trace envelope remains
-version 1. Relink distributed programs for this ABI. Earlier image
+version 1. After checking the graph and rank protocol, the compiler
+[lowers a single return block](../LLVOS/Control/Lower.lean) to the
+straight-line image when all actions have a direct representation.
+It restores `print` at its original position and can pass a replicated
+integer to `spawn` through its live field. A use of that scalar after
+`release`, a dynamic `launch`, or a rank-local read keeps the graph.
+The resulting straight-line image must pass `Program.check`.
+
+Replay also accepts [older ABI 8 traces](../tests/fixtures/abi8-control/)
+that recorded a now-lowerable block as a graph. The first stream identifies
+the image format. Every rank and stream must still match the complete
+image rebuilt from source with the same launch policy, including all
+expected control events for graph captures.
+
+Relink distributed programs for this ABI. Earlier image
 versions are accepted only for offline replay of the instructions they
 could encode. The [ABI 7 capture](../tests/fixtures/abi7/),
 [v0.1.1 floating example](../tests/fixtures/v0.1.1/) and

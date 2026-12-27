@@ -129,6 +129,17 @@ def cases(path):
                    f"%w = borrow.window read %a from 1 count {k} on 0"]:
             d, = reject(path, boot(ALLOC, op))
             check((d["code"], d["line"]) == (code, 4), d)
+
+    # Locate the first nonuniform input even after a valid dynamic launch.
+    for entry in ([], ["entry:"]):
+        for arg in ("%rank", "%local"):
+            text = boot(*entry, ALLOC, "%j = launch @fill(i64 %size) write %a", "wait %j",
+                        "%local = add i64 %rank, 1", f"%k = launch @fill(i64 {arg}) write %a",
+                        "wait %k", "release %a")
+            d, = reject(path, text + "\n; trailing comment\n")
+            check("rank-dependent worker input" in d["message"] and
+                  "%k = launch" in text.splitlines()[d["line"] - 1], d)
+
     for op in ["shard.fill i64 3 to %a", "print i64 3", "%s = field.add i64 %v, 1"]:
         d, = reject(path, boot(ALLOC, *FIELD, op))
         check((d["code"], d["names"]) == ("invalid-reference", []), d)

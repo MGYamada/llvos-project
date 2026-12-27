@@ -14,6 +14,23 @@ inductive Mode where
   | protocol | windows | both | full | lifetime | rejected | hosts | hostsRejected
   deriving DecidableEq
 
+private def Mode.first : Mode → RankTrace.Kind
+  | .lifetime | .rejected | .hostsRejected => .lifetime
+  | .windows => .window
+  | _ => .protocol
+
+/-- Older ABI 8 runs could record a single block as a control graph.
+    This hint only selects the representation of the checked source.
+    readImages still checks the full image of every rank and stream. -/
+def Mode.recordedGraph (mode : Mode) (directory : System.FilePath) : IO Bool := do
+  let path := directory / s!"rank-0{mode.first.suffix}"
+  unless ← path.pathExists do return false
+  IO.FS.withFile path .read fun h => do
+    discard h.getLine
+    discard h.getLine
+    let marker := "{\"control\":".toUTF8
+    return (← h.read marker.size.toUSize) == marker
+
 private def family (p : Checked) (n : Nat) (dir : System.FilePath)
     (kind : RankTrace.Kind) (veto := false) : IO (Family n) :=
   RankTrace.readImages [(CheckedProgram.imageVersion, p.code.encode)] n kind dir veto
@@ -127,11 +144,7 @@ def verify (p : Checked) (n : Nat) (directory : System.FilePath) (mode : Mode) :
   if mode == .rejected || mode == .hostsRejected then
     return ← veto p n directory (mode == .hostsRejected)
   let run ← IO.ofExcept (Reference.run p n)
-  let first := match mode with
-    | .lifetime => RankTrace.Kind.lifetime
-    | .windows => .window
-    | _ => .protocol
-  let f ← family p n directory first
+  let f ← family p n directory mode.first
   -- Recheck the prospective storage budget for every feasible branch.
   discard <| IO.ofExcept (project p n 0 f.domains)
   if mode == .lifetime then

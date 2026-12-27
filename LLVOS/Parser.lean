@@ -227,8 +227,9 @@ def bootLines (lines : List Line) : List Line := Id.run do
     | _ => for expanded in expand line do out := out.push expanded
   return out.toList
 
-/-- Parse pure workers first. Keep line numbers for the process verifier. -/
-def parse (text : String) : Except Diagnostic Source := do
+/-- Keep the actual return line for graph diagnostics, including when the
+    source has trailing comments or no final newline. -/
+def parseWithReturn (text : String) : Except Diagnostic Source := do
   let mut lines := tokenize text
   let mut system := Layout.flat
   if let first :: rest := lines then
@@ -250,7 +251,7 @@ def parse (text : String) : Except Diagnostic Source := do
     if head.words == ["define", "llo", "@boot", "(", ")", "{"] then
       unless (body.getLast?.map (·.words)) == some ["ret", "void"] do
         throw <| (diagnostic .syntaxError "expected 'ret void' before closing @boot").onLine line.number
-      boot := some (bootLines body.dropLast)
+      boot := some (bootLines body)
     else
       let (id, code) ← worker head body
       if workers.any (·.1 == id) then
@@ -262,5 +263,10 @@ def parse (text : String) : Except Diagnostic Source := do
     throw <| (diagnostic .syntaxError "missing definition of 'define llo @boot()'" ["@boot"]).onLine
       (text.splitOn "\n").length
   return ⟨system, workers, body⟩
+
+/-- The straight-line proof API treats the final return as shutdown. -/
+def parse (text : String) : Except Diagnostic Source := do
+  let src ← parseWithReturn text
+  return { src with boot := src.boot.dropLast }
 
 end LLVOS.Parser

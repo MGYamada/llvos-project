@@ -121,7 +121,7 @@ def agreed (results : Results) (p : SSA.Phi) : Option Nat := do
 /-- Propagate rank dependence through ordinary SSA, including the
     implicit data dependency of a phi on its incoming edge. A phi of
     confirmed decisions needs a separate, checked coverage certificate. -/
-def splits (c : Code) (results : Results) : Except String (List Region) := do
+def rankDependence (c : Code) (results : Results) : Except String (Nat × List Region) := do
   let mut marked := 1 -- register zero is %rank
   let mut regions : List Region := []
   let mut localPhi := 0
@@ -147,18 +147,21 @@ def splits (c : Code) (results : Results) : Except String (List Region) := do
         let r ← region c.scalar i
         for j in r.join :: r.inside do localPhi := localPhi ||| (1 <<< j)
         regions := r :: regions
-    if marked == before && prior == localPhi then
-      for b in c.blocks, i in [:c.blocks.size] do
-        for a in b.actions do
-          if let .apply _ arg := a then
-            if bit marked arg then
-              throw s!"rank-dependent worker input in block {i} requires a field or an agreed value"
-      let outer := regions.filter fun r => !regions.any fun t => t.inside.contains r.root
-      for r in regions do
-        unless outer.any (fun p => p.root == r.root || p.inside.contains r.root) do
-          throw s!"cyclic rank-dependent control at block {r.root}"
-      return outer
+    if marked == before && prior == localPhi then return (marked, regions)
   throw "nonconvergent rank dependence"
+
+def splits (c : Code) (results : Results) : Except String (List Region) := do
+  let (marked, regions) ← rankDependence c results
+  for b in c.blocks, i in [:c.blocks.size] do
+    for a in b.actions do
+      if let .apply _ arg := a then
+        if bit marked arg then
+          throw s!"rank-dependent worker input in block {i} requires a field or an agreed value"
+  let outer := regions.filter fun r => !regions.any fun t => t.inside.contains r.root
+  for r in regions do
+    unless outer.any (fun p => p.root == r.root || p.inside.contains r.root) do
+      throw s!"cyclic rank-dependent control at block {r.root}"
+  return outer
 
 def regions (c : Code) : Except String (List Region) := do
   let results := decisionResults c
