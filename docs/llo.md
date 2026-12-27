@@ -471,7 +471,9 @@ The runtime calls a compiled range worker for each plain span and for
 each nonempty stencil interior. It evaluates the two edges with the scalar
 worker, evaluating a one-word shard only once. Short jobs run on the calling
 thread. The current bound is 64 local spans, 32 worker instructions and
-65,536 units of local work, estimated as words times (instructions + 3).
+4,194,304 units of local work, estimated as words times (instructions + 3).
+While a spawn or exchange is pending the budget drops to 65,536 units
+so the MPI thread can poll requests during a long job.
 Larger jobs and all workers with loops use the pool. Both paths retain
 the loans through `wait`.
 

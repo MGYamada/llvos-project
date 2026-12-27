@@ -121,6 +121,7 @@ static void spawn(Runtime *rt, Word step, Word site, Worker worker, const Word *
         require(fresh, "duplicate group");
         auto &group = it->second;
         group.localMembers = count;
+        group.result->initialize(members, count);
         const auto &life = rt->world.lifetimeTrace;
         life.event("group", step, site);
         const Field *src = kind == 2 && count ? rt->fields.at(value).get() : nullptr;
@@ -132,7 +133,7 @@ static void spawn(Runtime *rt, Word step, Word site, Worker worker, const Word *
                 auto job = rt->pool.submit(std::packaged_task<Word()>([=] { return worker(x); }));
                 require(group.jobs.emplace(pid, std::move(job)).second, "duplicate logical PID");
             } else {
-                require(group.result->emplace(pid, worker(x)).second, "duplicate logical PID");
+                group.result->at(pid) = worker(x);
             }
         }
     });
@@ -203,7 +204,7 @@ static void wait(Runtime *rt, Word step, Word site, Word expected, Word print, W
             for (const auto &item : *group.result)
                 life.event("job-done", step, site, item.first);
         for (auto &[pid, job] : group.jobs) {
-            group.result->emplace(pid, rt->complete(job, step));
+            group.result->at(pid) = rt->complete(job, step);
             life.event("job-done", step, site, pid);
         }
         rt->progress(step, site, group, true);
@@ -280,6 +281,7 @@ static void exchange(Runtime *rt, Word step, Word site, Word src, Word direction
         group.loan = rt->fields.at(src);
         if (life) life.event("read-loan", step, site, src, group.loan.use_count() - 1);
         group.requests.reserve(2 * count);
+        group.result->initialize(table, count, 5);
         constexpr Word local = UINT64_MAX, absent = UINT64_MAX;
         constexpr int tag = 0, words = 1;
         // Each row is [pid, incoming source, destination, receive rank, send rank].
@@ -293,12 +295,11 @@ static void exchange(Runtime *rt, Word step, Word site, Word src, Word direction
             auto row = table + 5 * i;
             if (row[1] == absent) {
                 require(direction >= 2 && row[3] == local, "invalid missing input");
-                require(group.result->emplace(row[0], 0).second, "duplicate boundary destination");
                 trace.event("boundary", step, site, src, direction, row[0], 0);
             } else if (row[3] == local) {
-                auto [it, ok] = group.result->emplace(row[0], group.loan->at(row[1]));
-                require(ok, "duplicate exchange destination");
-                trace.event("copy", step, site, src, direction, row[1], row[0], it->second);
+                const Word value = group.loan->at(row[1]);
+                group.result->at(row[0]) = value;
+                trace.event("copy", step, site, src, direction, row[1], row[0], value);
             } else receives.push_back(row);
             if (row[2] == absent) {
                 require(direction >= 2 && row[4] == local, "invalid missing output");
@@ -309,11 +310,9 @@ static void exchange(Runtime *rt, Word step, Word site, Word src, Word direction
         if (type == f32) group.capture->wire32.resize(receives.size() + sends.size());
         std::sort(receives.begin(), receives.end(), [](auto a, auto b) { return a[1] < b[1]; });
         for (const auto row : receives) {
-            auto [it, ok] = group.result->emplace(row[0], 0);
-            require(ok, "duplicate exchange destination");
             require(row[3] < static_cast<Word>(rt->world.size), "invalid receive rank");
             const int peer = static_cast<int>(row[3]);
-            void *buffer = &it->second;
+            void *buffer = &group.result->at(row[0]);
             if (type == f32) buffer = &group.capture->wire32[group.requests.size()];
             group.requests.push_back(MPI_REQUEST_NULL);
             mpi(MPI_Irecv(buffer, words, datatype, peer, tag,
@@ -392,14 +391,8 @@ static void fieldAdd(Runtime *rt, Word step, Word dest, Word left, Word right, W
         else life.event("field-add", step, dest, left, right);
         const auto &a = *rt->fields.at(left);
         const auto &b = *rt->fields.at(right);
-        require(a.size() == b.size(), "field membership mismatch");
         auto field = std::make_shared<Field>();
-        auto y = b.begin();
-        for (const auto &[pid, x] : a) {
-            require(pid == y->first, "field PID mismatch");
-            field->emplace_hint(field->end(), pid, fieldOp(x, y->second, type, op));
-            ++y;
-        }
+        field->combine(a, b, type, op);
         rt->publish(step, dest, std::move(field));
         const auto &trace = rt->world.protocolTrace;
         if (trace)
@@ -505,12 +498,12 @@ static void fpReduce(Runtime *rt, Word step, Word dest, Word src, Word root, Wor
                 trace.event("fp-add", step, dest, stride, left, right, lhs, rhs, sum);
                 lhs = sum;
             }
-            if (b == rank) require(partials->erase(right) == 1, "missing reduction input");
         }
+        partials->retire(stride, n - receives);
         life.event("fp-end", step, dest, stride);
     }
     const bool owner = static_cast<Word>(rank) == root;
-    require(owner ? partials->size() == 1 && partials->count(0) : partials->empty(),
+    require(owner ? partials->size() == 1 && partials->begin()->first == 0 : partials->empty(),
             "invalid final reduction membership");
     rt->publish(step, dest, std::move(partials));
     if (owner) trace.event("root", step, dest, 0, rt->fields.at(dest)->at(0));
@@ -538,7 +531,8 @@ static void reduce(Runtime *rt, Word step, Word dest, Word src, Word root, Word 
         mpi(MPI_Reduce(&local, &total, count, MPI_UINT64_T, MPI_SUM, static_cast<int>(root), MPI_COMM_WORLD));
         trace.event("reduce", step, dest, src, root, count, local);
         auto field = std::make_shared<Field>();
-        if (rt->world.rank == static_cast<int>(root)) field->emplace(0, total);
+        const Word zero = 0;
+        if (rt->world.rank == static_cast<int>(root)) field->initialize(&zero, 1, 1, total);
         rt->publish(step, dest, std::move(field));
         if (trace)
             for (const auto &[pid, value] : *rt->fields.at(dest))
@@ -574,8 +568,7 @@ static void broadcast(Runtime *rt, Word step, Word dest, Word src, Word root, Wo
         trace.event("broadcast", step, dest, src, root, type, value);
         rt->flow.replica = value; // Also on ranks whose local PID set is empty.
         auto field = std::make_shared<Field>();
-        for (Word i = 0; i < count; ++i) field->emplace_hint(field->end(), pids[i], value);
-        require(field->size() == count, "duplicate broadcast PID");
+        field->initialize(pids, count, 1, value);
         rt->publish(step, dest, std::move(field));
         if (trace)
             for (const auto &[pid, bits] : *rt->fields.at(dest))

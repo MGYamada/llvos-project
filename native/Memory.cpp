@@ -20,10 +20,10 @@ MPI_Aint bytes(Word count) {
 }
 // Charge a fixed loop cost per word and bound the number of span calls.
 // Inline execution keeps the same future and loan until the explicit wait.
-std::future<Word> schedule(Pool &pool, Word words, Word spans, Word instructions,
+std::future<Word> schedule(Runtime &rt, Word words, Word spans, Word instructions,
                            std::packaged_task<Word()> job) {
-    if (spans > 64 || instructions > 32 || words > 65536 / (instructions + 3))
-        return pool.submit(std::move(job));
+    if (!inlineRange(words, spans, instructions, !rt.pending.empty()))
+        return rt.pool.submit(std::move(job));
     auto done = job.get_future();
     job();
     return done;
@@ -85,7 +85,7 @@ void Memory::launch(Word id, const Word *d, RangeWorker range, Word cost) {
         localCount += row[1];
         spans.push_back({row[0], row[1], row[2]});
     }
-    auto task = schedule(rt.pool, localCount, d[6], cost, std::packaged_task<Word()>(
+    auto task = schedule(rt, localCount, d[6], cost, std::packaged_task<Word()>(
         [base = a.base, range, indexed, value, spans = std::move(spans)] {
             Word completed = 0;
             for (const auto &s : spans) {
@@ -157,7 +157,7 @@ void Memory::stencil(Word id, const Word *d, Worker worker, RangeWorker range, W
                              " send=%d recv=%d\n", world.rank, id, e.boundary, e.peer, e.peer);
     }
 
-    auto task = schedule(rt.pool, packed, d[5], cost, std::packaged_task<Word()>(
+    auto task = schedule(rt, packed, d[5], cost, std::packaged_task<Word()>(
         [in = src.base, out = dst.base, worker, range, type, spans = std::move(spans)] {
             Word completed = 0;
             for (const auto &s : spans) {
@@ -490,7 +490,7 @@ void Memory::execute(Word index, const Word *d, Word n, Worker worker, RangeWork
         Word sum = transfer(w, 0);
         auto field = std::make_shared<Field>();
         if (world.rank == w.borrower) {
-            field->emplace(w.user, sum);
+            field->initialize(&w.user, 1, 1, sum);
             trace.event("result", step, id, sum);
         }
         rt.publish(step, d[2], std::move(field));
@@ -535,8 +535,7 @@ void Memory::execute(Word index, const Word *d, Word n, Worker worker, RangeWork
         auto values = filling ? rt.fields.at(field) : std::make_shared<Field>();
         // Include every owned PID in a sum, even those with no intersection.
         require(!filling || d[3] == 0, "invalid shard fill");
-        for (Word i = 0; i < d[3]; ++i)
-            require(values->emplace(d[5 + i], 0).second, "duplicate shard PID");
+        if (!filling) values->initialize(d + 5, d[3]);
         for (Word i = 0; i < d[4]; ++i) {
             const auto row = d + 5 + d[3] + 3 * i;
             const Word pid = row[0], offset = row[1], count = row[2];
