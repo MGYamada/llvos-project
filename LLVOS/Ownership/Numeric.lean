@@ -137,7 +137,7 @@ theorem Sound.alloc (h : Sound env m) (ok : fresh env v.region (.region v.total 
     exact ⟨by simpa [update, ne] using live, pos, stop⟩
 
 theorem Sound.free (h : Sound env m) {n shared} (old : env.slots[i]? = some (.region n shared))
-    (ok : reserve env ⟨i, n, 0, n, shared⟩ .write = .ok ()) :
+    (ok : reserve env ⟨i, n, 0, n, shared, none⟩ .write = .ok ()) :
     Sound (env.set! i .consumed) (update m (.memory (.free i))) := by
   have prior {j x} (p : HeldAt (env.set! i .consumed) j x) : HeldAt env j x := by
     simp only [HeldAt, Env.set!, Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds] at p
@@ -160,7 +160,7 @@ theorem Sound.free (h : Sound env m) {n shared} (old : env.slots[i]? = some (.re
       rw [← h.regions_eq, eq] at live
       simp [regions, old, allocation] at live
       have disjoint := (reserve_ok ok).compatible (prior hx)
-      have overlap := Loan.task_blocks_window ⟨i, n, 0, n, shared⟩ x eq.symm
+      have overlap := Loan.task_blocks_window ⟨i, n, 0, n, shared, none⟩ x eq.symm
         (by simp only [Slice.stop]; omega) (by simp only [Slice.stop] at *; omega)
       exact Bool.noConfusion (disjoint.symm.trans overlap)
     exact ⟨by simpa [update, ne] using live, pos, stop⟩

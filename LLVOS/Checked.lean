@@ -35,17 +35,33 @@ inductive Slot where
 
 /-- Site numbers never change. Only outstanding loans are visited when
     reserving a range, finding an epoch, or settling returned windows.
-    The proof field prevents a missing site from hiding a conflict. -/
+    Coverage prevents hidden conflicts. A site occurs at most once, so
+    removing a loan can stop at its first occurrence. -/
 structure Env where
   slots : Array Slot := #[]
   active : List Nat := []
+  distinct : active.Nodup := by simp
+  bound : ∀ i ∈ active, i < slots.size := by simp
   covers : ∀ {i s}, slots[i]? = some s → s.loan.isSome → i ∈ active := by simp
 
 namespace Env
 
 @[expose] def push (e : Env) (s : Slot) : Env :=
   let active := if s.loan.isSome then e.slots.size :: e.active else e.active
-  { slots := e.slots.push s, active, covers := by
+  { slots := e.slots.push s, active
+    distinct := by
+      unfold active
+      split
+      · exact List.nodup_cons.mpr ⟨fun h => Nat.lt_irrefl _ (e.bound _ h), e.distinct⟩
+      · exact e.distinct
+    bound := by
+      intro i mem
+      rw [Array.size_push]
+      suffices i = e.slots.size ∨ i ∈ e.active from this.elim
+        (fun eq => eq.symm ▸ Nat.lt_succ_self _) (fun old => Nat.lt_succ_of_lt (e.bound i old))
+      unfold active at mem
+      split at mem <;> simp_all
+    covers := by
       intro i b found loan
       rw [Array.getElem?_push] at found
       split at found
@@ -56,27 +72,58 @@ namespace Env
         unfold active
         split <;> simp [old] }
 
+/-- A deferred contribution stays at its original active site. Its slot
+    changes from open to returned without dropping and reinserting a loan. -/
 @[expose] def set! (e : Env) (i : Nat) (s : Slot) : Env :=
-  let rest := e.active.filter (· != i)
-  let active := if s.loan.isSome then i :: rest else rest
-  { slots := e.slots.set! i s, active, covers := by
+  let active := if s.loan.isSome && i < e.slots.size then
+      if (e.slots[i]?.bind Slot.loan).isSome then e.active else i :: e.active.erase i
+    else e.active.erase i
+  { slots := e.slots.set! i s, active
+    distinct := by
+      unfold active
+      split
+      · split
+        · exact e.distinct
+        · exact List.nodup_cons.mpr ⟨e.distinct.not_mem_erase, e.distinct.erase _⟩
+      · exact e.distinct.erase _
+    bound := by
+      intro j mem
+      simp only [Array.set!_eq_setIfInBounds, Array.size_setIfInBounds]
+      unfold active at mem
+      split at mem
+      next live =>
+        split at mem
+        · exact e.bound _ mem
+        rcases List.mem_cons.mp mem with rfl | h
+        · simp only [Bool.and_eq_true, decide_eq_true_eq] at live
+          exact live.2
+        · exact e.bound j (List.mem_of_mem_erase h)
+      · exact e.bound j (List.mem_of_mem_erase mem)
+    covers := by
       intro k b found loan
       rw [Array.set!_eq_setIfInBounds, Array.getElem?_setIfInBounds] at found
       split at found
-      · split at found
-        · cases found
-          simp [active, *]
+      next same =>
+        subst k
+        split at found
+        next valid =>
+          cases found
+          simp only [active, loan, valid, decide_true, Bool.and_self, ite_true]
+          split
+          next prior =>
+            obtain ⟨x, site, held⟩ := Option.bind_eq_some_iff.mp (Option.isSome_iff_exists.mp prior).choose_spec
+            exact e.covers site (by simp [held])
+          · exact List.mem_cons_self
         · contradiction
       next ne =>
         have old := e.covers found loan
+        have mem := (List.mem_erase_of_ne (Ne.symm ne)).mpr old
         unfold active
-        split <;> simp [rest, old, Ne.symm ne] }
-
-theorem consume_set (e : Env) (i : Nat) (s : Slot) :
-    (e.set! i .consumed).set! i s = e.set! i s := by
-  simp [set!, Array.set!_eq_setIfInBounds, Array.setIfInBounds_setIfInBounds,
-    Slot.loan, List.filter_filter]
-  rfl
+        split
+        · split
+          · exact old
+          · exact List.mem_cons_of_mem _ mem
+        · exact mem }
 
 @[expose] def compatible (e : Env) (l : Loan) : Bool :=
   e.active.all fun i => (e.slots[i]?.bind Slot.loan).all l.compatible
@@ -140,22 +187,21 @@ end Env
   let some (.window w) := env.slots[id]? | throw s!"expected open window at site {id}"
   return w
 
-@[expose] def activeEpoch (env : Env) (region : Nat) : Option Nat :=
+@[expose] def activeEpoch (env : Env) (region : Nat) (closing : Option Nat := none) : Option Nat :=
   -- All open additive handles on this allocation share the same epoch.
   env.active.findSome? fun (i : Nat) => match env.slots[i]? with
-    | some (.window w) => if w.view.region == region then w.right.group? else none
+    | some (.window w) => if w.view.region == region && closing != some i then w.right.group? else none
     | _ => none
 
 @[expose] def close (env : Env) (id : Nat) (commit : Bool) : Except String Env := do
   let w ← window env id
-  let env := env.set! id .consumed
   let some group := w.right.group? | do
     unless commit do throw "ordinary window must close immediately"
-    return env
-  let last := (activeEpoch env w.view.region).isNone
+    return env.set! id .consumed
+  let last := (activeEpoch env w.view.region (some id)).isNone
   unless commit == last do throw "incorrect accumulation commit boundary"
   if !last then return env.set! id (.returned w)
-  return env.settle group
+  return (env.set! id .consumed).settle group
 
 @[expose] def memory (p : Program) (env : Env) (op : MemoryOp) : Except String Env := do
   match op with
@@ -168,7 +214,7 @@ end Env
     reserve env v .write
     fresh env ticket (.task v)
   | .startRead id v =>
-    unless v.first == 0 && v.count == v.total && 2 ≤ v.count do
+    unless v.first == 0 && v.count == v.total && (v.ty.isFloat || 2 ≤ v.count) do
       throw "neighbors requires a complete input of at least two words"
     reserve env v .read
     fresh env id (.inputRead v)
@@ -216,7 +262,7 @@ end Env
   | .close id commit => close env id commit
   | .free id =>
     let some (.region total shared) := env.slots[id]? | throw s!"invalid allocation {id}"
-    reserve env ⟨id, total, 0, total, shared⟩ .write
+    reserve env ⟨id, total, 0, total, shared, none⟩ .write
     return env.set! id .consumed
 
 @[expose] def step (p : Program) (env : Env) (op : Op) : Except String Env := do
@@ -250,6 +296,9 @@ end Env
       throw (if let .fpField _ _ _ _ .mul := op then "field.mul requires two full fields"
              else "field.add requires two full fields")
     fresh env dest (.field .all .owned)
+  | .broadcast dest src =>
+    unless (← field env src).1 == .one 0 do throw "broadcast requires a PID 0 result"
+    fresh env dest (.field .all .owned)
   | .reduce dest src | .fpReduce dest src _ =>
     unless (← field env src).1 == .all do throw "reduction needs a full field"
     fresh env dest (.field (.one 0) .owned)
@@ -268,6 +317,10 @@ private def header (p : Program) : Except String Unit := do
   -- halves must be adjacent at launch and the return must follow its wait.
   for op in p.ops, i in [:p.ops.size] do
     match op with
+    | .broadcast _ src =>
+      unless i > 0 && (match p.ops[i-1]? with
+        | some (.reduce id _) | some (.fpReduce id ..) => id == src
+        | _ => false) do throw "broadcast must follow its reduction"
     | .memory (.startRead id _) =>
       let some (.memory (.stencil ticket ..)) := p.ops[i+1]? | throw "missing stencil launch"
       unless ticket == id+1 do throw "wrong stencil ticket"
@@ -375,12 +428,15 @@ def configure (p : CheckedProgram) (placement hostLimit disabled : Option String
   ({ p.program with launch? := some policy } : Program).check
 
 /-- Bump on changes to the embedded program or native adapter ABI. -/
-def imageVersion : Nat := 6
+def imageVersion : Nat := 7
 
 private def encodeAt (p : CheckedProgram) (version : Nat) : String :=
   (Json.mkObj [("version", toJson version), ("program", toJson p.program)]).compress
 
 def encode (p : CheckedProgram) : String := p.encodeAt imageVersion
+
+/-- Before range callbacks and the new language operations. Offline replay only. -/
+def imageV6 (p : CheckedProgram) : String := p.encodeAt 6
 
 /-- Before typed workers and floating-point fields. Offline replay only. -/
 def imageV5 (p : CheckedProgram) : String := p.encodeAt 5

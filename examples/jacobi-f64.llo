@@ -1,0 +1,31 @@
+; One step of x'[i] = (1 + x[i-1] + x[i+1]) / 2, padded by +0.
+system @cells = ring 5
+
+define f64 @seed(f64 %i) {
+  %x = fadd f64 %i, 1.0
+  ret f64 %x
+}
+
+define f64 @jacobi(f64 %neighbors) {
+  %sum = fadd f64 %neighbors, 1.0
+  %next = fmul f64 %sum, 0.5
+  ret f64 %next
+}
+
+define llo @boot() {
+  %x = alloc f64 16 across all
+  %y = alloc f64 16 across all
+  %init = launch @seed(f64 %index) write %x
+  wait %init
+
+  %step = launch @jacobi(f64 neighbors %x) write %y
+  wait %step
+  release %x
+
+  %w = borrow.window read %y from 7 count 1 on 0
+  %v = window.load f64 %w
+  close %w
+  print f64 %v
+  release %y
+  ret void
+}

@@ -25,6 +25,10 @@ def exercise(c):
         redirects.append(">/dev/full")
     fixture = ROOT / "tests/fixtures/v0.1.0"
     source = ROOT / "examples/mixed.llo"
+    # A dash-prefixed filename can still be passed explicitly as a path.
+    (c.root / "-hello.llo").write_text(path.read_text())
+    run([c.compiler, "./-hello.llo"], cwd=c.root, env=c.env)
+    check((c.root / "a.out").is_file(), "missing default linked output")
     commands = [reference, [c.compiler, "--check", path], [c.compiler, "--check", path, "--json"],
                 [c.compiler, "--version"], [c.compiler, "--help"]]
     commands.extend([c.compiler, "--emit-" + kind, source, 2, 0]

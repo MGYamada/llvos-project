@@ -50,8 +50,8 @@ class Memory {
     std::map<Word, const Arena *> stencilReads;
 
     void allocate(Word id, bool shared, Word count);
-    void launch(Word id, const Word *data, Worker worker);
-    void stencil(Word id, const Word *data, Worker worker);
+    void launch(Word id, const Word *data, RangeWorker range, Word cost);
+    void stencil(Word id, const Word *data, Worker worker, RangeWorker range, Word cost, Word type);
     void await(Word id);
     void borrow(Word id, const Word *data);
     Word transfer(Window &window, Word value);
@@ -65,7 +65,7 @@ class Memory {
 public:
     explicit Memory(Runtime &runtime)
         : rt(runtime), world(runtime.world), trace(world.windowTrace), life(world.lifetimeTrace) {}
-    void execute(Word index, const Word *data, Word length, Worker worker);
+    void execute(Word index, const Word *data, Word length, Worker worker, RangeWorker range);
     bool empty() const { return arenas.empty() && windows.empty() && tasks.empty() && stencilReads.empty(); }
     size_t taskCount() const { return tasks.size(); }
     size_t windowCount() const { return windows.size(); }

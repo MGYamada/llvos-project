@@ -126,6 +126,7 @@ theorem Direct.boundary (d : Direct S n) (e : Port S) (y : S.Node)
 inductive Collective (Root : Type) where
   | join (ticket : Nat) (members : Target) (dest : Option Nat)
   | sum (site input : Nat) (root : Root)
+  | broadcast (site input : Nat) (root : Root)
   deriving Repr, DecidableEq, Lean.ToJson, Lean.FromJson
 
 /-- Global steps carry an actual FinSystem exchange and a logical root.
@@ -204,6 +205,7 @@ def pairRounds (nodes : Nat) (owner : Nat → Fin n) (r : Fin n) (pids : List Na
 def Direct.collective (d : Direct S n) : Collective S.Node → Collective Nat
   | .join ticket members dest => .join ticket members dest
   | .sum site input root => .sum site input (d.rank root)
+  | .broadcast site input root => .broadcast site input (d.rank root)
 
 def Direct.channels (d : Direct S n) (e : Port S) (r : Fin n) : List Channel :=
   (d.placement.fiber r).map (d.channel e)
@@ -390,6 +392,7 @@ private def bindStep (root : S.Node) (exchange : Option (Direction → Port S)) 
   | .fpField id a b ty op => .ok (.fpField id a b ty op)
   | .fpReduce id src ty => .ok (.fpReduce id src ty)
   | .reduce id src => .ok (.world (.sum id src root))
+  | .broadcast id src => .ok (.world (.broadcast id src root))
   | .print id => .ok (.print id)
   | .release id => .ok (.release id)
   | .memory op => .ok (.memory op)
@@ -453,6 +456,7 @@ def bind (p : CheckedProgram) (n : Nat) :
   | .exchange ticket input dir _ => .exchange ticket input dir
   | .world (.join ticket members dest) => .wait ticket members dest
   | .world (.sum site input _) => .reduce site input
+  | .world (.broadcast site input _) => .broadcast site input
   | .fieldAdd dest a b => .fieldAdd dest a b
   | .fpField dest a b ty op => .fpField dest a b ty op
   | .fpReduce dest src ty => .fpReduce dest src ty

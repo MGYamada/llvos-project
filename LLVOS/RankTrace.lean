@@ -55,7 +55,13 @@ private def integerWorker (worker : Worker) : Bool :=
     step matches .binary ..
 
 private def images (p : CheckedProgram) (legacyWindow : Bool) : List (Nat × String) :=
-  let typed := [(CheckedProgram.imageVersion, p.encode)]
+  let newest := [(CheckedProgram.imageVersion, p.encode)]
+  let recent := p.program.ops.any fun op => match op with
+    | .broadcast .. => true
+    | .memory (.alloc v) => v.ty.isFloat
+    | _ => false
+  if recent then newest else
+  let typed := newest ++ [(6, p.imageV6)]
   let integer := p.program.workers.all integerWorker && p.program.ops.all fun op =>
     match op with
     | .fpField .. | .fpReduce .. => false

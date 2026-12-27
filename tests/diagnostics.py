@@ -70,7 +70,7 @@ def floating(path):
     xs = ["%j = spawn @fp(f32 0.1) on all", "%xs = wait %j"]
     for op, hint in [("print f64 %xs", "print f32 %xs"), ("%s = reduce.add i64 %xs", "reduce.add f32"),
                      ("%e = iexchange f64 %xs to next", "iexchange f32"), ("%r = field.add f64 %xs, %xs", "fpext"),
-                     ("%k = spawn @identity(i64 %xs) on all", "i64"), ("%a = alloc f32 8 across all", "i64")]:
+                     ("%k = spawn @identity(i64 %xs) on all", "i64"), ("%a = alloc f16 8 across all", "f32")]:
         problem(source(*xs, op), 8, hint)
     for op in ["shard.fill i64 %xs to %a", "%k = launch @fp(i64 %index) write %a"]:
         problem(source(*xs, ALLOC, op), 9, "i64")
@@ -78,6 +78,18 @@ def floating(path):
                    "%k = launch @fp(i64 neighbors %a) write %b"), 10, "i64")
     problem(source(*xs, ALLOC, "%w = borrow.window add %a on all", "window.add i64 %xs to %w"), 10, "i64")
     problem(boot(*FIELD, "%x = field.mul i64 %v, %v"), 5, "uitofp")
+    region = "%x = alloc f32 4 across all"
+    for op, hint in [("%k = launch @identity(i64 %index) write %x", "f32"),
+                     ("%k = launch @fp(f64 1.0) write %x", "f32"),
+                     ("%w = borrow.window add %x on 0", "window.load"),
+                     ("%w = borrow.window read %x on 0", "count 1"),
+                     ("%s = shard.sum i64 %x", "window.load")]:
+        problem(source(region, op), 7, hint)
+    problem(source(region, "%a = alloc f64 4 across all",
+                   "%j = launch @fp(f32 neighbors %a) write %x"), 8, "alloc f32")
+    for op in ["%s = window.load f64 %w", "%s = window.sum i64 %w"]:
+        problem(source(region, "%w = borrow.window read %x from 1 count 1 on 0", op), 8,
+                "window.load f32")
 
 
 def cases(path):

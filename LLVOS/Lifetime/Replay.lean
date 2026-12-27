@@ -203,6 +203,10 @@ def body (plan : Protocol.Plan S n) (s : Window.Schedule plan.transport ops)
       out := out.push ⟨"fp-begin", i, dest, #[src, ty.code]⟩
       out := fpRounds i dest r.val localPlan.rounds out
       out := out.push ⟨"field", i, dest, #[(localPlan.pids.contains 0).toNat]⟩
+    | .world (.broadcast dest src root) =>
+      fields := dest :: fields
+      out := out.push ⟨"broadcast", i, dest, #[src, root, (localPlan.ty src).code]⟩
+      out := out.push ⟨"field", i, dest, #[localPlan.pids.length]⟩
     | .world (.sum dest _ root) =>
       fields := dest :: fields
       out := out.push ⟨"field", i, dest, #[if r.val == root then 1 else 0]⟩

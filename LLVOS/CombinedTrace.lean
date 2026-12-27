@@ -22,7 +22,7 @@ structure Use where
   kind : String
 
 private def source (field : Nat) : Op → Option String
-  | .fieldAdd id .. | .fpField id .. | .exchange id .. | .spawn id ..
+  | .broadcast id .. | .fieldAdd id .. | .fpField id .. | .exchange id .. | .spawn id ..
   | .memory (.shardSum _ id) => if id == field then some "published" else none
   | .reduce id _ | .fpReduce id .. => if id == field then some "root" else none
   | _ => none

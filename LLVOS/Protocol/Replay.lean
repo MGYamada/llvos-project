@@ -158,6 +158,11 @@ def expected (plan : Plan S n) (inputs : Inputs) (r : Fin n) : Except String Tra
         out := out.push ⟨"published", i, dest, #[pid, ← value inputs dest pid]⟩
     | .fpReduce dest src ty =>
       out ← pairwise inputs projection pids r.val i dest src ty out
+    | .world (.broadcast dest src root) =>
+      let bits ← value inputs src 0
+      out := out.push ⟨"broadcast", i, dest, #[src, root, (projection.ty src).code, bits]⟩
+      for pid in pids do
+        out := out.push ⟨"published", i, dest, #[pid, bits]⟩
     | .world (.sum dest src root) =>
       let mut sum : UInt64 := 0
       for pid in pids do

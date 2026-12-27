@@ -177,14 +177,18 @@ def Arg.scalar (r n pid m : Nat) : Arg → Option UInt64
   | .lit v => some v
   | .field _ => none
 
-/-- A subrange in i64 elements. The allocation ID is never reused. -/
+/-- Each element occupies a 64-bit slot. Omitting the type for integer
+    slices preserves the canonical bytes of earlier images. -/
 structure Slice where
   region : Nat
   total : Nat
   first : Nat
   count : Nat
   shared : Bool
+  element? : Option ScalarType := none
   deriving DecidableEq, Repr, FromJson, ToJson
+
+def Slice.ty (v : Slice) : ScalarType := v.element?.getD .i64
 
 def Slice.stop (x : Slice) := x.first + x.count
 def Slice.bytes (x : Slice) : Memory.Range := ⟨8 * x.first, 8 * x.count⟩
@@ -238,6 +242,7 @@ inductive Op where
   | fpField (dest left right : Nat) (ty : ScalarType) (op : FieldOp)
   | fpReduce (dest src : Nat) (ty : ScalarType)
   | reduce (dest src : Nat)
+  | broadcast (dest src : Nat)
   | print (field : Nat)
   | release (field : Nat)
   | memory (action : MemoryOp)

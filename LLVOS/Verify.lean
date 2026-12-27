@@ -36,7 +36,7 @@ structure Environment where
   clock : Nat := 0
   loans : List (String × Binding) := []
   covers : ∀ {k i b}, table[k]? = some (i, b) → b.loan.isSome → (k, b) ∈ loans := by simp
-  agrees : ∀ {k b}, (k, b) ∈ loans → table[k]?.map Prod.snd = some b := by simp
+  agrees : ∀ {k b}, (k, b) ∈ loans → table[k]?.map Prod.snd = some b ∧ b.loan.isSome := by simp
   distinct : (loans.map Prod.fst).Nodup := by simp
 
 def Environment.active (e : Environment) : List String := e.loans.map Prod.fst
@@ -50,7 +50,7 @@ def Environment.entries (e : Environment) : List (String × Binding) :=
 /-- A fresh SSA name cannot shadow an active loan. Replacing an existing
     name removes exactly its old entry, without any lookups during scans. -/
 def Environment.without (e : Environment) (k : String) : List (String × Binding) :=
-  if e.table[k]?.isSome then e.loans.eraseP (fun p => k == p.1) else e.loans
+  if ((e.lookup k).bind Binding.loan).isSome then e.loans.eraseP (fun p => k == p.1) else e.loans
 
 theorem Environment.keys_without (e : Environment) (k : String) :
     (e.without k).map Prod.fst = e.active.erase k := by
@@ -68,8 +68,8 @@ theorem Environment.keys_without (e : Environment) (k : String) :
     apply List.erase_of_not_mem
     intro mem
     obtain ⟨⟨a,b⟩, h, rfl⟩ := List.mem_map.mp mem
-    have found := e.agrees h
-    simp [Option.not_isSome_iff_eq_none.mp absent] at found
+    obtain ⟨found, loan⟩ := e.agrees h
+    simp [lookup, found, loan] at absent
 
 theorem Environment.mem_without (e : Environment) (k a : String) (v : Binding) :
     (a, v) ∈ e.without k ↔ a ≠ k ∧ (a, v) ∈ e.loans := by
@@ -102,7 +102,7 @@ def Environment.set (e : Environment) (k : String) (b : Binding) : Environment w
     by_cases h : k = a
     · subst a
       split at mem <;> simp [mem_without] at mem
-      simp [mem]
+      simp_all
     · rw [ite_eq_right h]
       apply e.agrees
       split at mem <;> simp [mem_without, Ne.symm h] at mem <;> exact mem
@@ -142,7 +142,9 @@ def Context.set (c : Context) (name : String) (b : Binding) : Context :=
   { c with env := c.env.set name b }
 
 def Context.fresh (c : Context) (v : String) : Except Diagnostic Unit := do
-  Parser.name '%' v
+  -- The internal reduction temporary contains a space, which cannot
+  -- occur inside a source token. Validate its user-supplied suffix too.
+  Parser.name '%' (v.dropPrefix "root ").toString
   if ["%pid", "%nodes", "%rank", "%size", "%index"].contains v || (c.env.lookup v).isSome then
     throw <| diagnostic .duplicateName s!"duplicate or reserved name {v}" [v]
 
@@ -380,6 +382,9 @@ def windowSpec (c : Context) (layout : Layout) (v : Slice) (access : String)
     | ["via", "rma"] => pure Route.rma
     | ["via", "shared"] => pure Route.shared
     | _ => throw <| diagnostic .windowMode "expected via local, shared, rma or messages"
+  if v.ty.isFloat && (right != .read || range.val.count != 1) then
+    throw <| diagnostic .typeMismatch "floating windows require a one-word read" []
+      (some s!"Use 'borrow.window read %region from OFFSET count 1 on PID' and 'window.load {v.ty} %w'")
   let w : Window := ⟨range.val, user, right, route⟩
   w.checkMode.mapError (diagnostic .windowMode ·)
   return ⟨w, range.property⟩
@@ -389,7 +394,7 @@ def windowSpec (c : Context) (layout : Layout) (v : Slice) (access : String)
 inductive Instruction where
   | split (left right src cut : String)
   | merge (dst left right : String)
-  | alloc (dst : String) (n : Nat) (shared : Bool)
+  | alloc (dst : String) (n : Nat) (shared : Bool) (element : Option ScalarType)
   | startRead (job src : String)
   | stencil (job dst : String) (worker : Nat)
   | finishRead (job : String)
@@ -402,10 +407,11 @@ inductive Instruction where
   | wait (job : String) (dest : Option String)
   | fieldAdd (dest : String) (left right : Nat)
   | reduce (dest : String) (field : Nat)
+  | broadcast (dest : String) (field : Nat) (ty : ScalarType)
   | fpField (dest : String) (left right : Nat) (ty : ScalarType) (op : FieldOp)
   | fpReduce (dest : String) (field : Nat) (ty : ScalarType)
   | print (field : Nat)
-  | sum (dest : String) (handle : Nat) (user : Target)
+  | sum (dest : String) (handle : Nat) (user : Target) (ty : ScalarType)
   | shardSum (dest src : String)
   | shardFill (dst : String) (field : Nat)
   | put (handle : Nat) (value : UInt64)
@@ -414,13 +420,14 @@ inductive Instruction where
 def forms : String → List String
   | "split" => ["%left, %right = split %region at COUNT"]
   | "merge" => ["%region = merge %left, %right"]
-  | "alloc" => ["%region = alloc i64 COUNT across all"]
-  | "alloc.shared" => ["%region = alloc.shared i64 COUNT across all"]
-  | "launch" => ["%job = launch @worker(i64 ARG) write %region",
-      "%job = launch @worker(i64 neighbors %input) write %output"]
+  | "alloc" => ["%region = alloc TYPE COUNT across all"]
+  | "alloc.shared" => ["%region = alloc.shared TYPE COUNT across all"]
+  | "launch" => ["%job = launch @worker(TYPE ARG) write %region",
+      "%job = launch @worker(TYPE neighbors %input) write %output"]
   | "borrow.window" => ["%w = borrow.window RIGHT %region [from OFFSET count LENGTH] on PID [via ROUTE]"]
   | "shard.sum" => ["%v = shard.sum i64 %region"]
   | "shard.fill" => ["shard.fill i64 %field to %region"]
+  | "window.load" => ["%v = window.load TYPE %w"]
   | "window.sum" => ["%v = window.sum i64 %w"]
   | "window.put" => ["window.put i64 LITERAL to %w"]
   | "window.add" => ["window.add i64 ARG to %w"]
@@ -433,7 +440,7 @@ def forms : String → List String
      "%n, %s, %w, %e = iexchange TYPE %v to neighbors [via host]"]
   | "field.add" => ["%v = field.add TYPE %left, %right"]
   | "field.mul" => ["%v = field.mul f32 %left, %right", "%v = field.mul f64 %left, %right"]
-  | "reduce.add" => ["%v = reduce.add TYPE %field"]
+  | "reduce.add" => ["%v = reduce.add TYPE %field [on all]"]
   | "print" => ["print i64 %field", "print f32 %field", "print f64 %field"]
   | "release" => ["release %name"]
   | "ret" => ["ret void"]
@@ -465,16 +472,32 @@ def findWorker (p : Parser.Source) (fn : String) : Except Diagnostic (Nat × Wor
 def memoryType (op ty : String) : Except Diagnostic Unit := do
   unless ty == "i64" do
     throw <| diagnostic .typeMismatch s!"{op} requires i64, got {ty}" []
-      (some "Use i64 for memory operations. Process floating fields with 'spawn' instead")
+      (some "Use i64 for this operation. Read a single floating word with 'window.load'")
 
-def memoryWorker (p : Parser.Source) (fn ty : String) : Except Diagnostic Nat := do
-  memoryType "launch" ty
+def memoryWorker (p : Parser.Source) (c : Context) (fn ty dst : String) (index : Bool)
+    (input : Option String := none) : Except Diagnostic (Nat × ScalarType) := do
   let (k, w) ← findWorker p fn
-  unless w.input == .i64 && w.output == .i64 do
+  let arg ← Parser.scalarType ty
+  let out ← c.view dst
+  let expected := out.ty
+  let hint := match input with
+    | some src => s!"Use 'launch @worker({expected} neighbors {src}) write {dst}' with matching regions and worker"
+    | none => s!"Use 'launch @worker({expected} ARG) write {dst}' with a worker returning {expected}"
+  unless w.input == arg && w.output == expected && (arg == expected || (index && arg == .i64)) do
     throw <| diagnostic .typeMismatch
-      s!"launch requires an i64 worker, but {fn} takes {w.input} and returns {w.output}" [fn]
-      (some "Use a worker with i64 input and output for launch and stencils")
-  return k
+      s!"{fn} takes {w.input} and returns {w.output}, launch supplies {arg} and writes {expected}" [dst] (some hint)
+  if let some src := input then
+    let region ← c.view src
+    unless region.ty == expected do
+      throw <| diagnostic .typeMismatch s!"neighbors reads {region.ty} and writes {expected}" [src, dst]
+        (some s!"Allocate {src} with 'alloc {expected} COUNT across all'")
+  return (k, arg)
+
+def integerRegion (c : Context) (src : String) : Except Diagnostic Unit := do
+  let region ← c.view src
+  if region.ty.isFloat then
+    throw <| diagnostic .typeMismatch s!"expected an i64 region, got {region.ty}" [src]
+      (some s!"Use 'window.load {region.ty} %w' on a one-word read window or allocate i64 storage")
 
 def resolve (p : Parser.Source) (c : Context) (words : List String) :
     Except Diagnostic Instruction := do
@@ -483,32 +506,43 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
   | [dest, "=", "merge", a, ",", b] => return .merge dest a b
   | [v, "=", alloc, ty, count, "across", "all"] =>
     unless alloc == "alloc" || alloc == "alloc.shared" do throw (malformed words)
-    memoryType alloc ty
+    let element ← Parser.scalarType ty
     return .alloc v (← Parser.number count (2^60-1)) (alloc == "alloc.shared")
+      (if element.isFloat then some element else none)
   | ["stencil input", job, src] => return .startRead job src
   | ["stencil return", job] => return .finishRead job
-  | [job, "=", "launch", fn, "(", ty, "neighbors", _, ")", "write", dst] =>
-    return .stencil job dst (← memoryWorker p fn ty)
+  | [job, "=", "launch", fn, "(", ty, "neighbors", src, ")", "write", dst] =>
+    return .stencil job dst (← memoryWorker p c fn ty dst false (some src)).1
   | [v, "=", "launch", fn, "(", ty, x, ")", "write", dst] =>
-    let k ← memoryWorker p fn ty
+    let (k, argTy) ← memoryWorker p c fn ty dst (x == "%index")
     let arg ← if x == "%index" then pure none
+      else if argTy.isFloat then some <$> Parser.typedLiteral argTy x
       else some <$> literalArg x "launch takes a literal or %index, or use neighbors %input for a stencil"
     return .launch v dst k arg
   | v :: "=" :: "borrow.window" :: access :: src :: rest =>
     return .borrow v src access rest
   | [v, "=", "shard.sum", ty, src] =>
     memoryType "shard.sum" ty
+    integerRegion c src
     return .shardSum v src
   | ["shard.fill", ty, src, "to", dst] =>
     memoryType "shard.fill" ty
     let (id, t) ← c.typedField src .i64
     unless t == .all do
       throw <| diagnostic .targetMismatch "shard.fill requires one value per logical node" [src]
+    integerRegion c dst
     return .shardFill dst id
-  | [v, "=", "window.sum", ty, win] =>
-    memoryType "window.sum" ty
+  | [v, "=", "window.sum", ty, win] | [v, "=", "window.load", ty, win] =>
     let (id, w) ← c.window win .read
-    return .sum v id w.user
+    let load := words[2]? == some "window.load"
+    let actual := w.view.ty
+    unless (← Parser.scalarType ty) == actual && (load || actual == .i64) do
+      throw <| diagnostic .typeMismatch s!"incompatible read of {actual} window {win}" [win]
+        (some s!"Use 'window.load {actual} {win}' for a single word")
+    if load && w.view.count != 1 then
+      throw <| diagnostic .invalidRange "window.load requires one word" [win]
+        (some "Borrow a range with 'from OFFSET count 1'")
+    return .sum v id w.user actual
   | ["window.put", ty, value, "to", win] =>
     memoryType "window.put" ty
     let (id, _) ← c.window win .write
@@ -559,6 +593,9 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
         (some "Provide one value per logical PID on each side")
     if ty.isFloat then return .fpField v left right ty (if op == "field.add" then .add else .mul)
     return .fieldAdd v left right
+  | ["broadcast root", v, root] =>
+    let (id, _, _) ← c.field root
+    return .broadcast v id (c.typeOf id)
   | [v, "=", "reduce.add", ty, src] =>
     let ty ← Parser.scalarType ty
     let (id, t) ← c.typedField src ty (some "reduce.add")
@@ -595,13 +632,13 @@ def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic 
     c.available ⟨v, .write⟩
     c.fresh dest
     return (((c.set a .consumed).set b .consumed).set dest (.view v), none)
-  | .alloc v n shared => do
+  | .alloc v n shared element => do
     if n == 0 then throw <| diagnostic .invalidRange "empty allocation" [v]
-    let view := Slice.mk c.next n 0 n shared
+    let view := Slice.mk c.next n 0 n shared element
     return (← c.define v (.view view), some (.memory (.alloc view)))
   | .startRead job src => do
     let v ← c.view src
-    unless v.first == 0 && v.count == v.total && 2 ≤ v.count do
+    unless v.first == 0 && v.count == v.total && (v.ty.isFloat || 2 ≤ v.count) do
       throw <| diagnostic .invalidRange "neighbors requires a complete input of at least two words" [src]
     c.available ⟨v, .read⟩
     c.fresh job
@@ -661,6 +698,8 @@ def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic 
     return (← c.define v (.field c.next (.one 0) .owned), some (.reduce c.next id))
   | .fpField v a b ty op => do
     return (← (c.withType ty).define v (.field c.next .all .owned), some (.fpField c.next a b ty op))
+  | .broadcast v id ty => do
+    return (← (c.withType ty).define v (.field c.next .all .owned), some (.broadcast c.next id))
   | .fpReduce v id ty => do
     return (← (c.withType ty).define v (.field c.next (.one 0) .owned), some (.fpReduce c.next id ty))
   | .print id => .ok (c, some (.print id))
@@ -672,8 +711,8 @@ def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic 
     let view ← c.view dst
     c.available ⟨view, .write⟩
     return (c, some (.memory (.shardFill view id)))
-  | .sum v id t => do
-    return (← c.define v (.field c.next t .owned), some (.memory (.sum id c.next)))
+  | .sum v id t ty => do
+    return (← (c.withType ty).define v (.field c.next t .owned), some (.memory (.sum id c.next)))
   | .put id value => .ok (c, some (.memory (.put id value)))
   | .add id users arg => .ok (c, some (.memory (.add id users arg)))
 
@@ -702,7 +741,7 @@ def State.origins (s : State) : Std.HashMap String Nat := Id.run do
     | .split a b .. => lines := (lines.insert a n).insert b n
     | .shardSum dst .. | .merge dst .. | .alloc dst .. | .launch dst .. | .stencil dst ..
     | .borrow dst .. | .spawn dst .. | .exchange dst .. | .wait _ (some dst)
-    | .fieldAdd dst .. | .reduce dst .. | .fpField dst .. | .fpReduce dst .. | .sum dst .. =>
+    | .fieldAdd dst .. | .reduce dst .. | .broadcast dst .. | .fpField dst .. | .fpReduce dst .. | .sum dst .. =>
       lines := lines.insert dst n
     | .startRead .. | .finishRead .. | .wait _ none | .close .. | .release .. | .print ..
     | .put .. | .add .. | .shardFill .. => pure ()
@@ -733,7 +772,8 @@ def State.explain (s : State) (words : List String) (d : Diagnostic) : Diagnosti
       | .close win =>
         if win == name then
           let expectation := match words with
-            | "close" :: _ | "window.put" :: _ | "window.add" :: _ | _ :: "=" :: "window.sum" :: _ =>
+            | "close" :: _ | "window.put" :: _ | "window.add" :: _ | _ :: "=" :: "window.sum" :: _
+            | _ :: "=" :: "window.load" :: _ =>
               "expected an open window. "
             | _ => ""
           return diagnostic .consumedName s!"{expectation}{name} was closed on line {n}" [name]

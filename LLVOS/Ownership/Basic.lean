@@ -44,7 +44,7 @@ theorem Distinct.set {c} (_h : Distinct c) (k : String) (b : Binding) : Distinct
   (c.set k b).env.distinct
 
 theorem Distinct.lookup {c a b} (_h : Distinct c) (mem : (a, b) ∈ c.env.loans) :
-    c.env.lookup a = some b := c.env.agrees mem
+    c.env.lookup a = some b := (c.env.agrees mem).1
 
 /-- No element enumeration. Coverage and uniqueness concern every word of
     each live allocation, independently of the number of names in scope. -/

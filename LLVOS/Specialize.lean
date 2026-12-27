@@ -54,7 +54,7 @@ private def instruction (i : Nat) : Calculation → String
     declared precision. No fast-math, reassociation or contraction flags. -/
 private def kernel (id : Nat) (w : Worker) : String := Id.run do
   let param := if w.input == .i64 then "%v0" else "%arg"
-  let mut text := s!"define internal i64 @worker{id}(i64 {param}) " ++ "{\n"
+  let mut text := s!"define internal i64 @worker{id}(i64 {param}) alwaysinline " ++ "{\n"
   text := text ++ match w.input with
     | .i64 => ""
     | .f32 => "  %lo = trunc i64 %arg to i32\n  %v0 = bitcast i32 %lo to float\n"
@@ -68,6 +68,39 @@ private def kernel (id : Nat) (w : Worker) : String := Id.run do
         "  %word = zext i32 %bits to i64\n  ret i64 %word\n"
     | .f64 => s!"  %word = bitcast double {result} to i64\n  ret i64 %word\n"
   return text ++ exit ++ "}\n\n"
+
+/-- C++ supplies only nonempty spans. For stencils it handles the two
+    edges, then passes pointers to the first interior input and output.
+    Plain launches use a stride of zero for a literal or one for %index. -/
+private def rangeKernel (id : Nat) (neighbors : Bool) (ty : ScalarType) : String :=
+  let name := if neighbors then "stencil" else "range"
+  let load := "  %before = add i64 %i, -1\n  %after = add i64 %i, 1\n" ++
+    "  %lp = getelementptr i64, ptr %in, i64 %before\n  %rp = getelementptr i64, ptr %in, i64 %after\n" ++
+    "  %left = load i64, ptr %lp\n  %right = load i64, ptr %rp\n"
+  let arg := if !neighbors then
+      if ty == .i64 then "  %offset = mul i64 %i, %stride\n  %arg = add i64 %start, %offset\n"
+      else
+        "  %indexed = icmp ne i64 %stride, 0\n  %index = add i64 %start, %i\n" ++
+        s!"  %converted = uitofp i64 %index to {scalar ty}\n" ++
+        (if ty == .f32 then "  %low = bitcast float %converted to i32\n  %bits = zext i32 %low to i64\n"
+         else "  %bits = bitcast double %converted to i64\n") ++
+        "  %arg = select i1 %indexed, i64 %bits, i64 %start\n"
+    else if ty == .i64 then load ++ "  %arg = add i64 %left, %right\n"
+    else
+      let t := scalar ty
+      let cast := fun x => if ty == .f32 then
+          s!"  %{x}32 = trunc i64 %{x} to i32\n  %{x}fp = bitcast i32 %{x}32 to float\n"
+        else s!"  %{x}fp = bitcast i64 %{x} to double\n"
+      load ++ cast "left" ++ cast "right" ++ fpResult 0 ty s!"fadd {t} %leftfp, %rightfp" ++
+        (if ty == .f32 then "  %bits = bitcast float %v0 to i32\n  %arg = zext i32 %bits to i64\n"
+         else "  %arg = bitcast double %v0 to i64\n")
+  s!"define internal void @{name}{id}(ptr noalias %out, ptr noalias readonly %in, " ++
+    "i64 %count, i64 %start, i64 %stride) {\nentry:\n  br label %loop\nloop:\n" ++
+    "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n" ++ arg ++
+    s!"  %value = call i64 @worker{id}(i64 %arg)\n" ++
+    "  %dst = getelementptr i64, ptr %out, i64 %i\n  store i64 %value, ptr %dst\n" ++
+    "  %next = add nuw i64 %i, 1\n  %done = icmp eq i64 %next, %count\n" ++
+    "  br i1 %done, label %exit, label %loop\nexit:\n  ret void\n}\n\n"
 
 /-- All floating reductions on a rank share one table. A stage begins
     with its local pair count, including zero for an idle rank. -/
@@ -95,8 +128,15 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
   let p := checked.program
   let m := p.layout.size n
   let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n"
-  let mut body := "define void @llvos_entry(ptr %ctx, ptr %spawn, ptr %wait, " ++
-    "ptr %exchange, ptr %reduce, ptr %print, ptr %release, ptr %memory, ptr %fieldAdd) {\n"
+  let params := "(ptr %ctx, ptr %spawn, ptr %wait, ptr %exchange, ptr %reduce, " ++
+    "ptr %print, ptr %release, ptr %memory, ptr %fieldAdd, ptr %broadcast)"
+  let entry := "define void @llvos_entry" ++ params ++ " {\n"
+  -- Bound register allocation and live-interval analysis per function.
+  let chunk := 512
+  let size := projection.steps.length
+  let mut calls := entry
+  let mut body := if size > chunk then "" else entry
+  let mut ranges : List (Nat × Bool) := []
   if !projection.rounds.isEmpty then globals := globals ++ pairTable projection.rounds
   let localCount := projection.pids.length
   let mut needPids := false
@@ -105,7 +145,12 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
   let mut reservations : List (Nat × Nat) := []
   let mut live := 0
   let mut peak := 0
-  for op in projection.steps, step in [:projection.steps.length] do
+  for op in projection.steps, step in [:size] do
+    if size > chunk && step % chunk == 0 then
+      let name := s!"@part{step / chunk}{params}"
+      calls := calls ++ "  call void " ++ name ++ "\n"
+      if step != 0 then body := body ++ "  ret void\n}\n\n"
+      body := body ++ "define internal void " ++ name ++ " noinline {\n"
     match op with
     | .spawn site worker a target =>
       -- One projected PID table for all groups. A single-PID target uses
@@ -142,6 +187,10 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
     | .fpField site a b ty op =>
       body := body ++ s!"  call void %fieldAdd(ptr %ctx, i64 {step}, i64 {site}, i64 {a}, i64 {b}, " ++
         s!"i64 {ty.code}, i64 {op.code})\n"
+    | .world (.broadcast site src root) =>
+      needPids := true
+      body := body ++ s!"  call void %broadcast(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, " ++
+        s!"i64 {root}, i64 {(projection.ty src).code}, ptr @pids, i64 {localCount})\n"
     | .world (.sum site src root) =>
       body := body ++ s!"  call void %reduce(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, " ++
         s!"i64 {root}, i64 0, ptr null, i64 0)\n"
@@ -164,22 +213,32 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
         live := live - (reservations.lookup id).getD 0
         reservations := reservations.eraseP (·.1 == id)
       | _ => pure ()
-      let args := cmd.args r.val
+      let mut args := cmd.args r.val
+      let mut fn := "null"
+      let mut rangeFn := "null"
+      if let some k := cmd.worker then
+        let neighbors := action matches .stencil ..
+        if !used.contains k then used := k :: used
+        if !ranges.contains (k, neighbors) then ranges := (k, neighbors) :: ranges
+        fn := s!"@worker{k}"
+        rangeFn := if neighbors then s!"@stencil{k}" else s!"@range{k}"
+        if let some w := p.workers[k]? then
+          args := args ++ [w.body.size, w.input.code]
       let data := String.intercalate ", " (args.map fun x => s!"i64 {x}")
       globals := globals ++ s!"@mem{command} = private constant [{args.length} x i64] [{data}]\n"
-      let mut fn := "null"
-      if let some k := cmd.worker then
-        if !used.contains k then used := k :: used
-        fn := s!"@worker{k}"
       body := body ++ s!"  call void %memory(ptr %ctx, i64 {step}, ptr @mem{command}, " ++
-        s!"i64 {args.length}, ptr {fn})\n"
+        s!"i64 {args.length}, ptr {fn}, ptr {rangeFn})\n"
       command := command + 1
   if needPids then
     let pids := String.intercalate ", " (projection.pids.map fun pid => s!"i64 {pid}")
     globals := globals ++ s!"@pids = private constant [{localCount} x i64] [{pids}]\n"
   for w in p.workers, i in [:p.workers.size] do
     if used.contains i then globals := globals ++ kernel i w
-  return ⟨globals ++ body ++ "  ret void\n}\n", peak⟩
+    for neighbors in [false, true] do
+      if ranges.contains (i, neighbors) then globals := globals ++ rangeKernel i neighbors w.input
+  let finish := "  ret void\n}\n"
+  if size > chunk then body := body ++ finish ++ calls
+  return ⟨globals ++ body ++ finish, peak⟩
 
 end LLVM
 

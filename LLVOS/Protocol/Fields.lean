@@ -223,6 +223,18 @@ def fpReduced (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
   located actual "root" dest = root.toList.map (fun x => (plan.transport.rank x, 0, result)) ∧
   inputs.lookup dest 0 = some result ∧ ty.valid result
 
+/-- The only root publication and every destination bit pattern must agree,
+    including when the owner of logical PID zero is not physical rank zero. -/
+def replicated (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
+    (dest src : Nat) (root : S.Node) : Prop :=
+  let bits := valueAt inputs src 0
+  plan.transport.index root = 0 ∧ plan.ty dest = plan.ty src ∧
+  inputs.lookup src 0 = some bits ∧
+  located actual "root" src = [(plan.transport.rank root, 0, bits)] ∧
+  ∀ r ∈ List.finRange n,
+    entries (actual r) "published" dest = (fiber plan r).map (·, bits) ∧
+    ∀ pid ∈ fiber plan r, inputs.lookup dest pid = some bits
+
 def accountsFor (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace) :
     GlobalStep S → Prop
   | .exchange ticket src _ flow => delivered plan inputs actual ticket src flow
@@ -230,6 +242,7 @@ def accountsFor (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace) :
   | .fieldAdd dest a b => added plan inputs actual dest a b
   | .fpField dest a b ty op => fpMapped plan inputs actual dest a b ty op
   | .fpReduce dest src ty => fpReduced plan inputs actual dest src ty
+  | .world (.broadcast dest src root) => replicated plan inputs actual dest src root
   | .world (.sum dest src root) => reduced plan inputs actual dest src root
   | _ => True
 
@@ -240,6 +253,7 @@ instance (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace) (step : 
     cases call with
     | join => unfold accountsFor joined; infer_instance
     | sum => unfold accountsFor reduced; infer_instance
+    | broadcast => unfold accountsFor replicated; infer_instance
   | fieldAdd => unfold accountsFor added; infer_instance
   | fpField => unfold accountsFor fpMapped; infer_instance
   | fpReduce => unfold accountsFor fpReduced; infer_instance

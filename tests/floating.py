@@ -180,13 +180,14 @@ define llo @boot() {
     out, _, capture = c.launch(image, 1)
     check(rows(out) == {(0, 0): [(0, "f0x7f800001")]}, out)
     sources = {p: p.read_text() for p in capture.glob("rank-0.llv*")}
-    for version in (5, 4, 3):
+    for version in (6, 5, 4, 3):
         for trace, text in sources.items():
-            check('"version":6}' in text, text)
-            trace.write_text(text.replace('"version":6}', '"version":%d}' % version))
+            check('"version":7}' in text, text)
+            trace.write_text(text.replace('"version":7}', '"version":%d}' % version))
         _, err = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"],
-                     env=c.env, success=False)
-        check("different program image" in err, err)
+                     env=c.env, success=version == 6)
+        if version < 6:
+            check("different program image" in err, err)
 
 
 def cancellation(ty, large):
@@ -352,6 +353,94 @@ define f64 @wide(f32 %x) {
             check(products == wanted, products)
 
 
+def floating_regions(c):
+    example = (ROOT / "examples/jacobi-f64.llo").read_text()
+    for ty, fmt in [("f32", ">f"), ("f64", ">d")]:
+        for size in [1, 3, 16, 137]:
+            # Probe each word at small sizes. The longer spans exercise the
+            # vectorized interior and remainder, including remote boundaries.
+            indices = range(size) if size < 100 else [0, 1, 16, 27, 28, 55, 56, 100, 135, 136]
+            source = example.replace("f64", ty).replace(f"{ty} 16 across", f"{ty} {size} across")
+            source = source.split("  %w =")[0]
+            expected = []
+            for i in indices:
+                source += f"""  %w{i} = borrow.window read %y from {i} count 1 on 0
+  %v{i} = window.load {ty} %w{i}
+  close %w{i}
+  print {ty} %v{i}
+"""
+                value = (1 + i + (i + 2 if i+1 < size else 0)) / 2
+                expected.append("f0x" + struct.pack(fmt, value).hex())
+            source += "  release %y\n  ret void\n}\n"
+            image = c.build(f"jacobi-{ty}-{size}", source)
+            for ranks in [[0]*5, [0, 1, 0, 1, 0], [3, 0, 3, 2, 2]]:
+                out, _, _ = c.launch(image, max(ranks)+1, LLVOS_PLACEMENT=",".join(map(str, ranks)))
+                streams = rows(out)
+                check(streams.keys() == {(ranks[0], 0)} and
+                      [x for _, x in streams[ranks[0], 0]] == expected, out)
+
+        # Copy a signaling NaN exactly, then force arithmetic at both an
+        # edge and an interior word. Only the arithmetic canonicalizes it.
+        raw, quiet = (("7f800001", "7fc00000") if ty == "f32" else
+                      ("7ff0000000000001", "7ff8000000000000"))
+        body = [f"system @s = ring 2", f"define {ty} @copy({ty} %v) {{", f"ret {ty} %v", "}",
+                "define llo @boot() {", f"%a = alloc {ty} 32 across all", f"%b = alloc {ty} 32 across all",
+                f"%g = launch @copy({ty} f0x{raw}) write %a", "wait %g",
+                f"%j = launch @copy({ty} neighbors %a) write %b", "wait %j"]
+        for i, (region, offset) in enumerate([("a", 1), ("b", 0), ("b", 7), ("b", 15)]):
+            body.extend([f"%w{i} = borrow.window read %{region} from {offset} count 1 on 1",
+                         f"%v{i} = window.load {ty} %w{i}", f"close %w{i}", f"print {ty} %v{i}"])
+        body.extend(["release %a", "release %b", "ret void", "}"])
+        out, _, _ = c.launch(c.build(f"nan-{ty}", "\n".join(body)), 2)
+        check([x for _, x in rows(out)[1, 1]] == ["f0x"+raw] + ["f0x"+quiet]*3, out)
+
+
+def all_reduce(c):
+    # Reuse a cancellation-sensitive tree and compare every replica to the
+    # scalar result. Include an idle rank and a nonzero physical root.
+    workers = cancellation("f32", 2**24) + cancellation("f64", 2**53)
+    body = []
+    for ty in ["i64", "f32", "f64"]:
+        worker = "identity" if ty == "i64" else "terms" + ty
+        copy = "identity" if ty == "i64" else "copy" + ty
+        if ty != "i64":
+            workers += f"define {ty} @{copy}({ty} %x) {{\nret {ty} %x\n}}\n"
+        op = "add" if ty == "i64" else "mul"
+        body.append(f"""%g{ty} = spawn @{worker}(i64 %pid) on all
+%v{ty} = wait %g{ty}
+%r{ty} = reduce.add {ty} %v{ty}
+%a{ty} = reduce.add {ty} %v{ty} on all
+%p{ty} = field.{op} {ty} %v{ty}, %a{ty}
+%e{ty} = iexchange {ty} %a{ty} to next
+%j{ty} = spawn @{copy}({ty} %a{ty}) on all
+print {ty} %r{ty}
+print {ty} %a{ty}
+wait %e{ty}
+wait %j{ty}""")
+    for m in [1, 5, 6]:
+        source = "\n".join([f"system @s = ring {m}", workers, "define llo @boot() {", *body, "ret void", "}"])
+        image = c.build(f"all-{m}", source)
+        for n in [1, 4]:
+            ranks = [0 if n == 1 else (3, 0, 2)[i % 3] for i in range(m)]
+            options = {"LLVOS_PLACEMENT": ",".join(map(str, ranks))}
+            out, _, capture = c.launch(image, n, **options)
+            streams = rows(out)
+            root = [v for _, v in streams[ranks[0], 0]][::4]
+            check(root[0] == m*(m-1)//2, (m, root))
+            for pid, rank in enumerate(ranks):
+                values = [v for _, v in streams[rank, pid]]
+                check(values == [x for x in root for _ in range(3 if pid else 4)], (pid, out))
+            if n == 4:
+                trace = capture / "rank-1.llvproto"
+                lines = trace.read_text().splitlines()
+                i = next(i for i, line in enumerate(lines) if line.startswith("broadcast "))
+                lines[i] = lines[i].rsplit(" ", 1)[0] + " 999"
+                trace.write_text("\n".join(lines) + "\n")
+                _, err = run([c.compiler, "--check-traces", image[0], n, capture, "--lifetime"],
+                             env=c.settings(**options), success=False)
+                check("rank 1" in err and "broadcast" in err, err)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="llvos-fp-") as tmp:
         campaign = Campaign(Path(tmp), *map(Path, sys.argv[1:3]))
@@ -361,4 +450,6 @@ if __name__ == "__main__":
         identity_image(campaign)
         reductions(campaign)
         rounding_order(campaign)
+        all_reduce(campaign)
+        floating_regions(campaign)
         print(f"Passed {campaign.count} traced MPI launches and untraced mixed-width exchange")

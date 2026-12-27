@@ -18,6 +18,16 @@ MPI_Aint bytes(Word count) {
     require(count <= std::numeric_limits<MPI_Aint>::max() / sizeof(Word), "arena is too large");
     return static_cast<MPI_Aint>(count * sizeof(Word));
 }
+// Charge a fixed loop cost per word and bound the number of span calls.
+// Inline execution keeps the same future and loan until the explicit wait.
+std::future<Word> schedule(Pool &pool, Word words, Word spans, Word instructions,
+                           std::packaged_task<Word()> job) {
+    if (spans > 64 || instructions > 32 || words > 65536 / (instructions + 3))
+        return pool.submit(std::move(job));
+    auto done = job.get_future();
+    job();
+    return done;
+}
 } // namespace
 
 void Memory::sync(const Arena &arena, std::optional<Word> resource) {
@@ -61,23 +71,25 @@ void Memory::allocate(Word id, bool useShared, Word count) {
                      world.rank, id, count);
 }
 
-void Memory::launch(Word id, const Word *d, Worker worker) {
+void Memory::launch(Word id, const Word *d, RangeWorker range, Word cost) {
     auto &a = arenas.at(d[2]);
     const bool indexed = d[3] != 0;
     const Word value = d[4], expected = d[5];
     struct Span { Word offset, count, index; };
     std::vector<Span> spans;
+    Word localCount = 0;
     for (Word i = 0; i < d[6]; ++i) {
         const auto row = d + 7 + 3 * i;
         require(row[0] <= a.size && row[1] <= a.size - row[0], "task span outside arena");
+        require(row[1] && row[1] <= a.size - localCount, "invalid task coverage");
+        localCount += row[1];
         spans.push_back({row[0], row[1], row[2]});
     }
-    auto task = rt.pool.submit(std::packaged_task<Word()>(
-        [base = a.base, worker, indexed, value, spans = std::move(spans)] {
+    auto task = schedule(rt.pool, localCount, d[6], cost, std::packaged_task<Word()>(
+        [base = a.base, range, indexed, value, spans = std::move(spans)] {
             Word completed = 0;
             for (const auto &s : spans) {
-                for (Word j = 0; j < s.count; ++j)
-                    base[s.offset + j] = worker(indexed ? s.index + j : value);
+                range(base + s.offset, nullptr, s.count, indexed ? s.index : value, indexed);
                 completed += s.count;
             }
             return completed;
@@ -88,7 +100,7 @@ void Memory::launch(Word id, const Word *d, Worker worker) {
 
 // A stencil has two consecutive tickets. The read stays live through the
 // worker's completion, even though the halo exchange finishes before launch.
-void Memory::stencil(Word id, const Word *d, Worker worker) {
+void Memory::stencil(Word id, const Word *d, Worker worker, RangeWorker range, Word cost, Word type) {
     const auto &src = arenas.at(d[2]);
     auto &dst = arenas.at(d[3]);
     require(id && stencilReads.at(id - 1) == &src, "missing stencil read loan");
@@ -145,16 +157,16 @@ void Memory::stencil(Word id, const Word *d, Worker worker) {
                              " send=%d recv=%d\n", world.rank, id, e.boundary, e.peer, e.peer);
     }
 
-    auto task = rt.pool.submit(std::packaged_task<Word()>(
-        [in = src.base, out = dst.base, worker, spans = std::move(spans)] {
+    auto task = schedule(rt.pool, packed, d[5], cost, std::packaged_task<Word()>(
+        [in = src.base, out = dst.base, worker, range, type, spans = std::move(spans)] {
             Word completed = 0;
             for (const auto &s : spans) {
-                for (Word j = 0; j < s.count; ++j) {
-                    const Word i = s.base + j;
-                    const Word left = j ? in[i - 1] : s.left;
-                    const Word right = j + 1 < s.count ? in[i + 1] : s.right;
-                    out[i] = worker(left + right);
-                }
+                const Word *x = in + s.base;
+                Word *y = out + s.base;
+                y[0] = worker(fieldOp(s.left, s.count == 1 ? s.right : x[1], type, 0));
+                if (s.count > 2) range(y + 1, x + 1, s.count - 2, 0, 0);
+                if (s.count > 1)
+                    y[s.count - 1] = worker(fieldOp(x[s.count - 2], s.right, type, 0));
                 completed += s.count;
             }
             return completed;
@@ -450,7 +462,7 @@ void Memory::release(Word id) {
 
 // Descriptor layouts are emitted in LLVOS/Storage.lean. No raw user IR or
 // address is accepted. Check lengths before decoding variable-sized records.
-void Memory::execute(Word index, const Word *d, Word n, Worker worker) {
+void Memory::execute(Word index, const Word *d, Word n, Worker worker, RangeWorker range) {
     step = index;
     require(d && n >= 2, "empty memory command");
     const Word id = d[1];
@@ -460,8 +472,8 @@ void Memory::execute(Word index, const Word *d, Word n, Worker worker) {
         allocate(id, d[2] != 0, d[3]);
         break;
     case 1:
-        require(n >= 7 && n == 7 + d[6] * 3 && worker, "invalid task");
-        launch(id, d, worker);
+        require(n >= 9 && (n - 9) % 3 == 0 && d[6] == (n - 9) / 3 && range, "invalid task");
+        launch(id, d, range, d[n - 2]);
         break;
     case 2:
         require(n == 2, "invalid task wait");
@@ -554,8 +566,9 @@ void Memory::execute(Word index, const Word *d, Word n, Worker worker) {
         life.event("stencil-read", step, id, d[2]);
         break;
     case 12:
-        require(n >= 6 && (n - 6) % 7 == 0 && d[5] == (n - 6) / 7 && worker, "invalid stencil");
-        stencil(id, d, worker);
+        require(n >= 8 && (n - 8) % 7 == 0 && d[5] == (n - 8) / 7 &&
+                d[n - 1] <= f64 && worker && range, "invalid stencil");
+        stencil(id, d, worker, range, d[n - 2], d[n - 1]);
         break;
     case 13:
         require(n == 3 && !tasks.count(id + 1) && stencilReads.at(id) == &arenas.at(d[2]),

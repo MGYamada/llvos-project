@@ -170,7 +170,7 @@ private def checkOwnershipCuts (text : String) (results : Array UInt64) : IO Uni
         for j in [:count] do
           let covering := owners.filter fun (_, v) => v.region == i && v.first ≤ j && j < v.stop
           ensure (covering.length == 1) s!"word {i}/{j} at {n}"
-          let v := Slice.mk i count j 1 shared
+          let v := Slice.mk i count j 1 shared none
           for mode in ([.read, .write, .accumulate 8, .accumulate 99] : List Right) do
             let source := (ctx.available ⟨v, mode⟩).toOption.isSome
             let numeric := (Check.reserve env v mode).toOption.isSome
@@ -262,7 +262,7 @@ private def testDiagnostics : IO Unit := do
       (alloc ++ "%l, %r = split %x at 1\nrelease %x", "%x was consumed by split on line 3"),
       ("%g = spawn @identity(i64 1)", "spawn @worker(i64 ARG) on PID_OR_ALL"),
       ("%g = spawn @identity(i64 1, i64 2) on all", "spawn @worker(i64 ARG) on PID_OR_ALL"),
-      ("%x = alloc i64 4", "alloc i64 COUNT across all"),
+      ("%x = alloc i64 4", "alloc TYPE COUNT across all"),
       ("print %v", "print i64 %field"),
       ("%g = spwan @identity(i64 1) on all", "unknown process instruction 'spwan'"),
       ("call void @MPI_Finalize()", "unknown process instruction 'call'")] do
@@ -380,7 +380,7 @@ private def testCheckedProgram : IO Unit := do
   checkBad (mk #[start, finish, .release 0, .fieldAdd 1 0 0]) "unavailable field"
   checkBad (mk #[start, finish, .reduce 1 0, .fieldAdd 2 0 1]) "two full fields"
   checkBad (mk #[start, finish, .fieldAdd 0 0 0]) "fresh site"
-  let data := Slice.mk 0 8 0 8 false
+  let data := Slice.mk 0 8 0 8 false none
   let alloc := Op.memory (.alloc data)
   let read := Window.mk data (.one 0) .read .auto
   let add := Window.mk data .all (.accumulate 1) .auto
@@ -389,8 +389,18 @@ private def testCheckedProgram : IO Unit := do
   let inputs := #[alloc, .memory (.alloc dst), .memory (.startRead 2 data)]
   let launched := inputs.push (.memory (.stencil 3 dst 0 0))
   let done := launched.push (.memory (.awaitTask 3))
-  checkBad (fp #[alloc, .memory (.launch 1 data 0 none)]) "memory worker must use i64"
-  checkBad (fp launched) "memory worker must use i64"
+  checkBad (fp #[alloc, .memory (.launch 1 data 0 none)]) "type mismatch"
+  checkBad (fp launched) "type mismatch"
+  let floats := { data with element? := some ScalarType.f32 }
+  let typed := Op.memory (.alloc floats)
+  checkBad (fp #[typed, .memory (.launch 1 data 1 none)]) "type mismatch"
+  checkBad (fp #[typed, .memory (.launch 1 floats 0 (some 0x100000000))]) "nonzero upper bits"
+  checkBad (fp #[typed, .memory (.shardSum floats 1)]) "type mismatch"
+  checkBad (fp #[typed, .memory (.borrow 1 { read with view := floats })]) "one-word read"
+  checkBad (fp #[typed, .memory (.borrow 1 { add with view := { floats with count := 1 } })])
+    "one-word read"
+  checkBad (mk #[start, finish, .broadcast 1 0]) "follow its reduction"
+  checkBad (mk #[start, finish, .reduce 1 0, .broadcast 2 0]) "follow its reduction"
   let buffer := { data with region := 1 }
   let write := xs.push (.memory (.alloc buffer))
   checkBad (fp (write.push (.memory (.shardFill buffer 0)))) "type mismatch"
@@ -432,6 +442,7 @@ private def testCheckedProgram : IO Unit := do
   rejects (CheckedProgram.decode checked.windowImageV2) "unsupported LLVOS image version 2"
   rejects (CheckedProgram.decode checked.imageV3) "unsupported LLVOS image version 3"
   rejects (CheckedProgram.decode checked.imageV4) "unsupported LLVOS image version 4"
+  rejects (CheckedProgram.decode checked.imageV6) "unsupported LLVOS image version 6"
   rejects (CheckedProgram.decode checked.imageV5) "unsupported LLVOS image version 5"
   rejects (CheckedProgram.decode (wireImage good 99)) "unsupported LLVOS image version"
   rejects (CheckedProgram.decode good.encode) "version"
@@ -642,7 +653,7 @@ private def corruptSchedule {S : FinSystem} {n : Nat} {d : Protocol.Direct S n} 
   rejects (check (s.epochs.map fun e => { e with loans := e.loans.filter (·.id != 5) }))
     "window opens"
   rejects (check (s.epochs ++ s.epochs)) "duplicate window epoch"
-  rejects (Window.Schedule.check (ops.set! 0 (.memory (.alloc ⟨0, 8, 0, 8, false⟩))) s.epochs)
+  rejects (Window.Schedule.check (ops.set! 0 (.memory (.alloc ⟨0, 8, 0, 8, false, none⟩))) s.epochs)
     "allocation mismatch"
   for invalid in [MemoryOp.add 2 (.one 0) (.lit 7), .add 3 .all (.lit 7), .put 2 7] do
     rejects (Window.Schedule.check (ops.set! 6 (.memory invalid)) s.epochs) "does not match"

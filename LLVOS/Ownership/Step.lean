@@ -68,7 +68,7 @@ theorem execute_preserves {instr : Instruction}
       intro name old found locked
       exact .inl (by simp only [lookup_set, ite_eq_right (unused_ne unused found),
         ite_eq_right (owner_ne right found locked), ite_eq_right (owner_ne left found locked), found])
-  | alloc dst n shared =>
+  | alloc dst n shared element =>
     rw [execute] at ok
     split at ok <;> try contradiction
     next nonzero =>
@@ -76,12 +76,12 @@ theorem execute_preserves {instr : Instruction}
       obtain ⟨_, defn, rfl, rfl⟩ := ok
       obtain ⟨unused, rfl⟩ := define_ok defn
       have pos : 0 < n := Nat.pos_of_ne_zero (by simpa using nonzero)
-      refine ⟨Nat.le_succ _, ?_, ⟨rfl, rfl, dst, ?_⟩, fun h => h.alloc unused pos shared,
-        Tracks.idle (op := some (.memory (.alloc ⟨c.next, n, 0, n, shared⟩)))
+      refine ⟨Nat.le_succ _, ?_, ⟨rfl, rfl, dst, ?_⟩, fun h => h.alloc unused pos shared element,
+        Tracks.idle (op := some (.memory (.alloc ⟨c.next, n, 0, n, shared, element⟩)))
           ?_ (fun _ _ e => e)⟩
-      · exact Keeps.retained (keeps_fresh unused (.view ⟨c.next, n, 0, n, shared⟩))
+      · exact Keeps.retained (keeps_fresh unused (.view ⟨c.next, n, 0, n, shared, element⟩))
       · simp [Owner, lookup_set]
-      · exact names_passive (b := .view ⟨c.next, n, 0, n, shared⟩) (empty_unused (c := c) unused) rfl
+      · exact names_passive (b := .view ⟨c.next, n, 0, n, shared, element⟩) (empty_unused (c := c) unused) rfl
   | launch job src worker arg =>
     simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
     obtain ⟨v, hv, _, avail, _, issue, rfl, rfl⟩ := ok
@@ -234,11 +234,11 @@ theorem execute_preserves {instr : Instruction}
     simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
     obtain ⟨v, own, _, avail, rfl, rfl⟩ := ok
     exact (Frame.refl _).preserves ⟨⟨dst, view_ok own⟩, avail⟩ (fun _ => rfl) (fun _ _ e => e)
-  | fieldAdd dst field _ | reduce dst field | sum dst field _ =>
+  | fieldAdd dst field _ | reduce dst field =>
     simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
     obtain ⟨_, defn, rfl, rfl⟩ := ok
     exact (Frame.field defn).preserves trivial (fun _ => rfl) (fun _ _ e => e)
-  | fpField dst field _ ty _ | fpReduce dst field ty =>
+  | fpField dst field _ ty _ | fpReduce dst field ty | broadcast dst field ty | sum dst field _ ty =>
     simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
     obtain ⟨_, defn, rfl, rfl⟩ := ok
     exact ((Frame.withType c ty).trans (Frame.field defn)).preserves trivial

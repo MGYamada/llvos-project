@@ -877,7 +877,7 @@ define llo @boot() {
             for path in (traces / f"{name}-3").glob(f"*{suffix}"):
                 lines = path.read_text().splitlines()
                 image = json.loads(lines[2])
-                check(image["version"] == 6, "expected ABI 6")
+                check(image["version"] == 7, "expected ABI 7")
                 # Reconstruct exactly the three fields of adapter 2 even if
                 # the current Program schema acquires more optional fields.
                 old = {k: image["program"][k] for k in ("layout", "workers", "ops")}
@@ -896,12 +896,12 @@ define llo @boot() {
         check("different program image" in error, error)
 
         # A full pre-grid run can be replayed. Keeping the run identifier
-        # while changing only one family to ABI 6 must fail. lifetime.llo
+        # while changing only one family to ABI 7 must fail. lifetime.llo
         # forces RMA so its routes also match the older policy.
         archived = directory / "abi3"
         archived.mkdir()
         for path in (traces / "lifetime-3").glob("*.llv*"):
-            payload = path.read_text().replace('"version":6}', '"version":3}')
+            payload = path.read_text().replace('"version":7}', '"version":3}')
             (archived / path.name).write_text(payload)
         replay = [compiler, "--check-traces", directory / "lifetime.llo", 3, archived, "--lifetime"]
         run(replay)
