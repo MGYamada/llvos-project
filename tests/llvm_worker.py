@@ -202,6 +202,31 @@ define llo @boot() {
         check("unsupported instruction metadata " + tag in diag["message"], diag)
 
 
+def unrelated_shift(c):
+    source = """define i64 @shift(i64 %x) {
+  %y = lshr i64 1, %x
+  ret i64 %y
+}
+define f64 @g(i64 %x) {
+  %d = uitofp i64 %x to f64
+  ret f64 %d
+}
+define llo @boot() {
+  %t = spawn @g(i64 3) on all
+  wait %t
+  ret void
+}
+"""
+    image = c.build("unrelated", source)
+    out, _, _ = c.launch(image, 2)
+    check(rows(out) == {(r, r): [(0, "f0x4008000000000000")] for r in range(2)}, out)
+    for count in ("%x", "64"):
+        image[0].write_text(source.replace("1, %x", "1, " + count).replace("spawn @g", "spawn @shift"))
+        report, _ = run([c.compiler, "--check", image[0], "--json"], env=c.env, success=False)
+        diag, = json.loads(report)["diagnostics"]
+        check(diag["line"] == 2 and "lshr" in diag["message"], diag)
+
+
 def dialects(c):
     text = """source_filename = "first
 define llo @boot() {
@@ -404,6 +429,7 @@ def main(launcher, config, assembler):
         # A standard @main function is still a worker if the boot entry is present.
         src = "define i64 @main(i64 %x) { ret i64 %x }\n" + boot.replace("@f", "@main")
         c.launch(c.build("entry", src), 2)
+        unrelated_shift(c)
         dialects(c)
         helpers(c)
         compare_widths(c, assembler, config.with_suffix(".llvm").read_text().splitlines()[1])

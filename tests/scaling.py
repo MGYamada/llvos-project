@@ -96,9 +96,27 @@ done:
         print(f"control {n} iterations, median {median(times):.3f} s", flush=True)
 
 
+def labeled_block(root, samples):
+    path = root / "block.llo"
+    for n in (15000, 30000):
+        body = "".join(f"%t{i} = spawn @identity(i64 {i}) on all\n%v{i} = wait %t{i}\nrelease %v{i}\n"
+                       for i in range(n))
+        for label in ("", "entry:\n"):
+            path.write_text("define llo @boot() {\n" + label + body + "ret void\n}\n")
+            times = []
+            for _ in range(samples):
+                start = perf_counter()
+                out, err = run([CLI, "--check", path])
+                times.append(perf_counter() - start)
+                check(out == f"{path}: OK\n" and not err, (out, err))
+            print(f"{label.strip() or 'implicit'} {3*n} instructions, median {median(times):.3f} s",
+                  flush=True)
+
+
 def exercise(root, samples):
     run([CLI, "--version"])
     control_loop(root, samples)
+    labeled_block(root, samples)
     outstanding(root, samples)
     for kind in ("exchange", "window"):
         path = root / f"{kind}.llo"

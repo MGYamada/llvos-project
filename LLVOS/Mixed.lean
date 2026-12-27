@@ -125,9 +125,15 @@ def parse (text : String) : IO (Except Diagnostic Source) := do
   let protocol := directives.filter (·.words.head? == some "protocol")
   let system := directives.filter (·.words.head? == some "system")
   let dialect := dialectLines (before ++ after)
-  if !dialect.isEmpty then
-    if let .error d := legacy then
-      if d.code matches .invalidArgument then return .error d
+  -- Preserve the precise shift diagnostic only for an LLO definition or
+  -- a worker that boot uses. Unrelated LLVM helpers may shift by a register.
+  if let .error d := legacy then
+    if let some n := d.line then
+      if d.code matches .invalidArgument then
+        let head := (lines.takeWhile (·.number ≤ n)).reverse.find? (·.words.head? == some "define")
+        let fn := head.bind fun l => l.words.find? (·.startsWith "@")
+        if dialect.contains n || fn.any (fun name => ((calls boot).lookup name).isSome) then
+          return .error d
   let mut llvm := #[]
   let mut simple := #[]
   let mut layout := #[]

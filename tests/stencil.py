@@ -98,7 +98,38 @@ def check_loans(c):
         run([c.compiler, "--check", path], env=c.env, success=False)
 
 
+def range_workers(c):
+    # The two instcombine passes may need more than one iteration.
+    program = """define i64 @mod8(i64 %x) {
+  %r = and i64 %x, 7
+  ret i64 %r
+}
+define llo @boot() {
+  %a = alloc i64 16 across all
+  %j = launch @mod8(i64 %index) write %a
+  wait %j
+  %w = borrow.window read %a on 0
+  %s = window.sum i64 %w
+  close %w
+  print i64 %s
+  release %a
+  ret void
+}
+"""
+    for name, body, result in [
+        ("mask", "and i64 %x, 7", 56),
+        ("negate", "sub i64 0, %x", MOD - 120),
+        ("nonzero", "eq i64 %x, 0\n  %r = eq i64 %h, 0", 15),
+    ]:
+        text = program.replace("and i64 %x, 7", body)
+        if name == "nonzero":
+            text = text.replace("%r = eq i64 %x", "%h = eq i64 %x")
+        out, _, _ = c.launch(c.build(name, text), 2)
+        check(rows(out) == {(0, 0): [(3, result)]}, out)
+
+
 def main(c):
+    range_workers(c)
     check_loans(c)
     for size, runs in [(16, [(1, None), (3, None), (4, IRREGULAR), (4, [2, 0, 2, 0, 2, 0, 2])]),
                        (3, [(4, IRREGULAR)]), (2, [(3, None)])]:
