@@ -141,7 +141,8 @@ end Env
   return w
 
 @[expose] def activeEpoch (env : Env) (region : Nat) : Option Nat :=
-  env.active.reverse.findSome? fun (i : Nat) => match env.slots[i]? with
+  -- All open additive handles on this allocation share the same epoch.
+  env.active.findSome? fun (i : Nat) => match env.slots[i]? with
     | some (.window w) => if w.view.region == region then w.right.group? else none
     | _ => none
 

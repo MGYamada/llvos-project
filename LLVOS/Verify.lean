@@ -34,9 +34,12 @@ def Binding.loan : Binding → Option Loan
 structure Environment where
   table : Std.TreeMap String (Nat × Binding) := {}
   clock : Nat := 0
-  active : List String := []
-  covers : ∀ {k i b}, table[k]? = some (i, b) → b.loan.isSome → k ∈ active := by simp
-  distinct : active.Nodup := by simp
+  loans : List (String × Binding) := []
+  covers : ∀ {k i b}, table[k]? = some (i, b) → b.loan.isSome → (k, b) ∈ loans := by simp
+  agrees : ∀ {k b}, (k, b) ∈ loans → table[k]?.map Prod.snd = some b := by simp
+  distinct : (loans.map Prod.fst).Nodup := by simp
+
+def Environment.active (e : Environment) : List String := e.loans.map Prod.fst
 
 def Environment.lookup (e : Environment) (k : String) : Option Binding :=
   e.table[k]?.map Prod.snd
@@ -44,25 +47,67 @@ def Environment.lookup (e : Environment) (k : String) : Option Binding :=
 def Environment.entries (e : Environment) : List (String × Binding) :=
   (e.table.toList.mergeSort fun x y => x.2.1 >= y.2.1).map fun (k, _, b) => (k, b)
 
-def Environment.loans (e : Environment) : List (String × Binding) :=
-  e.active.filterMap fun k => (e.lookup k).map (k, ·)
+/-- A fresh SSA name cannot shadow an active loan. Replacing an existing
+    name removes exactly its old entry, without any lookups during scans. -/
+def Environment.without (e : Environment) (k : String) : List (String × Binding) :=
+  if e.table[k]?.isSome then e.loans.eraseP (fun p => k == p.1) else e.loans
+
+theorem Environment.keys_without (e : Environment) (k : String) :
+    (e.without k).map Prod.fst = e.active.erase k := by
+  unfold without active
+  split
+  · rw [List.erase_eq_eraseP]
+    generalize e.loans = xs
+    induction xs with
+    | nil => rfl
+    | cons x xs ih =>
+      simp only [List.map_cons, List.eraseP_cons]
+      split <;> simp [ih]
+  next absent =>
+    symm
+    apply List.erase_of_not_mem
+    intro mem
+    obtain ⟨⟨a,b⟩, h, rfl⟩ := List.mem_map.mp mem
+    have found := e.agrees h
+    simp [Option.not_isSome_iff_eq_none.mp absent] at found
+
+theorem Environment.mem_without (e : Environment) (k a : String) (v : Binding) :
+    (a, v) ∈ e.without k ↔ a ≠ k ∧ (a, v) ∈ e.loans := by
+  by_cases eq : a = k
+  · subst a
+    have no : k ∉ (e.without k).map Prod.fst := by
+      rw [keys_without]
+      exact e.distinct.not_mem_erase
+    exact iff_of_false (fun h => no (List.mem_map_of_mem h)) (by simp)
+  · simp only [eq, ne_eq, not_false_eq_true, true_and, without]
+    split
+    · exact List.mem_eraseP_of_neg (by simp [Ne.symm eq])
+    · rfl
 
 def Environment.set (e : Environment) (k : String) (b : Binding) : Environment where
   table := e.table.insert k (e.clock, b)
   clock := e.clock + 1
-  active := if b.loan.isSome then k :: e.active.erase k else e.active.erase k
+  loans := if b.loan.isSome then (k, b) :: e.without k else e.without k
   covers := by
     intro a i v found loan
     simp only [Std.TreeMap.getElem?_insert, Std.compare_eq_iff_eq] at found
     split at found
-    next same =>
-      cases found
-      simp [loan, same]
+    next same => cases found; simp [loan, same]
     next ne =>
-      have mem := List.mem_erase_of_ne (Ne.symm ne) |>.mpr (e.covers found loan)
+      have mem := (e.mem_without k a v).mpr ⟨Ne.symm ne, e.covers found loan⟩
       split <;> simp [mem]
+  agrees := by
+    intro a v mem
+    simp only [Std.TreeMap.getElem?_insert, Std.compare_eq_iff_eq]
+    by_cases h : k = a
+    · subst a
+      split at mem <;> simp [mem_without] at mem
+      simp [mem]
+    · rw [ite_eq_right h]
+      apply e.agrees
+      split at mem <;> simp [mem_without, Ne.symm h] at mem <;> exact mem
   distinct := by
-    split
+    split <;> simp only [List.map_cons, keys_without]
     · exact List.nodup_cons.mpr ⟨e.distinct.not_mem_erase, e.distinct.erase _⟩
     · exact e.distinct.erase _
 
@@ -76,7 +121,7 @@ theorem Environment.lookup_set (e : Environment) (k : String) (b : Binding) (a :
 theorem Environment.active_of_loan {e : Environment} {k : String} {b : Binding}
     (h : e.lookup k = some b) (l : b.loan.isSome) : k ∈ e.active := by
   obtain ⟨⟨i, v⟩, found, rfl⟩ := Option.map_eq_some_iff.mp h
-  exact e.covers found l
+  exact List.mem_map_of_mem (e.covers found l)
 
 /-- The next site is shared by allocations, asynchronous tickets and fields.
     Consumed names remain in scope to prevent rebinding. -/
