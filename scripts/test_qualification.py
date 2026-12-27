@@ -1,5 +1,6 @@
 """Exercise private evidence checks in public CI with synthetic records."""
 
+from collections import Counter
 from io import BytesIO
 from pathlib import Path
 import sys
@@ -12,10 +13,25 @@ from check_ctest import check_ctest, REQUIRED
 from verify_vm import compare_archive, summarize
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from multihost import Campaign, SUITE
+from multihost import Campaign, SUITE, check_short_windows
 
 
 class QualificationTests(unittest.TestCase):
+    def test_short_window_policy(self):
+        for name in ("memory", "split", "split-reverse"):
+            writes = int(name != "memory")
+            common = dict(partials=1 + writes, updates=4 * (1 + writes))
+            rma = Counter(get=3, put=writes, **common)
+            messages = Counter(messages=3 + writes, **common)
+            for revision in (3, 4, 5, 6):
+                good, wrong = (rma, messages) if revision < 5 else (messages, rma)
+                check_short_windows(name, good, revision, None)
+                check_short_windows(name, messages, revision, "rma")
+                with self.assertRaises(AssertionError):
+                    check_short_windows(name, wrong, revision, None)
+                with self.assertRaises(AssertionError):
+                    check_short_windows(name, rma, revision, "rma")
+
     def test_vm_schedule(self):
         original = Campaign.schedule(1)
         previous = Campaign.schedule(2)

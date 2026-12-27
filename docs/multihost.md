@@ -180,7 +180,10 @@ A separate program moves the reduction root to rank 2, leaves rank 1 idle
 and checks a 40-byte host budget for ordinary memory.
 
 The [split workload](../examples/split.llo) exercises both additive close
-orders and message fallback with RMA disabled. For the 17-word shared
+orders and runs with RMA disabled. For split and memory, the checker
+expects [short fragments](llo.md#window-routes) to travel by message
+starting with image 5. It checks the RMA-first policy for earlier images.
+The multihost workload still forces remote Get and Put. For the 17-word shared
 region, the largest host holds 80 bytes at 1+1 ranks and 112 bytes at
 2+1. The same binary must pass at each exact limit and fail collectively
 one byte below it. All ranks must finalize in both cases.

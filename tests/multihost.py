@@ -150,6 +150,19 @@ def measure(directory, placement, shared, veto):
     return dict(hosts=hosts, domains=domains, mpi=versions.pop(), votes=votes, counts=dict(totals))
 
 
+def check_short_windows(name, counts, revision, disabled):
+    """The memory and split examples read three short remote fragments."""
+    writes = int(name != "memory")
+    # Image 5 introduced the short-fragment policy. The same checker also
+    # replays older images with the original RMA-first policy.
+    if revision >= 5 or disabled == "rma":
+        expected = (3 + writes, 0, 0)
+    else:
+        expected = (0, 3, writes)
+    check((counts["messages"], counts["get"], counts["put"]) == expected, counts)
+    check(counts["partials"] == 1 + writes and counts["updates"] == 4 * (1 + writes), counts)
+
+
 def check_mixed(capture, n):
     """Reconstruct the five-PID ring and both writes to each ordinary word."""
     # Six words split among five PIDs give PID zero one extra word.
@@ -416,11 +429,11 @@ class Campaign:
                 check("different program image" in mismatch, mismatch)
             if name in ("split", "split-reverse"):
                 check(rows(out) == {(1, 1): [(4, 8), (6, 14)], (0, 0): [(11, 94)]}, out)
-                counts = Counter(job["counts"])
-                if "LLVOS_WINDOW_DISABLE" in env:
-                    check(counts["messages"] and not counts["get"] and not counts["put"], counts)
-                else:
-                    check(counts["get"] and counts["put"], counts)
+            # Only these placements put the two shard owners on different hosts.
+            if name in ("memory", "split", "split-reverse") and slots in ((1, 1), (1, 2)):
+                revision = json.loads(lines(capture, 0, "llvproto")[2])["version"]
+                check_short_windows(name, Counter(job["counts"]), revision,
+                                    env.get("LLVOS_WINDOW_DISABLE"))
         print(f"{label}  {report.strip()}", flush=True)
 
     @staticmethod
@@ -438,11 +451,8 @@ class Campaign:
             check(c["messages"] and c["map-free"] == sum(slots), c)
             if slots == (2, 1):
                 check(c["mapped_load"] and c["mapped_store"], c)
-        if name == "memory":
-            if slots == (1, 1):
-                check(c["get"] and c["partials"], c)
-            if sum(slots) == 3:
-                check(c["empty_arenas"] == 1, c)
+        if name == "memory" and sum(slots) == 3:
+            check(c["empty_arenas"] == 1, c)
         if name in ("cotangent", "reversed", "shared-add"):
             check(c["partials"] and c["updates"] == 8, c)
         if name in ("protocol", "multihost", "ring"):
@@ -468,8 +478,6 @@ class Campaign:
             check(c["exchange"] == sends and c["root"] == 1 and c["reduce"] == sum(slots), c)
         if name == "placed":
             check(c["exchange"] == 4 and c["empty_arenas"] == 1 and c["root"] == 2, c)
-        if name in ("split", "split-reverse"):
-            check(c["partials"] and c["updates"], c)
         if name in ("multihost", "shared", "cotangent") and sum(slots) > 5:
             check(c["empty_arenas"] >= sum(slots) - 5, c)
 
