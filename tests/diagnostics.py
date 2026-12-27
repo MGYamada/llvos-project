@@ -26,7 +26,7 @@ def report(status, *args):
     items = obj["diagnostics"]
     check(isinstance(items, list) and bool(items) != ok, obj)
     for d in items:
-        check(isinstance(d["names"], list) and all(isinstance(n, str) for n in d["names"]), d)
+        check(isinstance(d["names"], list) and all(isinstance(n, str) and n.startswith("%") for n in d["names"]), d)
         check(isinstance(d["message"], str) and d["message"], d)
         if "suggestion" in d:
             check(d["suggestion"] and d["suggestion"] in d["message"], d)
@@ -110,6 +110,29 @@ def cases(path):
         d, = reject(path, text)
         check((d["code"], d["line"]) == (code, line) and "first" not in d, (text, d))
 
+    for k in [8, 9, 2**60 - 1, 2**60, "1_0"]:
+        code = "invalid-number" if k in [2**60, "1_0"] else "invalid-range"
+        for op in [f"%l, %r = split %a at {k}",
+                   f"%w = borrow.window read %a from {k} count 1 on 0",
+                   f"%w = borrow.window read %a from 1 count {k} on 0"]:
+            d, = reject(path, boot(ALLOC, op))
+            check((d["code"], d["line"]) == (code, 4), d)
+    for op in ["shard.fill i64 3 to %a", "print i64 3", "%s = field.add i64 %v, 1"]:
+        d, = reject(path, boot(ALLOC, *FIELD, op))
+        check((d["code"], d["names"]) == ("invalid-reference", []), d)
+
+    d, = reject(path, boot(SPAWN, "%s = reduce.add i64 %g"))
+    check("pending ticket" in d["message"] and "= wait %g" in d["suggestion"], d)
+    d, = reject(path, boot(ALLOC, "%j = launch @fill(i64 1) write %a", "print i64 %j"))
+    check("wait %j" in d["suggestion"] and "= wait" not in d["suggestion"], d)
+    d, = reject(path, boot("print i64 %unknown"))
+    check(d["message"] == "expected a live field, got %unknown", d)
+    for op in ["wait %w", "print i64 %w", "release %w", "close %w",
+               "%s = window.sum i64 %w", "window.put i64 1 to %w", "window.add i64 1 to %w"]:
+        d, = reject(path, boot(ALLOC, "%w = borrow.window read %a on 0", "close %w", op))
+        check(d["code"] == "consumed-name" and "%w was closed on line 5" in d["message"], d)
+        check(("open window" in d["message"]) == ("window." in op or op == "close %w"), d)
+
     epoch = [ALLOC, "%d = borrow.window add %a from 0 count 4 on 0",
              "%e = borrow.window add %a from 4 count 4 on 1"]
     read = "%w = borrow.window read %a from 0 count 4 on 1"
@@ -176,6 +199,9 @@ if __name__ == "__main__":
             if args and args[0] == file:
                 out, err = run([CLI, "--check", *args], success=False, expected_exit=1)
                 check(not out and err == f"llvos: {error['message']}\n", (out, err))
+        for args in [["--chekc"], ["--check"], ["--chekc", "-o", "out"]]:
+            out, err = run([CLI, *args], cwd=directory, success=False, expected_exit=1)
+            check(not out and args[0] in err.splitlines()[0] and "llvos FILE.llo" in err, err)
         cases(file)
         floating(file)
     print("Verified --check JSON, source locations, repair hints and plain output")

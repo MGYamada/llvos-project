@@ -110,6 +110,12 @@ def Context.field (c : Context) (v : String) : Except Diagnostic (Nat × Target 
   | some (.field _ _ .released) => throw <| diagnostic .resourceState s!"use of released field {v}" [v]
   | some (.field _ _ .writer) => throw <| diagnostic .resourceState s!"field {v} has an exclusive borrow" [v]
   | some (.field id target access) => return (id, target, access)
+  | some (.pending _ token _) =>
+    let hint := match token with
+      | .task _ => s!"Use 'wait {v}' to return the loan. A memory task produces no field"
+      | _ => s!"Use '%value = wait {v}' and pass the resulting field"
+    throw <| diagnostic .invalidReference s!"expected a live field, but {v} is a pending ticket" [v]
+      (some hint)
   | _ => throw <| diagnostic .invalidReference s!"expected a live field, got {v}" [v]
 
 def Context.typedField (c : Context) (v : String) (ty : ScalarType) (op : Option String := none) :
@@ -301,8 +307,8 @@ structure Selection (parent : Slice) where
 def selectRange (v : Slice) (args : List String) :
     Except Diagnostic ({ x : Slice // Within x v } × List String) := do
   if let "from" :: start :: "count" :: length :: rest := args then
-    let i ← Parser.number start v.count
-    let n ← Parser.number length v.count
+    let i ← Parser.number start (2^60-1)
+    let n ← Parser.number length (2^60-1)
     if h : 0 < n ∧ i + n ≤ v.count then
       return (⟨{ v with first := v.first + i, count := n },
         by simp [Within, Slice.stop, h.1, h.2, Nat.add_assoc]⟩, rest)
@@ -527,7 +533,7 @@ def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic 
   | .split a b src k => do
     let v ← c.view src
     c.available ⟨v, .write⟩
-    let n ← Parser.number k v.count
+    let n ← Parser.number k (2^60-1)
     unless 0 < n && n < v.count do
       throw <| diagnostic .invalidRange "split must create two nonempty views" [src]
     c.fresh a
@@ -659,7 +665,7 @@ def State.origins (s : State) : Std.HashMap String Nat := Id.run do
 
 /-- The logical binding stays consumed forever. Recover how it was consumed
     from the verified prefix, without changing the ownership calculus. -/
-def State.explain (s : State) (d : Diagnostic) : Diagnostic := Id.run do
+def State.explain (s : State) (words : List String) (d : Diagnostic) : Diagnostic := Id.run do
   let [name] := d.names | return d
   match d.code with
   | .unknownTicket | .invalidReference =>
@@ -681,7 +687,11 @@ def State.explain (s : State) (d : Diagnostic) : Diagnostic := Id.run do
             (some s!"The merged owner is {dst}")
       | .close win =>
         if win == name then
-          return diagnostic .consumedName s!"expected an open window. {name} was closed on line {n}" [name]
+          let expectation := match words with
+            | "close" :: _ | "window.put" :: _ | "window.add" :: _ | _ :: "=" :: "window.sum" :: _ =>
+              "expected an open window. "
+            | _ => ""
+          return diagnostic .consumedName s!"{expectation}{name} was closed on line {n}" [name]
       | .release src =>
         if src == name then
           return diagnostic .consumedName s!"{name} was released on line {n}" [name]
@@ -693,7 +703,7 @@ def step (source : Parser.Source) (s : State) (line : Parser.Line) : Except Diag
   line.check <| (do
     let instr ← resolve source s.context line.words
     return s.record (line.number, instr) (← execute source.system s.context instr)
-  ).mapError s.explain
+  ).mapError (s.explain line.words)
 
 def run (source : Parser.Source) : State → List Parser.Line → Except Diagnostic State
   | s, [] => .ok s
@@ -702,7 +712,14 @@ def run (source : Parser.Source) : State → List Parser.Line → Except Diagnos
 /-- Definitionally the result of `Context.event {} .init` with empty code. -/
 def initial : State := { context := { world := .active 0 } }
 
-def Context.leftover (c : Context) (name : String) : Binding → Option Diagnostic
+/-- Group pending readers once, preserving newest-first order for each field. -/
+def readersBySource (entries : List (String × Binding)) : Std.HashMap String (List String) :=
+  entries.foldr (fun (name, b) readers => match b with
+    | .pending _ (.request src) _ => readers.insert src (name :: readers.getD src [])
+    | _ => readers) {}
+
+def Context.leftover (c : Context) (readers : Std.HashMap String (List String))
+    (name : String) : Binding → Option Diagnostic
   | .inputRead .. => none -- the task itself identifies the missing wait
   | .pending .. => some <| prerequisite .unjoinedOperation
       s!"unjoined operation {name} at ret void" "wait" [name]
@@ -721,14 +738,16 @@ def Context.leftover (c : Context) (name : String) : Binding → Option Diagnost
     else some <| prerequisite .unreleasedAllocation msg "release" [name]
   | .field _ _ .owned | .field _ _ .released | .consumed => none
   | .field .. =>
-    let d := c.borrowed name s!"live borrow of {name} at ret void"
+    let d := prerequisite .loanConflict s!"live borrow of {name} at ret void" "wait" (readers.getD name [])
     some { d with names := name :: d.names }
 
 def State.shutdown (s : State) : Except Diagnostics Unit := do
   let mut c ← (s.context.event .drain).mapError Diagnostic.single
   let mut problems := #[]
-  for (name, binding) in c.env.entries do
-    if let some d := c.leftover name binding then
+  let entries := c.env.entries
+  let readers := readersBySource entries
+  for (name, binding) in entries do
+    if let some d := c.leftover readers name binding then
       problems := problems.push (name, d)
     else if let .field _ _ .owned := binding then
       c ← (c.access name .release).mapError Diagnostic.single
