@@ -23,15 +23,32 @@ def exercise(c):
     if sys.platform.startswith("linux"):
         check(Path("/dev/full").is_char_device(), "expected /dev/full")
         redirects.append(">/dev/full")
-    for redirect in redirects:
+    fixture = ROOT / "tests/fixtures/v0.1.0"
+    source = ROOT / "examples/mixed.llo"
+    commands = [reference, [c.compiler, "--check", path], [c.compiler, "--check", path, "--json"],
+                [c.compiler, "--version"], [c.compiler, "--help"]]
+    commands.extend([c.compiler, "--emit-" + kind, source, 2, 0]
+                    for kind in ("llvm", "protocol", "windows"))
+    commands.extend([c.compiler, flag, source, 2, fixture] for flag in
+                    ("--check-protocol-trace", "--check-window-trace", "--check-lifetime-trace",
+                     "--check-traces"))
+    commands.append([c.compiler, "--check-traces", source, 2, fixture, "--lifetime"])
+    for i, redirect in enumerate(redirects):
         # Apply redirection inside each MPI process. A launcher forwarding
         # results through pipes can hide downstream failures from the ranks.
         shell = ["/bin/sh", "-c", f'exec "$@" {redirect}', "stdout-check"]
-        for command in [reference, [c.compiler, "--check", path], [c.compiler, "--check", path, "--json"]]:
+        for command in commands:
             out, err = run([*shell, *command], env=c.env, success=False, expected_exit=1)
             check(not out and "failed to write stdout" in err, (command, redirect, out, err))
-        out, err = run([*launch, *shell, exe], env=c.settings(), success=False)
-        check("LLVOS fatal:" in err and "stdout" in err, (redirect, out, err))
+        # MPI_Abort may kill the launcher before it forwards stderr. Each
+        # local rank opens a distinct file before exec, even without PMI_RANK.
+        logs = c.root / f"stderr-{i}"
+        logs.mkdir()
+        shell = ["/bin/sh", "-c", f'exec "$@" 2>"$LOG_DIR/$$" {redirect}', "stdout-check"]
+        out, err = run([*launch, *shell, exe], env=c.settings(LOG_DIR=str(logs)), success=False)
+        messages = [line for log in logs.iterdir() for line in log.read_text().splitlines()]
+        check(any("LLVOS fatal:" in line and "stdout" in line for line in messages),
+              (redirect, out, err, messages))
 
 
 if __name__ == "__main__":

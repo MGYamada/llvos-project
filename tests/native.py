@@ -400,6 +400,11 @@ def main():
     mpi_env.pop("LLVOS_PROTOCOL_TRACE", None)
     mpi_env.pop("LLVOS_LIFETIME_TRACE", None)
     mpi_env.pop("LLVOS_HOST_TRACE", None)
+    # Frozen bytes from the release, independent of the current encoder.
+    fixture = ROOT / "tests/fixtures/v0.1.0"
+    report, _ = run([compiler, "--check-traces", ROOT / "examples/mixed.llo", 2,
+                     fixture, "--lifetime"], env=mpi_env)
+    check("verified both protocols and lifetimes on 2 ranks" in report, report)
     count = 0
     totals = [0] * 4
     protocols = [0] * 7

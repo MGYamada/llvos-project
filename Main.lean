@@ -40,9 +40,12 @@ private def writeStdout (write : IO Unit) : IO Unit := do
   catch e =>
     throw (IO.userError s!"failed to write stdout: {e}")
 
+private def printResult (value : String) : IO Unit :=
+  writeStdout (IO.println value)
+
 open Lean in
 private def report (status : String) (diagnostics : List Diagnostic) : IO UInt32 := do
-  writeStdout <| IO.println (Json.mkObj [("version", toJson 1), ("status", toJson status),
+  printResult (Json.mkObj [("version", toJson 1), ("status", toJson status),
     ("diagnostics", toJson diagnostics)]).compress
   return if status == "accepted" then 0 else 1
 
@@ -73,6 +76,8 @@ private def linkConfig : IO FilePath := do
   return bin / ".." / ".." / ".." / "build" / "native" / "llvos.link"
 
 private def link (src output : String) : IO Unit := do
+  if src.startsWith "-" then
+    throw (IO.userError s!"unknown option or missing arguments for '{src}'\n{usage}")
   let p ← compileFile src
   let config ← linkConfig
   unless ← config.pathExists do
@@ -94,11 +99,11 @@ private def link (src output : String) : IO Unit := do
 
 private def run (args : List String) : IO Unit := do
   match args with
-  | ["--help"] | ["-h"] => IO.println usage
-  | ["--version"] => IO.println version
+  | ["--help"] | ["-h"] => printResult usage
+  | ["--version"] => printResult version
   | ["--check", file] =>
     let _ ← compileFile file
-    writeStdout <| IO.println s!"{file}: OK"
+    printResult s!"{file}: OK"
   | ["--run-ref", file, n] =>
     let p ← loadProgram file
     let rows ← IO.ofExcept (Reference.run p (← number n))
@@ -106,37 +111,38 @@ private def run (args : List String) : IO Unit := do
       for row in rows do IO.println row
   | ["--emit-protocol", file, n, rank] =>
     let p ← loadProgram file
-    IO.println (← IO.ofExcept (Protocol.inspect p (← number n) (← number rank)))
+    printResult (← IO.ofExcept (Protocol.inspect p (← number n) (← number rank)))
   | ["--check-protocol-trace", file, n, directory] =>
     let p ← loadProgram file
-    IO.println (← Protocol.Native.verifyDirectory p (← number n) directory)
+    printResult (← Protocol.Native.verifyDirectory p (← number n) directory)
   | ["--emit-windows", file, n, rank] =>
     let p ← loadProgram file
-    IO.println (← IO.ofExcept (Window.inspect p (← number n) (← number rank)))
+    printResult (← IO.ofExcept (Window.inspect p (← number n) (← number rank)))
   | ["--check-window-trace", file, n, directory] =>
     let p ← loadProgram file
-    IO.println (← Window.Native.verifyDirectory p (← number n) directory)
+    printResult (← Window.Native.verifyDirectory p (← number n) directory)
   | ["--check-traces", file, n, directory] =>
     let p ← loadProgram file
-    IO.println (← CombinedTrace.verifyDirectory p (← number n) directory)
+    printResult (← CombinedTrace.verifyDirectory p (← number n) directory)
   | ["--check-traces", file, n, directory, "--lifetime"] =>
     let p ← loadProgram file
-    IO.println (← CombinedTrace.verifyFullDirectory p (← number n) directory)
+    printResult (← CombinedTrace.verifyFullDirectory p (← number n) directory)
   | ["--check-lifetime-trace", file, n, directory] =>
     let p ← loadProgram file
-    IO.println (← Lifetime.verifyDirectory p (← number n) directory)
+    printResult (← Lifetime.verifyDirectory p (← number n) directory)
   | ["--check-lifetime-trace", file, n, directory, "--rejected"] =>
     let p ← loadProgram file
-    IO.println (← Lifetime.verifyDirectory p (← number n) directory .rejected)
+    printResult (← Lifetime.verifyDirectory p (← number n) directory .rejected)
   | ["--check-multihost-traces", file, n, directory] =>
     let p ← loadProgram file
-    IO.println (← Host.verifyDirectory p (← number n) directory)
+    printResult (← Host.verifyDirectory p (← number n) directory)
   | ["--check-multihost-traces", file, n, directory, "--rejected"] =>
     let p ← loadProgram file
-    IO.println (← Host.verifyRejection p (← number n) directory)
+    printResult (← Host.verifyRejection p (← number n) directory)
   | ["--emit-llvm", file, n, rank] =>
     let p ← loadProgram file
-    IO.print (← IO.ofExcept (emit p (← number n) (← number rank)))
+    let ir ← IO.ofExcept (emit p (← number n) (← number rank))
+    writeStdout (IO.print ir)
   | [file, "-o", output] => link file output
   | [file] => link file "a.out"
   | _ => throw (IO.userError usage)
