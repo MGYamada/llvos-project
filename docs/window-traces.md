@@ -8,14 +8,15 @@ original program and the observed placement.
 ## Run a check
 
 Use the [native build](../README.md) with the matching `llvos` compiler on
-your path. Rebuild the executable for image and adapter version 6.
+your path. Rebuild the executable for image and adapter version 7.
 The Window trace format remains at version 1. Replay accepts complete
-integer captures from version 5, the version 4 subset, and the version 3
-subset for Flat and ring jobs. Floating-point programs require version 6. The
+integer captures from versions 6 and 5, the version 4 subset, and the version 3
+subset for Flat and ring jobs. Floating fields require at least version 6.
+Floating regions and `reduce.add … on all` require version 7. The
 standalone Window checker also reads complete version 2 captures with the
 original three-field program and no launch overrides. For versions 2–4
 the checker reconstructs the earlier RMA-first policy for ordinary reads
-and writes. Versions 5 and 6 use the [per-fragment size rule](llo.md#window-routes).
+and writes. Versions 5 through 7 use the [per-fragment size rule](llo.md#window-routes).
 Replay rejects mixed image versions and incomplete event sequences,
 including writes without owner observations.
 

@@ -73,7 +73,9 @@ This check observes stdout separately from protocol replay, which also
 validates unprinted field publications.
 
 An output write or flush failure reported to the rank aborts the job.
-`--run-ref` also reports stdout failures and exits with a nonzero status.
+All CLI commands that print results flush stdout before reporting success.
+A write or flush error produces a nonzero exit status. To link an input
+whose name starts with a dash, give a path such as `./-demo.llo`.
 When the MPI launcher forwards a pipe, a downstream file error may be
 visible only to the launcher.
 
@@ -174,6 +176,7 @@ the generated LLVM module. The compiler assigns numeric register names.
 | `%n, %s, %w, %e = iexchange i64 %v to neighbors` | Issue four grid shifts in the listed order. Each ticket needs its own wait. |
 | `%v = field.add i64 %a, %b` | Add two full fields modulo 2^64 at each logical PID, producing a new full field. |
 | `%s = reduce.add i64 %v` | Sum a full field modulo 2^64. PID 0 receives the result. |
+| `%s = reduce.add TYPE %v on all` | Copy the same sum to every PID as a full field. TYPE is `i64`, `f32` or `f64`. |
 | `print i64 %v` | Print one record per participating PID. |
 | `release %v` | Retire a field that has no active loans. Owned fields also expire at return. |
 
@@ -286,7 +289,19 @@ precision and keep the result at `j`. A missing partner leaves the value
 untouched. Five PIDs give `((x0 + x1) + (x2 + x3)) + x4`. One PID returns
 its input bits unchanged. An empty rank contributes no value.
 
-Only PID 0 receives the result. The [distributed protocol](protocol.md#distributed-floating-point-sums)
+By default only PID 0 receives the result. Append `on all` to broadcast
+its exact bits after the final addition. All ranks participate, including
+those with no PIDs. The new field can feed another worker, pointwise
+arithmetic or an exchange. For example, given a full `f64` field `%v`,
+
+```llvm
+%s = reduce.add f64 %v on all
+%q = field.mul f64 %v, %s
+%t = iexchange f64 %s to next
+%shifted = wait %t
+```
+
+The [distributed protocol](protocol.md#distributed-floating-point-sums)
 fixes the tree by logical PID, so changing rank count or placement preserves
 the result when the input bits at every PID stay the same. A shift can change
 that order. For example, `[33554432, -33554432, 1]` in `f32` sums to 1.
@@ -341,12 +356,19 @@ communicator-relative root.
 
 ## Distributed regions and windows
 
-Regions, Window operations, shards, bulk writes and stencils use `i64`.
-A `launch` worker must take and return `i64`. To compute with a `shard.sum`
-or `window.sum` in floating point, pass its result to a `spawn` worker
-that uses `uitofp`.
+`alloc`, `alloc.shared`, `launch` and `neighbors` accept `i64`, `f32` and
+`f64`. Each element occupies one 64-bit slot, with the upper 32 bits zero
+for `f32`. A worker takes and returns the region type. For `%index`, the
+worker may also take an `i64` index and return the region type. A floating
+index argument converts the unsigned absolute index directly to the
+declared precision, rounding once.
 
-LLO uses **element units** for the i64 slice operations below. Lean converts
+Use a one-word read window and `window.load` to copy a floating value to
+the borrower's field, preserving signed zero and NaN payloads. Floating
+regions support only this read mode. Shard operations, `window.sum`,
+`window.put` and `window.add` still require integer storage.
+
+LLO uses **element units** for the slice operations below. Lean converts
 them to byte ranges for placement. A count is positive and at most 2^60−1.
 Each allocation starts at zero and is initialized with zeros. Its logical
 order follows the system's node enumeration. Distribute L elements over M
@@ -356,16 +378,17 @@ one arena in logical order. Some ranks can own zero elements.
 
 | Form | Effect |
 | --- | --- |
-| `%x = alloc i64 L across all` | Create a distributed region with ordinary host storage. |
-| `%x = alloc.shared i64 L across all` | Allocate in each MPI shared-memory domain. |
+| `%x = alloc TYPE L across all` | Create a distributed region with ordinary host storage. |
+| `%x = alloc.shared TYPE L across all` | Allocate in each MPI shared-memory domain. |
 | `%a, %b = split %x at K` | Consume the owner and create nonempty adjacent owners for [0,K) and [K,L), relative to x. |
 | `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
-| `%job = launch @f(i64 ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
-| `%job = launch @f(i64 neighbors %x) write %y` | Set each `y[i]` to `f(x[i-1] + x[i+1])`. Out-of-bounds inputs are zero. |
+| `%job = launch @f(TYPE ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
+| `%job = launch @f(TYPE neighbors %x) write %y` | Set each `y[i]` to `f(x[i-1] + x[i+1])`. Out-of-bounds inputs are zero. |
 | `wait %job` | Complete all task spans, check coverage and return the task's loans. |
 | `%v = shard.sum i64 %x` | Read each PID's part of the region or slice. Return one i64 sum per PID, including zero for an empty part. |
 | `shard.fill i64 %v to %x` | Fill each PID's part of the region or slice with its own value from a live full field. |
 | `%w = borrow.window RIGHT %x on PID` | Lend the range to the indicated logical process. RIGHT is `read`, `write` or `add`. |
+| `%s = window.load TYPE %w` | Copy a single word from a read window into a field of the same type. |
 | `%s = window.sum i64 %w` | Sum a read window into a field belonging to its borrower. |
 | `window.put i64 K to %w` | Fill a write window with the literal K. |
 | `window.add i64 ARG to %w` | Snapshot one scalar per contributor and queue it for each element of the additive window. |
@@ -408,8 +431,20 @@ from 16 to 1000000 runs the same statements on a million words.
 wait %j
 ```
 
-Use distinct, complete regions of the same length, at least two words.
-Every input word then contributes to at least one output. Other jobs and
+The [floating example](../examples/jacobi-f64.llo) computes
+`(1 + (x[i-1] + x[i+1])) / 2`. The neighbor addition rounds once at the
+region precision, with positive zero beyond either end. The worker then
+performs its own operations. Reading element 7 gives `f0x4021000000000000`
+(8.5).
+
+```llvm
+%step = launch @jacobi(f64 neighbors %x) write %y
+wait %step
+```
+
+Use distinct, complete regions of the same type and length. Integer
+stencils require at least two words. A single floating element has
+two exterior neighbors. Other jobs and
 windows may read `%x` concurrently. Writing `%x`, reading or writing `%y`,
 or releasing either allocation requires `wait %j` first.
 
@@ -418,6 +453,13 @@ adjacent nonempty shards on different ranks exchanges one word in each
 direction before the local worker starts. Same-rank neighbors use local
 loads. With `LLVOS_TRACE=1`, each remote endpoint reports the ticket,
 boundary index and peer.
+
+The runtime calls a compiled range worker for each plain span and for
+each nonempty stencil interior. It evaluates the two edges with the scalar
+worker, evaluating a one-word shard only once. Short jobs run on the calling
+thread. The current bound is 64 local spans, 32 worker instructions and
+65,536 units of local work, estimated as words times (instructions + 3).
+Larger jobs use the pool. Both paths retain the loans through `wait`.
 
 ### Cotangent accumulation
 
@@ -470,7 +512,7 @@ uses direct access. The remaining fragments follow these rules.
 
 | Qualifier | Remote behavior |
 | --- | --- |
-| Omitted, ordinary storage | Read and write use messages for up to 64 i64 words (512 bytes) per fragment and MPI windows for larger fragments. Add uses owner messages. |
+| Omitted, ordinary storage | Read and write use messages for up to 64 words (512 bytes) per fragment and MPI windows for larger fragments. Add uses owner messages. |
 | Omitted, shared storage | Read and write use shared mappings in the same domain and messages across domains. Add uses owner messages. |
 | `via local` | Reject any remote fragment during preparation. |
 | `via shared` | Require shared storage and one shared-memory domain for the access. |
