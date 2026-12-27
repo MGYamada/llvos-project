@@ -426,6 +426,17 @@ def main(launcher, config, assembler):
             report, _ = run([c.compiler, "--check", pure, "--json"], success=False, env=c.env)
             diag = json.loads(report)["diagnostics"][0]
             check("cannot use @f" in diag["message"] and diag["line"] == len(func.splitlines())+2, diag)
+        pure.write_text("""define i32 @g(i32 %a, i32 %b) { ret i32 %a }
+define i64 @f(i64 %x) {
+  %a = trunc i64 %x to i32
+  %b = call i32 @g(i32 %a, i32 %a)
+  %v = zext i32 %b to i64
+  ret i64 %v
+}
+""" + boot)
+        report, _ = run([c.compiler, "--check", pure, "--json"], env=c.env, success=False)
+        d, = json.loads(report)["diagnostics"]
+        check("@g" in d["message"] and "call i64 @g(i64 %x)" in d["suggestion"], d)
         # A standard @main function is still a worker if the boot entry is present.
         src = "define i64 @main(i64 %x) { ret i64 %x }\n" + boot.replace("@f", "@main")
         c.launch(c.build("entry", src), 2)

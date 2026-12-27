@@ -76,6 +76,11 @@ straight-line language. Use [`LLVOS.parseInput`](../LLVOS/Input.lean) or
   A valid LLVM function that cannot be replayed as a worker is diagnosed
   at the first `spawn` or `launch` that requests it. Follow any named
   callee in the message to inspect a transitive operation.
+* A root-only reduction produces a field on PID 0. Add `on all` to
+  `reduce.add i64` for a replicated register. A branch needs an `i1`
+  comparison. To display an integer register use `%t = spawn @identity(i64 %x) on 0`
+  and `wait %t`. A failed private access points to the operation, and
+  inconsistent private ownership points to the allocation on the affected arm.
 * A scalar `phi` needs an input of the declared width available on every
   incoming edge. A linear `phi` must transfer a live name with matching
   loan conditions. For an invariant mismatch, inspect the named edge,

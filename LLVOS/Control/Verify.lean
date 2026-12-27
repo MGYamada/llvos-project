@@ -129,8 +129,51 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
       emitted := state.code.size
   return (state, actions)
 
-private def locate (syn : Syntax) (code : Code) (msg : String) : Diagnostics := Id.run do
+/-- On rejection, replay private-buffer transitions with their source
+    positions. Either predecessor can be the one carrying a live buffer. -/
+private def privateError? (syn : Syntax) (idx : SSA.Index) : Option Diagnostic := Id.run do
+  let mut entries := (Array.replicate (syn.graph.size + 1) (none : Option Local.Owners)).set! 0 (some [])
+  entries := entries.set! syn.graph.size (some [])
+  let mut sites : Std.HashMap Nat SourceSite := {}
+  for i in idx.order do
+    let b := syn.locations[i]!
+    let mut owners := entries[i]!.getD []
+    for (line, step) in syn.steps[i]! do
+      let .scalar (.scratch op) := step | continue
+      if let .alloc id _ := op then
+        if let some l := b.body.find? (·.number == line) then sites := sites.insert id ⟨line, l.words.headD ""⟩
+      match Local.check owners op with
+      | .ok next => owners := next
+      | .error msg =>
+        let name := (sites[op.slot]?.map (·.name)).getD b.name
+        return some ((diagnostic .resourceState s!"{msg} ({name} in {b.name})" [name]).onLine line)
+    let edges := syn.graph[i]!.exit.targets
+    for j in (if edges.isEmpty then [syn.graph.size] else edges) do
+      if let some other := entries[j]! then
+        if other != owners then
+          let diff := (owners ++ other).find? fun (id, _) => owners.lookup id != other.lookup id
+          if let some site := diff.bind fun pair => sites[pair.1]? then
+            return some ((diagnostic .resourceState s!"unreleased rank-private allocation {site.name} on a control path"
+              [site.name] (some s!"Use 'release {site.name}' before leaving the arm that owns it")).onLine site.line)
+      else entries := entries.set! j (some owners)
+  return none
+
+private def locate (syn : Syntax) (idx : SSA.Index) (code : Code) (msg : String) : Diagnostics := Id.run do
   let d := diagnostic .resourceState msg
+  if msg.contains "private" || msg.contains "inconsistent resource invariant" then
+    if let some detail := privateError? syn idx then return detail.single
+  if msg.contains "reuses a consumed right" then
+    if let .ok regions := Protocol.splits code (Protocol.decisionResults code) then
+      let mut seen : Std.HashSet Nat := {}
+      for r in regions.mergeSort (fun a b => a.root ≤ b.root) do
+        let mut used := #[]
+        for j in r.inside do
+          for (n, step) in syn.steps[j]! do
+            let .scalar a := step | continue
+            let some id := Protocol.decision? a | continue
+            if seen.contains id then return (d.onLine n).single
+            used := used.push id
+        for id in used do seen := seen.insert id
   let some rest := (msg.splitOn "block ")[1]? | return d.single
   let some index := decimalNat? (rest.takeWhile Char.isDigit).toString | return d.single
   let some b := syn.locations[index]? | return d.single
@@ -152,8 +195,13 @@ private def locate (syn : Syntax) (code : Code) (msg : String) : Diagnostics := 
 
 /-- Preserve source locations without putting user strings, filenames
     or line numbers in the numeric program image. Only run on rejection. -/
-private def invalidSSA (syn : Syntax) (msg : String) : Diagnostics := Id.run do
+private def invalidSSA (syn : Syntax) (source : Parser.Source) (msg : String) : Diagnostics := Id.run do
   let d := diagnostic .typeMismatch msg
+  if SSA.connected syn.graph then
+    if let .error i := SSA.traversal syn.graph then
+      let name := syn.locations[i]!.name
+      if let some label := source.boot.find? (·.words == [(name.drop 1).toString ++ ":"]) then
+        return ((diagnostic .resourceState s!"{msg} ({name})" [name]).onLine label.number).single
   let .ok idx := SSA.index syn.graph | return d.single
   let .ok defs := SSA.infer syn.graph 3 | return d.single
   for b in syn.graph, i in [:syn.graph.size] do
@@ -175,18 +223,30 @@ private def invalidSSA (syn : Syntax) (msg : String) : Diagnostics := Id.run do
       unless SSA.legal true e && e.uses.all (fun x => SSA.available defs idx i k x.1 x.2) do
         return (d.onLine line).single
     unless b.exit.uses.all (fun x => SSA.available defs idx i (k+1) x.1 x.2) do
+      if let .branch (.reg id) .. := b.exit then
+        if let some defn := defs[id]?.join then
+          if defn.bits != 1 then
+            let name := loc.term.words[2]!
+            return ((diagnostic .typeMismatch s!"branch condition {name} is an i{defn.bits} register, expected i1" [name]
+              (some s!"Compare it first with '%cond = icmp ne i{defn.bits} {name}, 0', then use 'br i1 %cond'")).onLine loc.term.number).single
       return (d.onLine loc.term.number).single
   return d.single
 
 def compile (s : Mixed.Source) : Except Diagnostics Checked := do
   let syn ← (parse s).mapError Diagnostic.single
-  let idx ← (SSA.validate syn.graph true).mapError (invalidSSA syn)
+  let idx ← (SSA.validate syn.graph true).mapError (invalidSSA syn s.source)
   let mut entries := (Array.replicate syn.graph.size (none : Option Context)).set! 0 (some Verify.initial.context)
   let mut blocks : Array Block := Array.replicate syn.graph.size {}
   let mut next := 0
   for i in idx.order do
     let some ctx := entries[i]! | throw (diagnostic .resourceState "missing block state").single
-    let (s', actions) ← (visit s.source syn.steps[i]! {ctx with next}).mapError Diagnostic.single
+    let (s', actions) ← (visit s.source syn.steps[i]! {ctx with next}).mapError fun d => Id.run do
+      if let some l := syn.locations[i]!.body.find? (fun l => d.line == some l.number) then
+        if let ["print", "i64", name] := l.words then
+          if syn.registers.contains name && ctx.env.lookup name == none then
+            return ((diagnostic .typeMismatch s!"{name} is a register, print requires a field" [name]
+              (some s!"Use '%job = spawn @identity(i64 {name}) on 0' followed by 'wait %job'")).onLine l.number).single
+      return d.single
     next := s'.context.next
     let targets := syn.graph[i]!.exit.targets.eraseDups
     if targets.isEmpty then s'.shutdown
@@ -201,8 +261,8 @@ def compile (s : Mixed.Source) : Except Diagnostics Checked := do
       if prev.isNone then entries := entries.set! dest (some ctx)
     blocks := blocks.set! i ⟨actions, edges⟩
   let code : Code := ⟨s.source.system, s.source.workers.map Prod.snd, syn.choices, syn.graph, blocks, none⟩
-  let p ← code.check.mapError (locate syn code)
-  Protocol.validate p.code |>.mapError (locate syn code)
+  let p ← code.check.mapError (locate syn idx code)
+  Protocol.validate p.code |>.mapError (locate syn idx code)
   -- Explicit extracts retain their order even when a resource step
   -- emits several actions. Implicit reads of reduction results have no PID.
   let source : SourceMap := {

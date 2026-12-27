@@ -29,15 +29,19 @@ def addPred (a : Array (List Nat)) (edge : Nat × Nat) :=
 def predecessors (g : Graph) :=
   (edges g).foldl addPred (Array.replicate g.size [])
 
-def dominance (g : Graph) (preds : Array (List Nat)) : Except String (Array Nat × Array Nat) := do
+def traversal (g : Graph) : Except Nat (Array Nat) := do
   let mut queue := #[0]
   let mut seen := (Array.replicate g.size false).set! 0 true
   for i in [:g.size] do
-    let some here := queue[i]? | throw "unreachable basic block in distributed code"
+    let some here := queue[i]? | throw (seen.findIdx (· == false))
     for j in g[here]!.exit.targets do
       if !seen[j]! then
         seen := seen.set! j true
         queue := queue.push j
+  return queue
+
+def dominance (g : Graph) (preds : Array (List Nat)) : Except String (Array Nat × Array Nat) := do
+  let queue ← (traversal g).mapError (fun _ => "unreachable basic block in distributed code")
   let all := 2^g.size - 1
   let mut dom := (Array.replicate g.size all).set! 0 1
   -- The descending intersection stabilizes after paths of length |V|-1.

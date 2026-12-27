@@ -110,6 +110,10 @@ private def expand (m : Module) (stack : List String) (scope : String) (f : Func
       let mut body := #[]
       for l in b.body do
         let some c := call? l | do
+          if l.words[2]? == some "call" || (l.words[2]? == some "tail" && l.words[3]? == some "call") then
+            if let some callee := l.words.find? (·.startsWith "@") then
+              throw <| diagnostic .typeMismatch s!"unsupported helper signature or call to {callee}" []
+                (some s!"Use a helper taking one i64 and returning i64, for example 'call i64 {callee}(i64 %x)'")
           let phi := l.words[2]? == some "phi"
           let ws := l.words.map fun x => if phi then last[x]?.getD (rename x) else rename x
           body := body.push { l with words := ws }

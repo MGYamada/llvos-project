@@ -92,6 +92,55 @@ def floating(path):
                 "window.load f32")
 
 
+def control_errors(path):
+    branch = "br i1 %a, label %yes, label %done"
+    arms = ["yes:", "br label %done", "done:"]
+    for lines, number, token in [
+        (["entry:", "ret void", "lost:"], 5, "%lost"),
+        (["%m = alloc.local i64 2", "release %m", "%x = local.load i64 %m, 1"], 5, "%m"),
+        (["%m = alloc.local i64 2", "%x = local.load i64 %m, 2"], 4, "%m"),
+        (["%a = icmp eq i64 %size, 1", branch, "yes:", "%m = alloc.local i64 2",
+          "br label %done", "done:"], 6, "%m"),
+        (["%a = fcmp olt f64 %s, 1.0", branch, *arms], 3, "fcmp"),
+    ]:
+        d, = reject(path, boot(*lines))
+        check(d["line"] == number and token in d["message"], d)
+    repeated = """protocol %pick = choice i1 from 0 to all
+define llo @boot() {
+  %owner = icmp eq i64 %rank, 0
+  br i1 %owner, label %yes, label %no
+yes:
+  %s = decide i1 true, %pick
+  br label %join
+no:
+  %r = receive i1 %pick
+  br label %join
+join:
+  br i1 %owner, label %again, label %other
+again:
+  %t = decide i1 true, %pick
+  br label %done
+other:
+  %u = receive i1 %pick
+  br label %done
+done:
+  ret void
+}
+"""
+    d, = reject(path, repeated)
+    check(d["line"] in (14, 17) and "reuses" in d["message"], d)
+    for lines, name, kind, hint in [
+        ([*FIELD, "%s = reduce.add i64 %v", "%a = icmp ult i64 %s, 5", branch, *arms],
+         "%s", "field", "reduce.add i64 %v on all"),
+        (["%a = sub i64 %size, 1", branch, *arms], "%a", "i64", "icmp ne i64 %a"),
+        (["%a = add i64 %size, 1", "print i64 %a"], "%a", "register", "spawn @identity(i64 %a)"),
+    ]:
+        d, = reject(path, boot(*lines))
+        check(name in d["names"] and kind in d["message"] and hint in d["suggestion"], d)
+        _, err = run([CLI, "--check", path], success=False)
+        check(d["suggestion"] in err and "LLVOS.SSA" not in err, err)
+
+
 def cases(path):
     # Keep the identification tests independent of the wording tested by Lake.
     for code, line, text in [
@@ -225,6 +274,7 @@ if __name__ == "__main__":
         for args in [["--chekc"], ["--check"], ["--chekc", "-o", "out"]]:
             out, err = run([CLI, *args], cwd=directory, success=False, expected_exit=1)
             check(not out and args[0] in err.splitlines()[0] and "llvos FILE.llo" in err, err)
+        control_errors(file)
         cases(file)
         floating(file)
     print("Verified --check JSON, source locations, repair hints and plain output")

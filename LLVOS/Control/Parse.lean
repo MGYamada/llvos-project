@@ -29,6 +29,7 @@ structure Syntax where
   transfers : Array (Array Transfer)
   locations : Array SSA.Text.Block
   origins : Names
+  registers : Names
   choices : Array Choice
 
 private def ranks : List String → Except Diagnostic (List Nat)
@@ -150,6 +151,7 @@ def parse (s : Mixed.Source) : Except Diagnostic Syntax := do
   let mut origins : Names := {}
   let mut decisions : Names := {}
   let mut buffers : Names := {}
+  let mut roots : Std.HashMap String String := {}
   let mut choices := #[]
   for line in s.protocols do
     let (name, choice) ← declaration line
@@ -160,6 +162,11 @@ def parse (s : Mixed.Source) : Except Diagnostic Syntax := do
   for b in bs, i in [:bs.size] do
     let mut integerReduction := false
     for l in b.body do
+      if let [dst, "=", "reduce.add", "i64", field] := l.words then
+        roots := roots.insert dst field
+      if let _ :: "=" :: "fcmp" :: _ := l.words then
+        throw <| (diagnostic .unknownInstruction "unsupported operation fcmp in @boot" []
+          (some "Compare floating values in a worker returning i64")).onLine l.number
       for (dst, scalar) in result l.words do
         if origins.contains dst || regs.contains dst || labels.contains dst || decisions.contains dst ||
             ["%pid", "%index"].contains dst then
@@ -171,6 +178,14 @@ def parse (s : Mixed.Source) : Except Diagnostic Syntax := do
         if scalar && (l.words.head? != some "broadcast root" || integerReduction) then
           regs ← l.check (SSA.Text.defineName regs labels dst)
       integerReduction := l.words[2]? == some "reduce.add" && l.words[3]? == some "i64"
+  let explain := fun d : Diagnostic => Id.run do
+    if d.code matches .invalidReference then
+      if let some name := d.names.head? then
+        if let some src := roots[name]? then
+          return { d with
+            reason := s!"{name} is a field on PID 0"
+            suggestion := some s!"Use '{name} = reduce.add i64 {src} on all' or 'extract i64 {name} on 0' on its owner" }
+    return d
   let mut preds : Array (List Nat) := Array.replicate bs.size []
   for b in bs, i in [:bs.size] do
     let term ← b.term.check (SSA.Text.terminator regs labels b.term.words)
@@ -179,10 +194,10 @@ def parse (s : Mixed.Source) : Except Diagnostic Syntax := do
   let mut steps := #[]
   let mut transfers := #[]
   for b in bs, i in [:bs.size] do
-    let (block, actions, moves) ← body b regs labels decisions buffers preds[i]!
+    let (block, actions, moves) ← (body b regs labels decisions buffers preds[i]!).mapError explain
     graph := graph.push block
     steps := steps.push actions
     transfers := transfers.push moves
-  return ⟨graph, steps, transfers, bs, origins, choices⟩
+  return ⟨graph, steps, transfers, bs, origins, regs, choices⟩
 
 end LLVOS.Control.Source
