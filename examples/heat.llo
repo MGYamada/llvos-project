@@ -1,0 +1,28 @@
+; Heat diffusion with zero exterior values. The second read uses x[i].
+system @cells = ring 7
+
+define f64 @step(f64 %neighbors, f64 %center) {
+  %s = fmul f64 %neighbors, 0.25
+  %c = fmul f64 %center, 0.5
+  %value = fadd f64 %s, %c
+  ret f64 %value
+}
+define f64 @seed(f64 %x) {
+  %v = fadd f64 %x, 1.0
+  ret f64 %v
+}
+define llo @boot() {
+  %x = alloc f64 19 across all
+  %y = alloc f64 19 across all
+  %init = launch @seed(f64 %index) write %x
+  wait %init
+  %job = launch @step(f64 neighbors %x, f64 %x) write %y
+  wait %job
+  %w = borrow.window read %y on 0
+  %s = window.sum f64 %w
+  close %w
+  print f64 %s
+  release %x
+  release %y
+  ret void
+}

@@ -408,6 +408,7 @@ one arena in logical order. Some ranks can own zero elements.
 | `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
 | `%job = launch @f(TYPE ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
 | `%job = launch @f(TYPE neighbors %x) write %y` | Set each `y[i]` to `f(x[i-1] + x[i+1])`. Out-of-bounds inputs are zero. |
+| `%job = launch @f(TYPE neighbors %x, TYPE %w) write %y` | Pass `w[i]` as a second argument. `%w` can be `%x`. |
 | `wait %job` | Complete all task spans, check coverage and return the task's loans. |
 | `%v = shard.sum i64 %x` | Read each PID's part of the region or slice. Return one i64 sum per PID, including zero for an empty part. |
 | `shard.fill i64 %v to %x` | Fill each PID's part of the region or slice with its own value from a live full field. |
@@ -466,11 +467,26 @@ performs its own operations. Reading element 7 gives `f0x4021000000000000`
 wait %step
 ```
 
-Use distinct, complete regions of the same type and length. Integer
-stencils require at least two words. A single floating element has
-two exterior neighbors. Other jobs and
-windows may read `%x` concurrently. Writing `%x`, reading or writing `%y`,
-or releasing either allocation requires `wait %j` first.
+A two-parameter LLO worker can also read the element at the current
+index. [Heat diffusion](../examples/heat.llo) uses `%x` for both inputs.
+A leapfrog update can use the previous time level `%w` as its second input.
+
+```llvm
+define f64 @leapfrog(f64 %neighbors, f64 %previous) {
+  %value = fsub f64 %neighbors, %previous
+  ret f64 %value
+}
+; In @boot
+%j = launch @leapfrog(f64 neighbors %x, f64 %w) write %y
+wait %j
+```
+
+Use whole regions of the same type and length. The output must be
+distinct from both inputs. The second input has the same shard layout,
+so reading it needs no messages. The two read loans and the write loan
+last through the same wait. Other jobs and windows may read the inputs
+concurrently. Single-input integer stencils require at least two words.
+For a singleton in the other forms both exterior neighbors are zero.
 
 Neighbors follow logical array order even on a ring or grid. Each pair of
 adjacent nonempty shards on different ranks exchanges one word in each

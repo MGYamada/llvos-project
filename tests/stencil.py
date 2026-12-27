@@ -4,6 +4,7 @@
 from collections import Counter
 from pathlib import Path
 import re
+import struct
 import sys
 import tempfile
 
@@ -98,6 +99,70 @@ def check_loans(c):
         run([c.compiler, "--check", path], env=c.env, success=False)
 
 
+def two_inputs(c):
+    heat = (ROOT / "examples/heat.llo").read_text()
+    wave = heat.replace("  %s = fmul f64 %neighbors, 0.25\n  %c = fmul f64 %center, 0.5\n"
+                        "  %value = fadd f64 %s, %c", "  %value = fsub f64 %neighbors, %center")
+    wave = wave.replace("  %job =", """  %prev = alloc f64 19 across all
+  %old = launch @seed(f64 1.0) write %prev
+  wait %old
+  %job =""").replace("neighbors %x, f64 %x", "neighbors %x, f64 %prev")
+    wave = wave.replace("  release %x", "  release %prev\n  release %x")
+    for name, source, size, ty in [("heat", heat, 19, "f64"), ("tiny", heat, 1, "f32"),
+                                   ("wave", wave, 23, "f64"), ("short", wave, 4, "f32")]:
+        loads = []
+        for i in range(size):
+            loads.extend([f"%r{i} = borrow.window read %y from {i} count 1 on 0",
+                          f"%v{i} = window.load f64 %r{i}", f"close %r{i}", f"print f64 %v{i}"])
+        text = source.replace("  release %x", "\n".join(loads + ["  release %x"]))
+        image = c.build(name, text.replace("f64", ty).replace("19 across", f"{size} across"))
+        xs = [0] + list(range(1, size + 1)) + [0]
+        values = [((xs[i] + xs[i+2]) * 0.25 + xs[i+1] * 0.5 if source == heat
+                   else xs[i] + xs[i+2] - 2) for i in range(size)]
+        fmt = ">d" if ty == "f64" else ">f"
+        expected = ["f0x" + struct.pack(fmt, v).hex() for v in [sum(values), *values]]
+        for n, options in [(1, {}), (3, {}), (4, {"LLVOS_PLACEMENT": ",".join(map(str, IRREGULAR))})]:
+            out, log, capture = c.launch(image, n, **options)
+            ranks = IRREGULAR if options else [i % n for i in range(7)]
+            verify(out, ranks, expected)
+            traffic(log, ranks, size, 1)
+            life = (capture / "rank-0.llvlife").read_text().splitlines()
+            check(sum(s.startswith("stencil-return ") for s in life) == 2, life)
+
+    # Each incoming ticket must carry both implicit read loans through the join.
+    launch = "launch @step(f64 neighbors %x, f64 %prev) write %y"
+    carried = wave.replace(f"  %job = {launch}", f"""  %one = icmp eq i64 %size, 1
+  br i1 %one, label %left, label %right
+left:
+  %jl = {launch}
+  br label %join
+right:
+  %jr = {launch}
+  br label %join
+join:
+  %job = phi ticket [ %jl, %left ], [ %jr, %right ]""")
+    image = c.build("carried-pair", carried)
+    for n in (1, 3):
+        out, _, _ = c.launch(image, n)
+        verify(out, [i % n for i in range(7)], ["f0x" + struct.pack(">d", 322).hex()])
+
+    path = c.root / "bad-pair.llo"
+    for src in ("%x", "%prev"):
+        path.write_text(carried.replace("  wait %job", f"  release {src}\n  wait %job"))
+        run([c.compiler, "--check", path], env=c.env, success=False)
+    for text in [wave.replace("  wait %job", "  release %prev\n  wait %job"),
+                 wave.replace("  wait %job", "  %k = launch @seed(f64 0.0) write %prev\n  wait %job")]:
+        path.write_text(text)
+        _, err = run([c.compiler, "--check", path], env=c.env, success=False)
+        check("wait %job" in err, err)
+    for text in [wave.replace("alloc f64 19", "alloc f64 18", 1),
+                 wave.replace("f64 %prev) write", "f32 %prev) write"),
+                 wave.replace("write %y", "write %prev"),
+                 wave.replace(", f64 %prev) write", ") write")]:
+        path.write_text(text)
+        run([c.compiler, "--check", path], env=c.env, success=False)
+
+
 def range_workers(c):
     # The two instcombine passes may need more than one iteration.
     program = """define i64 @mod8(i64 %x) {
@@ -130,6 +195,7 @@ define llo @boot() {
 
 def main(c):
     range_workers(c)
+    two_inputs(c)
     check_loans(c)
     for size, runs in [(16, [(1, None), (3, None), (4, IRREGULAR), (4, [2, 0, 2, 0, 2, 0, 2])]),
                        (3, [(4, IRREGULAR)]), (2, [(3, None)])]:

@@ -340,9 +340,9 @@ private def testCheckedProgram : IO Unit := do
   let start := Op.spawn 0 0 .pid .all
   let finish := Op.wait 0 .all (some 0)
   checkBad unchecked "live field"
-  checkBad ⟨.flat, #[⟨#[], .reg 1, .i64, .i64, none⟩], #[], none⟩ "worker register"
+  checkBad ⟨.flat, #[⟨#[], .reg 1, .i64, .i64, none, false⟩], #[], none⟩ "worker register"
   for count in [Operand.reg 0, .lit 64, .lit 18446744073709551615] do
-    let worker : Worker := ⟨#[.binary .lshr (.reg 0) count], .reg 1, .i64, .i64, none⟩
+    let worker : Worker := ⟨#[.binary .lshr (.reg 0) count], .reg 1, .i64, .i64, none, false⟩
     checkBad ⟨.flat, #[worker], #[], none⟩ "0..63"
   let graphWorker := fun (graph : SSA.Graph) => {Worker.identity with graph? := some graph}
   let invalidGraph := fun (graph : SSA.Graph) (reason : String) =>
@@ -356,10 +356,10 @@ private def testCheckedProgram : IO Unit := do
   checkBad ⟨.flat, #[{ returning with body := Worker.square.body }], #[], none⟩ "ambiguous worker"
   -- Raw numeric images and the FFI must enforce the same types as source
   -- admission, even for unused workers and fields exchanged through tickets.
-  let single : Worker := ⟨#[], .reg 0, .f32, .f32, none⟩
+  let single : Worker := ⟨#[], .reg 0, .f32, .f32, none, false⟩
   let fp := fun (ops : Array Op) => Program.mk (.ring (.fixed 2)) #[single, .identity] ops none
   let badWorker := fun (step : Calculation) (reason : String) =>
-    checkBad ⟨.flat, #[⟨#[step], .reg 1, .f32, .f32, none⟩], #[], none⟩ reason
+    checkBad ⟨.flat, #[⟨#[step], .reg 1, .f32, .f32, none, false⟩], #[], none⟩ reason
   badWorker (.binary .add (.reg 0) (.lit 0)) "type mismatch"
   badWorker (.fp .mul .i64 (.lit 0) (.lit 1)) "type mismatch"
   badWorker (.fp .add .f64 (.reg 0) (.lit 0)) "type mismatch"
@@ -424,6 +424,15 @@ private def testCheckedProgram : IO Unit := do
   checkBad (fp (write.push (.memory (.shardFill buffer 0)))) "type mismatch"
   checkBad (fp (write ++ #[.memory (.borrow 2 { add with view := buffer, right := .accumulate 2 }),
     .memory (.add 2 .all (.field 0))])) "type mismatch"
+  let paired := fun (ops : Array Op) =>
+    { (mk ops) with workers := #[{ Worker.identity with center := true, result := .reg 1 }] }
+  checkBad (paired #[start]) "two-argument worker"
+  checkBad (paired launched) "missing stencil center input"
+  let pairOps := inputs ++ #[Op.memory (.startRead 3 data), .memory (.stencil 4 dst 0 0)]
+  checkBad (mk pairOps) "invalid stencil center input"
+  checkBad (paired (pairOps.push (.memory (.free 0)))) "conflicting loan"
+  let _ ← IO.ofExcept (paired (pairOps ++ #[.memory (.awaitTask 4), .memory (.finishRead 3 0),
+    .memory (.finishRead 2 0), .memory (.free 0), .memory (.free 1)])).check
   checkBad (mk inputs) "missing stencil launch"
   checkBad (mk (inputs.push (.memory (.stencil 4 dst 0 0)))) "wrong stencil ticket"
   checkBad (mk (inputs.push (.memory (.stencil 3 dst 1 0)))) "invalid stencil"

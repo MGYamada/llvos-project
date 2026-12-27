@@ -53,11 +53,12 @@ private def resultType (regs : Array ScalarType) (step : Calculation) : Except S
     and can only refer to the already checked part of the worker. -/
 def workerTypes (w : Worker) : Except String Unit := do
   if let some graph := w.graph? then
-    unless w.body.isEmpty && w.result == .reg 0 && w.input == .i64 && w.output == .i64 do
+    unless !w.center && w.body.isEmpty && w.result == .reg 0 && w.input == .i64 && w.output == .i64 do
       throw "ambiguous worker graph or invalid signature"
     discard <| SSA.validate graph
     return
-  let mut regs := #[w.input]
+  if w.center then requireType w.input w.output
+  let mut regs := if w.center then #[w.input, w.input] else #[w.input]
   for step in w.body do
     let ty ← resultType regs step
     regs := regs.push ty
@@ -89,6 +90,7 @@ private def memoryTypes (p : Program) (types : Array ScalarType) (op : MemoryOp)
     appendType types v.region v.ty
   | .launch id v k arg =>
     let w ← workerAt p k
+    if w.center then throw "two-argument worker requires a stencil"
     requireType (← site types v.region) v.ty
     requireType v.ty w.output
     unless arg.isNone && w.input == .i64 do requireType v.ty w.input
@@ -129,6 +131,7 @@ private def siteStep (p : Program) (types : Array ScalarType) (op : Op) :
   match op with
   | .spawn ticket k arg _ =>
     let w ← workerAt p k
+    if w.center then throw "two-argument worker requires a stencil"
     argType types w.input arg
     appendType types ticket w.output
   | .broadcast ticket src | .exchange ticket src _ => appendType types ticket (← site types src)

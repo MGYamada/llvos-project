@@ -89,7 +89,7 @@ void Memory::launch(Word id, const Word *d, RangeWorker range, Word cost) {
         [base = a.base, range, indexed, value, spans = std::move(spans)] {
             Word completed = 0;
             for (const auto &s : spans) {
-                range(base + s.offset, nullptr, s.count, indexed ? s.index : value, indexed);
+                range(base + s.offset, nullptr, s.count, indexed ? s.index : value, indexed, nullptr);
                 completed += s.count;
             }
             return completed;
@@ -98,13 +98,15 @@ void Memory::launch(Word id, const Word *d, RangeWorker range, Word cost) {
     life.event("task", step, id, a.region);
 }
 
-// A stencil has two consecutive tickets. The read stays live through the
-// worker's completion, even though the halo exchange finishes before launch.
-void Memory::stencil(Word id, const Word *d, Worker worker, RangeWorker range, Word cost, Word type) {
+// One or two read tickets immediately precede the write ticket. Both inputs
+// stay live until the wait, even though the halo exchange finishes before launch.
+void Memory::stencil(Word id, const Word *d, EdgeWorker worker, RangeWorker range, Word cost, Word type, bool paired) {
     const auto &src = arenas.at(d[2]);
     auto &dst = arenas.at(d[3]);
     require(id && stencilReads.at(id - 1) == &src, "missing stencil read loan");
     require(&src != &dst && src.size == dst.size, "invalid stencil arenas");
+    const Arena *center = paired ? stencilReads.at(id - 2) : nullptr;
+    require(!center || (center != &dst && center->size == dst.size), "invalid stencil center");
     const Word total = d[4];
     struct Span { Word base, count, left, right; };
     struct Edge { Word boundary; int peer; Word send; Word *receive; };
@@ -158,21 +160,24 @@ void Memory::stencil(Word id, const Word *d, Worker worker, RangeWorker range, W
     }
 
     auto task = schedule(rt, packed, d[5], cost, std::packaged_task<Word()>(
-        [in = src.base, out = dst.base, worker, range, type, spans = std::move(spans)] {
+        [in = src.base, out = dst.base, center, worker, range, type, spans = std::move(spans)] {
             Word completed = 0;
             for (const auto &s : spans) {
                 const Word *x = in + s.base;
                 Word *y = out + s.base;
-                y[0] = worker(fieldOp(s.left, s.count == 1 ? s.right : x[1], type, 0));
-                if (s.count > 2) range(y + 1, x + 1, s.count - 2, 0, 0);
+                const Word *w = center ? center->base + s.base : nullptr;
+                y[0] = worker(fieldOp(s.left, s.count == 1 ? s.right : x[1], type, 0), w ? w[0] : 0);
+                if (s.count > 2) range(y + 1, x + 1, s.count - 2, 0, 0, w ? w + 1 : nullptr);
                 if (s.count > 1)
-                    y[s.count - 1] = worker(fieldOp(x[s.count - 2], s.right, type, 0));
+                    y[s.count - 1] = worker(fieldOp(x[s.count - 2], s.right, type, 0),
+                                            w ? w[s.count - 1] : 0);
                 completed += s.count;
             }
             return completed;
         }));
     require(tasks.emplace(id, Task{std::move(task), &dst, total}).second, "duplicate task");
-    life.event("task", step, id, dst.region, id - 1);
+    if (paired) life.event("task", step, id, dst.region, id - 1, id - 2);
+    else life.event("task", step, id, dst.region, id - 1);
 }
 
 void Memory::await(Word id) {
@@ -496,7 +501,7 @@ void Memory::release(Word id) {
 
 // Descriptor layouts are emitted in LLVOS/Storage.lean. No raw user IR or
 // address is accepted. Check lengths before decoding variable-sized records.
-void Memory::execute(Word index, const Word *d, Word n, Worker worker, RangeWorker range) {
+void Memory::execute(Word index, const Word *d, Word n, EdgeWorker worker, RangeWorker range) {
     step = index;
     require(d && n >= 2, "empty memory command");
     const Word id = d[1];
@@ -599,14 +604,17 @@ void Memory::execute(Word index, const Word *d, Word n, Worker worker, RangeWork
                 "invalid stencil read loan");
         life.event("stencil-read", step, id, d[2]);
         break;
-    case 12:
-        require(n >= 8 && (n - 8) % 7 == 0 && d[5] == (n - 8) / 7 &&
-                d[n - 1] <= f64 && worker && range, "invalid stencil");
-        stencil(id, d, worker, range, d[n - 2], d[n - 1]);
+    case 12: {
+        require(n >= 8 && d[5] == (n - 8) / 7 && d[n-1] <= f64 && worker && range, "invalid stencil");
+        const Word extra = (n - 8) % 7;
+        require(!extra || (extra == 1 && d[n-3] == 1 && id >= 2), "invalid center descriptor");
+        stencil(id, d, worker, range, d[n - 2], d[n - 1], extra != 0);
         break;
+    }
     case 13:
-        require(n == 3 && !tasks.count(id + 1) && stencilReads.at(id) == &arenas.at(d[2]),
-                "invalid stencil read return");
+        // Return the neighbor read after the task and the center read after its neighbor.
+        require(n == 3 && !tasks.count(id + 1) && !stencilReads.count(id + 1) &&
+                stencilReads.at(id) == &arenas.at(d[2]), "invalid stencil read return");
         stencilReads.erase(id);
         life.event("stencil-return", step, id, d[2]);
         break;

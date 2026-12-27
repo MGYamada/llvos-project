@@ -72,7 +72,7 @@ def Edge.validate (e : Edge) (types : Array ScalarType) (entry : Entry) : Except
       throw "invalid linear phi transfer or element type"
   for (id, s) in entry.slots do
     if s matches .inputRead .. then
-      unless (entry.slots.lookup (id+1) matches some (.task ..)) &&
+      unless (entry.slots.lookup (id+1) matches some (.task ..) | some (.inputRead ..)) &&
           e.lookup (id+1) == e.lookup id + 1 do
         throw "stencil ticket separated from its input read"
     if let some group := s.loan.bind (·.right.group?) then
@@ -120,7 +120,7 @@ def checkBlock (c : Code) (p : Program) (idx : SSA.Index) (defs : SSA.Defs)
   let mut buffers := entry.privateBuffers
   let mut last := none
   let mut k := 0
-  Check.header { p with workers := #[], ops := b.actions.filterMap Action.op? }
+  Check.checkSequence { p with ops := b.actions.filterMap Action.op? }
   for a in b.actions do
     if let .scratch op := a then
       buffers ← Local.check buffers op

@@ -576,7 +576,7 @@ static void broadcast(Runtime *rt, Word step, Word dest, Word src, Word root, Wo
     });
 }
 
-static void memoryOp(Runtime *rt, Word step, const Word *args, Word size, Worker worker, RangeWorker range) {
+static void memoryOp(Runtime *rt, Word step, const Word *args, Word size, EdgeWorker worker, RangeWorker range) {
     guarded([&] {
         rt->advance(step);
         std::vector<Word> resolved;

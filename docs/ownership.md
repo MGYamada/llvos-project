@@ -125,9 +125,10 @@ in a single live owner. Distinct loans satisfy [the CoTangent rule](../CoTangent
 [`Retained` and `Discharge`](../LLVOS/Ownership/Effect.lean) constrain
 changes to protected bindings between adjacent states. [Interval lemmas](../LLVOS/Ownership/Interval.lean)
 derive `task_until_wait`, `stencil_until_wait`, `window_until_close` and
-`returned_until_last` across intervening work. The stencil lemma keeps
-both loans until the wait on this task, even when another task reads
-the same input. [`partition_retired` and `after_free`](../LLVOS/Ownership/Retire.lean)
+`returned_until_last` across intervening work. The more general
+`stencil_read_until_wait` applies separately to each input read and its
+write ticket. All loans remain live until the wait on this task, even
+when another task reads the same input. [`partition_retired` and `after_free`](../LLVOS/Ownership/Retire.lean)
 exclude reuse of consumed input names and access to released storage.
 `allocation_ids` proves strict increase even across frees. A site therefore
 identifies a generation within a run. Reusing sites would require a new

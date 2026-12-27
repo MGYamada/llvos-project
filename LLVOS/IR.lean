@@ -151,6 +151,8 @@ structure Worker where
   input : ScalarType
   output : ScalarType
   graph? : Option SSA.Graph := none
+  /-- A second argument supplies the element at the stencil index. -/
+  center : Bool := false
   deriving DecidableEq, Repr
 
 /-- The runtime uses the same cutoff for range and stencil callbacks. -/
@@ -182,6 +184,7 @@ def Worker.cost (w : Worker) : Nat :=
 instance : ToJson Worker where
   toJson w :=
     let fields := [("body", toJson w.body), ("result", toJson w.result)]
+    let fields := if w.center then ("center", toJson true) :: fields else fields
     let fields := w.graph?.elim fields fun g => ("graph", toJson g) :: fields
     if w.input == .i64 && w.output == .i64 then Json.mkObj fields
     else Json.mkObj (("input", toJson w.input) :: ("output", toJson w.output) :: fields)
@@ -191,13 +194,14 @@ instance : FromJson Worker where
     let fields ← j.getObj?
     let body ← j.getObjValAs? (Array Calculation) "body"
     let result ← j.getObjValAs? Operand "result"
+    let center ← if fields.contains "center" then j.getObjValAs? Bool "center" else pure false
     let graph ← if fields.contains "graph" then some <$> j.getObjValAs? SSA.Graph "graph" else pure none
     if !fields.contains "input" && !fields.contains "output" then
-      return ⟨body, result, .i64, .i64, graph⟩
-    return ⟨body, result, ← j.getObjValAs? ScalarType "input", ← j.getObjValAs? ScalarType "output", graph⟩
+      return ⟨body, result, .i64, .i64, graph, center⟩
+    return ⟨body, result, ← j.getObjValAs? ScalarType "input", ← j.getObjValAs? ScalarType "output", graph, center⟩
 
-def Worker.identity : Worker := ⟨#[], .reg 0, .i64, .i64, none⟩
-def Worker.square : Worker := ⟨#[.binary .mul (.reg 0) (.reg 0)], .reg 1, .i64, .i64, none⟩
+def Worker.identity : Worker := ⟨#[], .reg 0, .i64, .i64, none, false⟩
+def Worker.square : Worker := ⟨#[.binary .mul (.reg 0) (.reg 0)], .reg 1, .i64, .i64, none, false⟩
 
 inductive Arg where
   | rank | size | pid | nodes | lit (value : UInt64) | field (id : Nat)

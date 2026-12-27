@@ -24,7 +24,8 @@ namespace llvos {
 
 using Word = uint64_t;
 using Worker = Word (*)(Word);
-using RangeWorker = void (*)(Word *, const Word *, Word, Word, Word);
+using EdgeWorker = Word (*)(Word, Word);
+using RangeWorker = void (*)(Word *, const Word *, Word, Word, Word, const Word *);
 Word fieldOp(Word x, Word y, Word type, Word op);
 
 constexpr Word f32 = 1, f64 = 2;
@@ -188,7 +189,7 @@ using Entry = void (*)(
     void (*)(Runtime *, Word, Word, Word, Word, Word, const Word *, Word),
     void (*)(Runtime *, Word, Word),
     void (*)(Runtime *, Word),
-    void (*)(Runtime *, Word, const Word *, Word, Worker, RangeWorker),
+    void (*)(Runtime *, Word, const Word *, Word, EdgeWorker, RangeWorker),
     void (*)(Runtime *, Word, Word, Word, Word, Word, Word),
     void (*)(Runtime *, Word, Word, Word, Word, Word, const Word *, Word),
     ControlFn);

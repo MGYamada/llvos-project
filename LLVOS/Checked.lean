@@ -214,8 +214,8 @@ end Env
     reserve env v .write
     fresh env ticket (.task v)
   | .startRead id v =>
-    unless v.first == 0 && v.count == v.total && (v.ty.isFloat || 2 ≤ v.count) do
-      throw "neighbors requires a complete input of at least two words"
+    unless v.first == 0 && v.count == v.total && 0 < v.count do
+      throw "neighbors requires a complete nonempty input"
     reserve env v .read
     fresh env id (.inputRead v)
   | .stencil ticket dst src k =>
@@ -308,26 +308,45 @@ end Env
   | .release id => access env id .release
   | .memory op => memory p env op
 
-def header (p : Program) : Except String Unit := do
+def checkSequence (p : Program) : Except String Unit := do
   if let .ring (.fixed m) := p.layout then
     unless m > 0 && m ≤ 2147483647 do throw "invalid ring size"
   if let .grid rows cols .. := p.layout then
     unless 0 < rows * cols && rows * cols ≤ 2147483647 do throw "invalid grid size"
-  -- The input and output of a stencil occupy consecutive sites. Both
-  -- halves must be adjacent at launch and the return must follow its wait.
+  -- A stencil's read slots precede the write ticket. The center read,
+  -- when present, is first to be issued and last to be returned.
   for op in p.ops, i in [:p.ops.size] do
     match op with
     | .broadcast _ src =>
       unless i > 0 && (match p.ops[i-1]? with
         | some (.reduce id _) | some (.fpReduce id ..) => id == src
         | _ => false) do throw "broadcast must follow its reduction"
-    | .memory (.startRead id _) =>
-      let some (.memory (.stencil ticket ..)) := p.ops[i+1]? | throw "missing stencil launch"
-      unless ticket == id+1 do throw "wrong stencil ticket"
+    | .memory (.startRead id v) =>
+      match p.ops[i+1]? with
+      | some (.memory (.stencil ticket _ _ k)) =>
+        unless ticket == id+1 do throw "wrong stencil ticket"
+        unless v.ty.isFloat || 2 ≤ v.count || p.workers[k]?.any (·.center) do
+          throw "neighbors requires at least two words"
+      | some (.memory (.startRead next other)) =>
+        let some (.memory (.stencil _ _ _ k)) := p.ops[i+2]? | throw "missing stencil launch"
+        unless next == id+1 && p.workers[k]?.any (·.center) &&
+            v.ty == other.ty && v.total == other.total do throw "invalid stencil center input"
+      | _ => throw "missing stencil launch"
+    | .memory (.stencil ticket _ _ k) =>
+      if p.workers[k]?.any (·.center) then
+        unless i ≥ 2 && ticket ≥ 2 && (p.ops[i-1]? matches some (.memory (.startRead ..))) &&
+            (p.ops[i-2]? matches some (.memory (.startRead ..))) do
+          throw "missing stencil center input"
     | .memory (.finishRead id _) =>
-      unless i > 0 && p.ops[i-1]? == some (.memory (.awaitTask (id+1))) do
+      unless i > 0 && (p.ops[i-1]? == some (.memory (.awaitTask (id+1))) ||
+          (match p.ops[i-1]? with
+           | some (.memory (.finishRead prev _)) => prev == id+1
+           | _ => false)) do
         throw "stencil input return must follow its task wait"
     | _ => pure ()
+
+def header (p : Program) : Except String Unit := do
+  checkSequence p
   for worker in p.workers do workerTypes worker
 
 /-- The same numeric transitions are used for validation and for reasoning

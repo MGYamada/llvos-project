@@ -82,14 +82,17 @@ private def importUsed (base : Parser.Source) (ir : String) : Except Diagnostic 
 /-- Keep functions with LLO-only instructions in the original checker
     even when their neighbors use standard LLVM syntax. The legacy result
     of eq/ult is an i64. LLVM icmp produces an i1. -/
-private def dialectLines (lines : List Line) : Std.HashSet Nat := Id.run do
+private def dialectLines (lines boot : List Line) : Std.HashSet Nat := Id.run do
+  let paired := boot.filterMap fun l => match l.words with
+    | [_, "=", "launch", fn, "(", _, "neighbors", _, ",", _, _, ")", "write", _] => some fn
+    | _ => none
   let mut begin := none
   let mut dialect := false
   let mut result : Std.HashSet Nat := {}
   for l in lines do
     if l.words.head? == some "define" then
       begin := some l.number
-      dialect := false
+      dialect := l.words[2]?.any (paired.contains ·) && l.words.contains ","
     let some fromLine := begin | continue
     if l.words.contains "f32" || l.words.contains "f64" ||
         (l.words[1]? == some "=" && l.words[2]?.any (["eq", "ult"].contains ·)) then dialect := true
@@ -124,7 +127,7 @@ def parse (text : String) : IO (Except Diagnostic Source) := do
   let directives := before.filter (fun l => ["protocol", "system"].contains (l.words.headD ""))
   let protocol := directives.filter (·.words.head? == some "protocol")
   let system := directives.filter (·.words.head? == some "system")
-  let dialect := dialectLines (before ++ after)
+  let dialect := dialectLines (before ++ after) boot
   -- Preserve the precise shift diagnostic only for an LLO definition or
   -- a worker that boot uses. Unrelated LLVM helpers may shift by a register.
   if let .error d := legacy then

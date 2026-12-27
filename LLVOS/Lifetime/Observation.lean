@@ -98,6 +98,8 @@ def changesOf (t : Trace) (e : Record) : List Change :=
   | "host-release", [] => [.use .domain]
   | "stencil-read", [region] => [.take (.inputRead k) (arenaNeeds t region)]
   | "stencil-return", [_] => [.give (.inputRead k)]
+  | "task", [region, input, center] =>
+    [.take (.task k) (.inputRead input :: .inputRead center :: arenaNeeds t region)]
   | "task", [region, input] => [.take (.task k) (.inputRead input :: arenaNeeds t region)]
   | "task", [region] => [.take (.task k) (arenaNeeds t region)]
   | "task-wait", [] => [.use (.task k)]

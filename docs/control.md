@@ -175,7 +175,7 @@ The selected predecessor must own each input exactly once. A moved name
 is unavailable at the destination. Matching kinds, element types, PID
 membership, allocation, range, access mode and associated loans are
 required where applicable. An exchange can move together with its
-borrowed field. A stencil's input read travels with its output task.
+borrowed field. A stencil transfers all its input reads with its output task.
 A deferred contribution remains charged to its open accumulation group.
 A group of `phi region` instructions may permute whole allocations with
 the same length, element type and storage kind. Each allocation must

@@ -39,8 +39,9 @@ private def aliases (ctx : Context) (pred : Nat) (transfers : Array Transfer) :
     if (names.lookup src).isSome then
       throw <| (diagnostic .resourceState s!"duplicate linear phi input {src}" [src]).onLine p.line
     names := (src, p.dst) :: names
-    if let some (.inputRead ..) := ctx.env.lookup (Verify.inputKey src) then
-      names := (Verify.inputKey src, Verify.inputKey p.dst) :: names
+    for part in ["", "center "] do
+      if let some (.inputRead ..) := ctx.env.lookup (Verify.inputKey (part ++ src)) then
+        names := (Verify.inputKey (part ++ src), Verify.inputKey (part ++ p.dst)) :: names
   return names
 
 private def relocate (b : Binding) (id : Nat) (renameKey : String → String) : Binding :=
@@ -71,7 +72,7 @@ private def transfer (syn : Syntax) (idx : SSA.Index) (pred dest : Nat)
   for (src, _, b) in ctx.env.table.toList do
     if !alive b then continue
     let name := key src
-    let origin := (src.dropPrefix "input ").toString
+    let origin := Verify.visibleJob (src.dropPrefix "input ").toString
     if (names.lookup src).isNone then
       let visible := syn.origins[origin]?.any fun i => i != dest && idx.dominates i dest
       if !visible then
@@ -141,8 +142,10 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
     | .resource l arg =>
       state ← Verify.step source state l
       if let ["wait", job] := l.words then
-        if let some (.inputRead ..) := state.context.env.lookup (Verify.inputKey job) then
-          state ← Verify.step source state ⟨n, ["stencil return", job]⟩
+        for part in ["", "center "] do
+          let key := part ++ job
+          if let some (.inputRead ..) := state.context.env.lookup (Verify.inputKey key) then
+            state ← Verify.step source state ⟨n, ["stencil return", key]⟩
       for h : k in [emitted:state.code.size] do
         if let .print id := state.code[k] then actions := actions.push (.observe id)
         else if let some x := arg then actions := actions.push (.apply state.code[k] x)
