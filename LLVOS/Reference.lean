@@ -18,12 +18,18 @@ private def Operand.read (env : Array UInt64) : Operand → Except String UInt64
   | .lit v => .ok v
   | .reg i => expect env[i]? s!"unknown worker register {i}"
 
-def Worker.eval (worker : Worker) (x : UInt64) : Except String UInt64 := do
+def Worker.eval (worker : Worker) (x : UInt64) (center : UInt64 := 0) : Except String UInt64 := do
   if let some graph := worker.graph? then return ← SSA.run graph x
-  let mut env := #[x]
+  let mut env := if worker.center then #[x, center] else #[x]
   for step in worker.body do
     let result ← match step with
       | .binary op x y => do pure (op.eval (← x.read env) (← y.read env))
+      | .olt ty x y => do
+        let a ← x.read env
+        let b ← y.read env
+        let less := if ty == .f32 then decide (Float32.ofBits a.toUInt32 < Float32.ofBits b.toUInt32)
+                    else decide (Float.ofBits a < Float.ofBits b)
+        pure (if less then 1 else 0)
       | .fp op ty x y => do pure (op.eval ty (← x.read env) (← y.read env))
       | .cast src dst x => do pure (castWord src dst (← x.read env))
     env := env.push result
@@ -70,6 +76,7 @@ private def outputs (n site : Nat) (rank : Nat → Fin n) (f : Field) : Array Ou
   return out
 
 structure Heap where
+  reads : List (Nat × Nat) := []
   regions : List (Nat × Array UInt64) := []
   windows : List (Nat × (Window × UInt64)) := []
 
@@ -92,6 +99,15 @@ private def shardBounds (v : Slice) (m pid : Nat) : Nat × Nat :=
   let start := fun i => i * (v.total / m) + min i (v.total % m)
   (max v.first (start pid), min v.stop (start (pid + 1)))
 
+/-- Use logical element order, independent of the window fragmentation.
+    A singleton performs no arithmetic and preserves its exact bits. -/
+def windowSum (v : Slice) (xs : Array UInt64) : UInt64 := Id.run do
+  if v.ty.isFloat then
+    return (Butterfly.reduce (FieldOp.add.eval v.ty) (xs.extract v.first v.stop)).getD 0
+  let mut total := 0
+  for i in [v.first:v.stop] do total := total + xs[i]!
+  return total
+
 private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin n) (env : Store) (op : MemoryOp) :
     Except String (Heap × Store) := do
   match op with
@@ -102,15 +118,21 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
     return (← h.update v fun i _ =>
       let index := if w.input.isFloat then castWord .i64 w.input i.toUInt64 else i.toUInt64
       w.eval (value.getD index), env)
-  | .stencil _ v source k =>
+  | .stencil ticket v source k =>
     let some w := p.workers[k]? | throw s!"unknown worker {k}"
     let xs ← h.region source
+    let center ← if w.center then do
+        let some id := h.reads.lookup (ticket-2) | throw "missing stencil center"
+        h.region id
+      else pure #[]
     let result ← h.update v fun i _ => do
       let left := if i == 0 then 0 else xs[i-1]!
       let right := xs[i+1]?.getD 0
-      w.eval (if v.ty.isFloat then FPOp.add.eval v.ty left right else left + right)
+      w.eval (if v.ty.isFloat then FPOp.add.eval v.ty left right else left + right) (center[i]?.getD 0)
     return (result, env)
-  | .startRead .. | .finishRead .. | .awaitTask _ => return (h, env)
+  | .startRead id v => return ({ h with reads := (id, v.region) :: h.reads }, env)
+  | .finishRead id _ => return ({ h with reads := h.reads.eraseP (·.1 == id) }, env)
+  | .awaitTask _ => return (h, env)
   | .borrow id w => return ({ h with windows := (id, w, 0) :: h.windows }, env)
   | .shardSum v dest =>
     let m := p.layout.size n
@@ -134,8 +156,7 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
   | .sum id dest =>
     let (w, _) ← h.window id
     let xs ← h.region w.view.region
-    let mut total := 0
-    for i in [w.view.first:w.view.stop] do total := total + xs[i]!
+    let total := windowSum w.view xs
     let .one user := w.user | throw "invalid reader"
     let values := (Array.replicate (user+1) 0).set! user total
     return (h, (dest, ⟨w.user, values, w.view.ty⟩) :: env)

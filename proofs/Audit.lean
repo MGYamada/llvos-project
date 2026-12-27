@@ -68,6 +68,7 @@ import LLVOS.Control.Replay
 #print axioms LLVOS.Ownership.partition_consumes
 #print axioms LLVOS.Ownership.partition_retired
 #print axioms LLVOS.Ownership.task_until_wait
+#print axioms LLVOS.Ownership.stencil_read_until_wait
 #print axioms LLVOS.Ownership.stencil_until_wait
 #print axioms LLVOS.Ownership.window_until_close
 #print axioms LLVOS.Ownership.returned_forever

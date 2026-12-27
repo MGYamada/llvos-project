@@ -1,4 +1,4 @@
-"""Measure --check on long generated programs and verify their diagnostics."""
+"""Measure long checks and control loops, verifying diagnostics and results."""
 
 import json
 from pathlib import Path
@@ -66,8 +66,57 @@ def outstanding(root, samples):
             print(f"{kind} {n} outstanding, median {median(times):.3f} s", flush=True)
 
 
+def control_loop(root, samples):
+    source = """define llo @boot() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %t = spawn @identity(i64 %pid) on all
+  %v = wait %t
+  %s = reduce.add i64 %v on all
+  %j = add i64 %i, 1
+  %c = icmp ult i64 %j, ITERATIONS
+  br i1 %c, label %loop, label %done
+done:
+  %u = spawn @identity(i64 %i) on 0
+  wait %u
+  ret void
+}
+"""
+    path = root / "loop.llo"
+    for n in (8000, 24000):
+        path.write_text(source.replace("ITERATIONS", str(n)))
+        times = []
+        for _ in range(samples):
+            start = perf_counter()
+            out, err = run([CLI, "--run-ref", path, 2])
+            times.append(perf_counter() - start)
+            check(not err and out == f"rank=0 pid=0 site={3*n} result={n-1}\n", (out, err))
+        print(f"control {n} iterations, median {median(times):.3f} s", flush=True)
+
+
+def labeled_block(root, samples):
+    path = root / "block.llo"
+    for n in (15000, 30000):
+        body = "".join(f"%t{i} = spawn @identity(i64 {i}) on all\n%v{i} = wait %t{i}\nrelease %v{i}\n"
+                       for i in range(n))
+        for label in ("", "entry:\n"):
+            path.write_text("define llo @boot() {\n" + label + body + "ret void\n}\n")
+            times = []
+            for _ in range(samples):
+                start = perf_counter()
+                out, err = run([CLI, "--check", path])
+                times.append(perf_counter() - start)
+                check(out == f"{path}: OK\n" and not err, (out, err))
+            print(f"{label.strip() or 'implicit'} {3*n} instructions, median {median(times):.3f} s",
+                  flush=True)
+
+
 def exercise(root, samples):
     run([CLI, "--version"])
+    control_loop(root, samples)
+    labeled_block(root, samples)
     outstanding(root, samples)
     for kind in ("exchange", "window"):
         path = root / f"{kind}.llo"

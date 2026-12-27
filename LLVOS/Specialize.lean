@@ -42,6 +42,8 @@ private def instruction (i : Nat) : Calculation → String
     | .eq | .ult =>
       s!"  %cmp{i} = {rhs}\n  %v{i} = zext i1 %cmp{i} to i64\n"
     | _ => s!"  %v{i} = {rhs}\n"
+  | .olt ty a b =>
+    s!"  %cmp{i} = fcmp olt {scalar ty} {operand ty a}, {operand ty b}\n  %v{i} = zext i1 %cmp{i} to i64\n"
   | .fp op ty a b =>
     fpResult i ty s!"{op.mnemonic} {scalar ty} {operand ty a}, {operand ty b}"
   | .cast src dst a =>
@@ -51,17 +53,24 @@ private def instruction (i : Nat) : Calculation → String
       let op := if src == .f32 then "fpext" else "fptrunc"
       fpResult i dst s!"{op} {scalar src} {operand src a} to {scalar dst}"
 
-/-- A worker still takes and returns one word. Arithmetic runs at its
+/-- Each argument and the result occupy one word. Arithmetic runs at its
     declared precision. No fast-math, reassociation or contraction flags. -/
 private def kernel (id : Nat) (w : Worker) : String := Id.run do
   if let some graph := w.graph? then return SSA.kernel id graph
   let param := if w.input == .i64 then "%v0" else "%arg"
-  let mut text := s!"define internal i64 @worker{id}(i64 {param}) alwaysinline " ++ "{\n"
+  let extra := if w.center then ", i64 %second" else ""
+  let mut text := s!"define internal i64 @worker{id}(i64 {param}{extra}) alwaysinline " ++ "{\n"
   text := text ++ match w.input with
     | .i64 => ""
     | .f32 => "  %lo = trunc i64 %arg to i32\n  %v0 = bitcast i32 %lo to float\n"
     | .f64 => "  %v0 = bitcast i64 %arg to double\n"
-  for step in w.body, i in [1:w.body.size+1] do
+  if w.center then
+    text := text ++ match w.input with
+      | .i64 => "  %v1 = add i64 %second, 0\n"
+      | .f32 => "  %lo1 = trunc i64 %second to i32\n  %v1 = bitcast i32 %lo1 to float\n"
+      | .f64 => "  %v1 = bitcast i64 %second to double\n"
+  let first := 1 + w.center.toNat
+  for step in w.body, i in [first:w.body.size+first] do
     text := text ++ instruction i step
   let result := operand w.output w.result
   let exit := match w.output with
@@ -74,7 +83,8 @@ private def kernel (id : Nat) (w : Worker) : String := Id.run do
 /-- C++ supplies only nonempty spans. For stencils it handles the two
     edges, then passes pointers to the first interior input and output.
     Plain launches use a stride of zero for a literal or one for %index. -/
-private def rangeKernel (id : Nat) (neighbors : Bool) (ty : ScalarType) : String :=
+private def rangeKernel (id : Nat) (neighbors : Bool) (w : Worker) : String :=
+  let ty := w.input
   let name := if neighbors then "stencil" else "range"
   let load := "  %before = add i64 %i, -1\n  %after = add i64 %i, 1\n" ++
     "  %lp = getelementptr i64, ptr %in, i64 %before\n  %rp = getelementptr i64, ptr %in, i64 %after\n" ++
@@ -96,10 +106,17 @@ private def rangeKernel (id : Nat) (neighbors : Bool) (ty : ScalarType) : String
       load ++ cast "left" ++ cast "right" ++ fpResult 0 ty s!"fadd {t} %leftfp, %rightfp" ++
         (if ty == .f32 then "  %bits = bitcast float %v0 to i32\n  %arg = zext i32 %bits to i64\n"
          else "  %arg = bitcast double %v0 to i64\n")
-  s!"define internal void @{name}{id}(ptr noalias %out, ptr noalias readonly %in, " ++
-    "i64 %count, i64 %start, i64 %stride) {\nentry:\n  br label %loop\nloop:\n" ++
+  let extra := if w.center then ", i64 %element" else ""
+  let edge := if !neighbors then "" else
+    s!"define internal i64 @edge{id}(i64 %arg, i64 %element) " ++ "{\n" ++
+    s!"  %value = call i64 @worker{id}(i64 %arg{extra})\n  ret i64 %value\n" ++ "}\n\n"
+  let element := if !w.center then "" else
+    "  %cp = getelementptr i64, ptr %center, i64 %i\n  %element = load i64, ptr %cp\n"
+  -- The read-only inputs may alias one another, never the output.
+  edge ++ s!"define internal void @{name}{id}(ptr noalias %out, ptr readonly %in, " ++
+    "i64 %count, i64 %start, i64 %stride, ptr readonly %center) {\nentry:\n  br label %loop\nloop:\n" ++
     "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n" ++ arg ++
-    s!"  %value = call i64 @worker{id}(i64 %arg)\n" ++
+    element ++ s!"  %value = call i64 @worker{id}(i64 %arg{extra})\n" ++
     "  %dst = getelementptr i64, ptr %out, i64 %i\n  store i64 %value, ptr %dst\n" ++
     "  %next = add nuw i64 %i, 1\n  %done = icmp eq i64 %next, %count\n" ++
     "  br i1 %done, label %exit, label %loop\nexit:\n  ret void\n}\n\n"
@@ -172,7 +189,7 @@ def parts (p : Program) {n : Nat} (r : Fin n)
         if !used.contains worker then used := worker :: used
         fn := s!"@worker{worker}"
         members := s!"getelementptr (i64, ptr @pids, i64 {offset})"
-      let pooled := p.workers[worker]?.any fun w => w.cost > 32
+      let pooled := p.workers[worker]?.any fun w => w.cost > Worker.inlineLimit
       body := body ++ s!"  call void %spawn(ptr %ctx, i64 {step}, i64 {site}, ptr {fn}, " ++
         s!"ptr {members}, i64 {count}, i64 {kind}, i64 {value}, i64 {pooled.toNat})\n"
     | .exchange site src dir rows =>
@@ -215,15 +232,19 @@ def parts (p : Program) {n : Nat} (r : Fin n)
         reservations := reservations.eraseP (·.1 == id)
       | _ => pure ()
       let mut args := cmd.args r.val
+      if let .sum _ dest := action then
+        let ty := projection.ty dest
+        if ty.isFloat then args := args ++ [ty.code]
       let mut fn := "null"
       let mut rangeFn := "null"
       if let some k := cmd.worker then
         let neighbors := action matches .stencil ..
         if !used.contains k then used := k :: used
         if !ranges.contains (k, neighbors) then ranges := (k, neighbors) :: ranges
-        fn := s!"@worker{k}"
+        fn := if neighbors then s!"@edge{k}" else "null"
         rangeFn := if neighbors then s!"@stencil{k}" else s!"@range{k}"
         if let some w := p.workers[k]? then
+          if w.center then args := args ++ [1]
           args := args ++ [w.cost, w.input.code]
       let data := String.intercalate ", " (args.map fun x => s!"i64 {x}")
       globals := globals ++ s!"@mem{command} = private constant [{args.length} x i64] [{data}]\n"
@@ -237,7 +258,7 @@ def parts (p : Program) {n : Nat} (r : Fin n)
   for w in p.workers, i in [:p.workers.size] do
     if used.contains i then globals := globals ++ kernel i w
     for neighbors in [false, true] do
-      if ranges.contains (i, neighbors) then globals := globals ++ rangeKernel i neighbors w.input
+      if ranges.contains (i, neighbors) then globals := globals ++ rangeKernel i neighbors w
   return ⟨globals, calls, peak⟩
 
 private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)

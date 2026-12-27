@@ -7,6 +7,7 @@
 #error "LLVOS requires exactly MPI 5.0"
 #endif
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdint>
 #include <future>
@@ -23,15 +24,80 @@ namespace llvos {
 
 using Word = uint64_t;
 using Worker = Word (*)(Word);
-using RangeWorker = void (*)(Word *, const Word *, Word, Word, Word);
+using EdgeWorker = Word (*)(Word, Word);
+using RangeWorker = void (*)(Word *, const Word *, Word, Word, Word, const Word *);
 Word fieldOp(Word x, Word y, Word type, Word op);
-using Field = std::map<Word, Word>;
+
 constexpr Word f32 = 1, f64 = 2;
 
 [[noreturn]] void fatal(const char *reason);
 void mpi(int error);
 void require(bool condition, const char *reason);
 int receivedOne(const MPI_Status &status, MPI_Datatype type, int peer, int tag);
+
+// Fix membership before posting MPI operations. The records stay in PID
+// order for tracing, and no insertion can invalidate a live wire address.
+class Field {
+    using Row = std::pair<Word, Word>;
+    std::vector<Row> rows;
+public:
+    void initialize(const Word *pids, Word count, Word stride = 1, Word value = 0) {
+        require(rows.empty(), "field already initialized");
+        rows.reserve(count);
+        bool ordered = true;
+        for (Word i = 0; i < count; ++i) {
+            const Word pid = pids[stride * i];
+            if (i && rows.back().first >= pid) ordered = false;
+            rows.emplace_back(pid, value);
+        }
+        if (!ordered) {
+            std::sort(rows.begin(), rows.end());
+            for (size_t i = 1; i < rows.size(); ++i)
+                require(rows[i-1].first != rows[i].first, "duplicate logical PID");
+        }
+    }
+    size_t indexOf(Word pid) const {
+        if (!rows.empty()) {
+            const Word index = pid - rows.front().first;
+            if (index < rows.size() && rows[index].first == pid) return index;
+        }
+        auto it = std::lower_bound(rows.begin(), rows.end(), pid,
+            [](const Row &row, Word p) { return row.first < p; });
+        require(it != rows.end() && it->first == pid, "missing field PID");
+        return it - rows.begin();
+    }
+    const Word &at(Word pid) const { return rows[indexOf(pid)].second; }
+    Word &at(Word pid) { return rows[indexOf(pid)].second; }
+    auto begin() const { return rows.begin(); }
+    auto end() const { return rows.end(); }
+    bool empty() const { return rows.empty(); }
+    size_t size() const { return rows.size(); }
+
+    // Compact the private reduction copy once per stage.
+    void retire(Word stride, size_t expected) {
+        auto keep = std::remove_if(rows.begin(), rows.end(),
+            [stride](const Row &row) { return (row.first & stride) != 0; });
+        require(static_cast<size_t>(rows.end() - keep) == expected, "missing reduction input");
+        rows.erase(keep, rows.end());
+    }
+    void combine(const Field &a, const Field &b, Word type, Word op) {
+        require(a.size() == b.size(), "field membership mismatch");
+        rows.reserve(a.size());
+        for (size_t i = 0; i < a.size(); ++i) {
+            auto [pid, x] = a.rows[i];
+            auto [other, y] = b.rows[i];
+            require(pid == other, "field PID mismatch");
+            rows.emplace_back(pid, fieldOp(x, y, type, op));
+        }
+    }
+};
+
+// A vectorized range can do more work than a pool handoff costs. Keep
+// the smaller latency bound while another ticket may require progress.
+constexpr bool inlineRange(Word words, Word spans, Word instructions, bool pending) {
+    const Word budget = pending ? 65536 : (Word{1} << 22);
+    return spans <= 64 && instructions <= 32 && words <= budget / (instructions + 3);
+}
 
 struct World {
     int rank = 0;
@@ -123,7 +189,7 @@ using Entry = void (*)(
     void (*)(Runtime *, Word, Word, Word, Word, Word, const Word *, Word),
     void (*)(Runtime *, Word, Word),
     void (*)(Runtime *, Word),
-    void (*)(Runtime *, Word, const Word *, Word, Worker, RangeWorker),
+    void (*)(Runtime *, Word, const Word *, Word, EdgeWorker, RangeWorker),
     void (*)(Runtime *, Word, Word, Word, Word, Word, Word),
     void (*)(Runtime *, Word, Word, Word, Word, Word, const Word *, Word),
     ControlFn);

@@ -121,6 +121,30 @@ def main(config, llvm, cc):
               result)
         for name in ("memory", "control-loop", "decision", "field-loop"):
             run([CLI, "--check", ROOT / "examples" / (name + ".llo")], env=missing)
+        typo = """define i64 @inc(i64 %x) {
+  %y = addd i64 %x, 1
+  ret i64 %y
+}
+define llo @boot() {
+  %t = spawn @inc(i64 %pid) on all
+  wait %t
+  ret void
+}
+"""
+        src.write_text(typo)
+        for settings in (env, missing):
+            out, _ = run([CLI, "--check", src, "--json"], env=settings, success=False)
+            result = json.loads(out)
+            diag, = result["diagnostics"]
+            check(result["status"] == "rejected" and diag["code"] == "unknown-instruction"
+                  and diag["line"] == 2 and "addd" in diag["message"]
+                  and "'add', 'sub'" in diag["suggestion"], result)
+            _, err = run([CLI, "--check", src], env=settings, success=False)
+            check("line 2" in err and "addd" in err and diag["suggestion"] in err, err)
+        src.write_text(typo.replace("addd", "shl"))
+        run([CLI, "--check", src], env=env)
+        out, _ = run([CLI, "--check", src, "--json"], env=missing, success=False)
+        check(json.loads(out)["status"] == "error" and "LLVM_CONFIG" in out, out)
         # Keep LLVM diagnostics at their original line despite extension lines before them.
         src.write_text("system @s = ring 1\n\ndefine i64 @bad() { ret i32 1 }\n"
                        "define llo @boot() {\nret void\n}\n")

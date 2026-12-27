@@ -82,14 +82,64 @@ def floating(path):
     for op, hint in [("%k = launch @identity(i64 %index) write %x", "f32"),
                      ("%k = launch @fp(f64 1.0) write %x", "f32"),
                      ("%w = borrow.window add %x on 0", "window.load"),
-                     ("%w = borrow.window read %x on 0", "count 1"),
                      ("%s = shard.sum i64 %x", "window.load")]:
         problem(source(region, op), 7, hint)
+    problem(source(region, "%w = borrow.window read %x on 0", "%v = window.load f32 %w"),
+            8, "count 1", "invalid-range")
     problem(source(region, "%a = alloc f64 4 across all",
                    "%j = launch @fp(f32 neighbors %a) write %x"), 8, "alloc f32")
     for op in ["%s = window.load f64 %w", "%s = window.sum i64 %w"]:
         problem(source(region, "%w = borrow.window read %x from 1 count 1 on 0", op), 8,
                 "window.load f32")
+
+
+def control_errors(path):
+    branch = "br i1 %a, label %yes, label %done"
+    arms = ["yes:", "br label %done", "done:"]
+    for lines, number, token in [
+        (["entry:", "ret void", "lost:"], 5, "%lost"),
+        (["%m = alloc.local i64 2", "release %m", "%x = local.load i64 %m, 1"], 5, "%m"),
+        (["%m = alloc.local i64 2", "%x = local.load i64 %m, 2"], 4, "%m"),
+        (["%a = icmp eq i64 %size, 1", branch, "yes:", "%m = alloc.local i64 2",
+          "br label %done", "done:"], 6, "%m"),
+        (["%a = fcmp olt f64 %s, 1.0", branch, *arms], 3, "fcmp"),
+    ]:
+        d, = reject(path, boot(*lines))
+        check(d["line"] == number and token in d["message"], d)
+    repeated = """protocol %pick = choice i1 from 0 to all
+define llo @boot() {
+  %owner = icmp eq i64 %rank, 0
+  br i1 %owner, label %yes, label %no
+yes:
+  %s = decide i1 true, %pick
+  br label %join
+no:
+  %r = receive i1 %pick
+  br label %join
+join:
+  br i1 %owner, label %again, label %other
+again:
+  %t = decide i1 true, %pick
+  br label %done
+other:
+  %u = receive i1 %pick
+  br label %done
+done:
+  ret void
+}
+"""
+    d, = reject(path, repeated)
+    check(d["line"] in (14, 17) and "reuses" in d["message"], d)
+    for lines, name, kind, hint in [
+        ([*FIELD, "%s = reduce.add i64 %v", "%a = icmp ult i64 %s, 5", branch, *arms],
+         "%s", "field", "reduce.add i64 %v on all"),
+        (["%a = sub i64 %size, 1", branch, *arms], "%a", "i64", "icmp ne i64 %a"),
+        (["%a = add i64 %size, 1", "print i64 %a"], "%a", "register", "spawn @identity(i64 %a)"),
+    ]:
+        d, = reject(path, boot(*lines))
+        check(name in d["names"] and kind in d["message"] and hint in d["suggestion"], d)
+        _, err = run([CLI, "--check", path], success=False)
+        check(d["suggestion"] in err and "LLVOS.SSA" not in err, err)
 
 
 def cases(path):
@@ -129,6 +179,17 @@ def cases(path):
                    f"%w = borrow.window read %a from 1 count {k} on 0"]:
             d, = reject(path, boot(ALLOC, op))
             check((d["code"], d["line"]) == (code, 4), d)
+
+    # Locate the first nonuniform input even after a valid dynamic launch.
+    for entry in ([], ["entry:"]):
+        for arg in ("%rank", "%local"):
+            text = boot(*entry, ALLOC, "%j = launch @fill(i64 %size) write %a", "wait %j",
+                        "%local = add i64 %rank, 1", f"%k = launch @fill(i64 {arg}) write %a",
+                        "wait %k", "release %a")
+            d, = reject(path, text + "\n; trailing comment\n")
+            check("rank-dependent worker input" in d["message"] and
+                  "%k = launch" in text.splitlines()[d["line"] - 1], d)
+
     for op in ["shard.fill i64 3 to %a", "print i64 3", "%s = field.add i64 %v, 1"]:
         d, = reject(path, boot(ALLOC, *FIELD, op))
         check((d["code"], d["names"]) == ("invalid-reference", []), d)
@@ -214,6 +275,7 @@ if __name__ == "__main__":
         for args in [["--chekc"], ["--check"], ["--chekc", "-o", "out"]]:
             out, err = run([CLI, *args], cwd=directory, success=False, expected_exit=1)
             check(not out and args[0] in err.splitlines()[0] and "llvos FILE.llo" in err, err)
+        control_errors(file)
         cases(file)
         floating(file)
     print("Verified --check JSON, source locations, repair hints and plain output")

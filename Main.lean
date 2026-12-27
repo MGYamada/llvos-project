@@ -30,8 +30,11 @@ private def usage := version ++ "\n\n" ++
 private def number (s : String) : IO Nat :=
   IO.ofExcept (Parser.number s 2147483647)
 
-private def readInput (file : String) : IO Input := do
-  IO.ofExcept ((← parseBytes (← IO.FS.readBinFile file)).mapError (fun e => s!"{file}: {e}"))
+private def readInput (file : String) (keepGraph := false) : IO Input := do
+  let input ← IO.ofExcept ((← parseBytes (← IO.FS.readBinFile file) keepGraph).mapError (fun e => s!"{file}: {e}"))
+  if let .control p := input then
+    return .control { p with source := { p.source with file } }
+  return input
 
 -- A buffered write can succeed even when flushing the final row fails.
 private def writeStdout (write : IO Unit) : IO Unit := do
@@ -61,8 +64,8 @@ private def checkJson (args : List String) : IO UInt32 := do
   | .ok _ => report "accepted" []
   | .error ds => report "rejected" (ds.primary :: ds.others)
 
-private def loadInput (file : String) : IO Input := do
-  let input ← readInput file
+private def loadInput (file : String) (keepGraph := false) : IO Input := do
+  let input ← readInput file keepGraph
   if input matches .llvm .. then return input
   IO.ofExcept (input.configure (← IO.getEnv "LLVOS_PLACEMENT") (← IO.getEnv "LLVOS_HOST_LIMIT_BYTES")
     (← IO.getEnv "LLVOS_WINDOW_DISABLE"))
@@ -72,7 +75,7 @@ private def missingBoot : IO α :=
 
 private def replay (file size directory : String) (mode : LLVOS.Control.Replay.Mode) : IO Unit := do
   let n ← number size
-  let result ← match ← loadInput file with
+  let result ← match ← loadInput file (← mode.recordedGraph directory) with
     | .llvm .. => missingBoot
     | .control p => LLVOS.Control.Replay.verify p n directory mode
     | .llo p =>

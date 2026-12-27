@@ -4,6 +4,14 @@
 
 int main(int argc, char **argv) {
     using namespace llvos;
+    static_assert(inlineRange(100000, 1, 32, false));
+    static_assert(!inlineRange(3000, 1, 20, true));
+    static_assert(!inlineRange(1, 1, 33, false));
+    Field sparse;
+    const Word pids[] = {12, 0, 3, 8};
+    sparse.initialize(pids, 4);
+    for (auto pid : pids) sparse.at(pid) = 7 + pid;
+    for (auto [pid, value] : sparse) require(value == 7 + pid, "wrong sparse PID");
     int provided;
     if (MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided) != MPI_SUCCESS) return 1;
     int rank, size;
@@ -24,7 +32,9 @@ int main(int argc, char **argv) {
         capture.type = type;
         capture.receives.push_back({Word(peer), Word(rank), peer});
         capture.statuses.resize(2);
-        auto &y = (*group.result)[rank];
+        const Word pid = rank;
+        group.result->initialize(&pid, 1);
+        auto &y = group.result->at(pid);
         void *receive = &y;
         const void *send = &x;
         if (type == f32) {

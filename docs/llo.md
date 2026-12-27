@@ -206,8 +206,9 @@ order on one thread. Global issue order separates exchanges sharing tag 0,
 even at ring size two.
 
 The native compiler shares one local PID table across all `spawn` calls
-on a rank. Workers with up to 32 instructions before `ret` run inline.
-Longer jobs use the thread pool so that the main thread can make MPI
+on a rank. Acyclic workers with up to 32 instructions run inline.
+For imported workers the count includes phis and terminators.
+Workers with loops and larger jobs use the thread pool so the main thread can make MPI
 progress while waiting. Both paths copy arguments at spawn and publish
 the result only at the explicit `wait`. Each rank checks its local spawn
 count against its placement. Recording the process protocol also performs
@@ -376,9 +377,20 @@ index argument converts the unsigned absolute index directly to the
 declared precision, rounding once.
 
 Use a one-word read window and `window.load` to copy a floating value to
-the borrower's field, preserving signed zero and NaN payloads. Floating
-regions support only this read mode. Shard operations, `window.sum`,
-`window.put` and `window.add` still require integer storage.
+the borrower's field, preserving signed zero and NaN payloads.
+`window.sum f32` and `window.sum f64` reduce a read window in element order.
+Pairs at strides 1, 2, 4 and so on start at the first element of the
+window. The borrower combines complete subtrees as the fragments arrive.
+The order, rounding, signed zeros and NaN rules match `reduce.add`,
+regardless of placement or PID count. A singleton keeps its original bits.
+Shard operations, `window.put` and `window.add` require integer storage.
+
+An LLO worker may use `%flag = fcmp olt f64 %x, 0.0001` (also available
+for `f32`). It produces an `i64` equal to 1 for ordered less-than and
+0 otherwise. The two zeros compare equal and either operand being NaN
+makes the comparison false. [Jacobi convergence](../examples/jacobi-converge.llo)
+compares a replicated squared residual, sums the flags and branches on
+the count. A separate iteration limit stops the loop even for a NaN residual.
 
 LLO uses **element units** for the slice operations below. Lean converts
 them to byte ranges for placement. A count is positive and at most 2^60−1.
@@ -396,12 +408,13 @@ one arena in logical order. Some ranks can own zero elements.
 | `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
 | `%job = launch @f(TYPE ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
 | `%job = launch @f(TYPE neighbors %x) write %y` | Set each `y[i]` to `f(x[i-1] + x[i+1])`. Out-of-bounds inputs are zero. |
+| `%job = launch @f(TYPE neighbors %x, TYPE %w) write %y` | Pass `w[i]` as a second argument. `%w` can be `%x`. |
 | `wait %job` | Complete all task spans, check coverage and return the task's loans. |
 | `%v = shard.sum i64 %x` | Read each PID's part of the region or slice. Return one i64 sum per PID, including zero for an empty part. |
 | `shard.fill i64 %v to %x` | Fill each PID's part of the region or slice with its own value from a live full field. |
 | `%w = borrow.window RIGHT %x on PID` | Lend the range to the indicated logical process. RIGHT is `read`, `write` or `add`. |
 | `%s = window.load TYPE %w` | Copy a single word from a read window into a field of the same type. |
-| `%s = window.sum i64 %w` | Sum a read window into a field belonging to its borrower. |
+| `%s = window.sum TYPE %w` | Sum a read window into a field belonging to its borrower. |
 | `window.put i64 K to %w` | Fill a write window with the literal K. |
 | `window.add i64 ARG to %w` | Snapshot one scalar per contributor and queue it for each element of the additive window. |
 | `close %w` | Consume this handle. The last additive handle on the allocation commits the group and returns all its loans. |
@@ -454,11 +467,26 @@ performs its own operations. Reading element 7 gives `f0x4021000000000000`
 wait %step
 ```
 
-Use distinct, complete regions of the same type and length. Integer
-stencils require at least two words. A single floating element has
-two exterior neighbors. Other jobs and
-windows may read `%x` concurrently. Writing `%x`, reading or writing `%y`,
-or releasing either allocation requires `wait %j` first.
+A two-parameter LLO worker can also read the element at the current
+index. [Heat diffusion](../examples/heat.llo) uses `%x` for both inputs.
+A leapfrog update can use the previous time level `%w` as its second input.
+
+```llvm
+define f64 @leapfrog(f64 %neighbors, f64 %previous) {
+  %value = fsub f64 %neighbors, %previous
+  ret f64 %value
+}
+; In @boot
+%j = launch @leapfrog(f64 neighbors %x, f64 %w) write %y
+wait %j
+```
+
+Use whole regions of the same type and length. The output must be
+distinct from both inputs. The second input has the same shard layout,
+so reading it needs no messages. The two read loans and the write loan
+last through the same wait. Other jobs and windows may read the inputs
+concurrently. Single-input integer stencils require at least two words.
+For a singleton in the other forms both exterior neighbors are zero.
 
 Neighbors follow logical array order even on a ring or grid. Each pair of
 adjacent nonempty shards on different ranks exchanges one word in each
@@ -470,8 +498,11 @@ The runtime calls a compiled range worker for each plain span and for
 each nonempty stencil interior. It evaluates the two edges with the scalar
 worker, evaluating a one-word shard only once. Short jobs run on the calling
 thread. The current bound is 64 local spans, 32 worker instructions and
-65,536 units of local work, estimated as words times (instructions + 3).
-Larger jobs use the pool. Both paths retain the loans through `wait`.
+4,194,304 units of local work, estimated as words times (instructions + 3).
+While a spawn or exchange is pending the budget drops to 65,536 units
+so the MPI thread can poll requests during a long job.
+Larger jobs and all workers with loops use the pool. Both paths retain
+the loans through `wait`.
 
 ### Cotangent accumulation
 

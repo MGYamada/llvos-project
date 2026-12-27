@@ -80,8 +80,16 @@ private def testMemory : IO Unit := do
   ensure ((World.trace .cold [.init, .drain, .finalize, .close, .finalize]).isNone) "one-shot shutdown"
   IO.println "Distributed ranges and lifetimes passed"
 
+-- Compare the CLI's checked graph lowering with the straight-line compiler
+-- used by compile_ownership, including print positions and exact site IDs.
+private def checkStraightLine (text : String) : IO CheckedProgram := do
+  let original ← IO.ofExcept (compile text)
+  let .llo p ← IO.ofExcept (← parseInput text) | throw (IO.userError "expected straight-line image")
+  ensure (p.encode == original.encode) "straight-line image changed"
+  return p
+
 private def parseFile (path : String) : IO CheckedProgram := do
-  IO.ofExcept (compile (← IO.FS.readFile path))
+  checkStraightLine (← IO.FS.readFile path)
 
 private def testCompiler : IO Unit := do
   for file in ["concept/squares.llo", "examples/hello.llo", "examples/reduce.llo",
@@ -148,7 +156,7 @@ private def testCompiler : IO Unit := do
 -- each source cut, including several cuts with the very same numeric prefix.
 private def checkOwnershipCuts (text : String) (results : Array UInt64) : IO Unit := do
   let src ← IO.ofExcept (Parser.parse text)
-  let checked ← IO.ofExcept (compile text)
+  let checked ← checkStraightLine text
   let p := checked.program
   for n in [:src.boot.length + 1] do
     let s ← IO.ofExcept (Verify.run src Verify.initial (src.boot.take n))
@@ -332,9 +340,9 @@ private def testCheckedProgram : IO Unit := do
   let start := Op.spawn 0 0 .pid .all
   let finish := Op.wait 0 .all (some 0)
   checkBad unchecked "live field"
-  checkBad ⟨.flat, #[⟨#[], .reg 1, .i64, .i64, none⟩], #[], none⟩ "worker register"
+  checkBad ⟨.flat, #[⟨#[], .reg 1, .i64, .i64, none, false⟩], #[], none⟩ "worker register"
   for count in [Operand.reg 0, .lit 64, .lit 18446744073709551615] do
-    let worker : Worker := ⟨#[.binary .lshr (.reg 0) count], .reg 1, .i64, .i64, none⟩
+    let worker : Worker := ⟨#[.binary .lshr (.reg 0) count], .reg 1, .i64, .i64, none, false⟩
     checkBad ⟨.flat, #[worker], #[], none⟩ "0..63"
   let graphWorker := fun (graph : SSA.Graph) => {Worker.identity with graph? := some graph}
   let invalidGraph := fun (graph : SSA.Graph) (reason : String) =>
@@ -348,10 +356,10 @@ private def testCheckedProgram : IO Unit := do
   checkBad ⟨.flat, #[{ returning with body := Worker.square.body }], #[], none⟩ "ambiguous worker"
   -- Raw numeric images and the FFI must enforce the same types as source
   -- admission, even for unused workers and fields exchanged through tickets.
-  let single : Worker := ⟨#[], .reg 0, .f32, .f32, none⟩
+  let single : Worker := ⟨#[], .reg 0, .f32, .f32, none, false⟩
   let fp := fun (ops : Array Op) => Program.mk (.ring (.fixed 2)) #[single, .identity] ops none
   let badWorker := fun (step : Calculation) (reason : String) =>
-    checkBad ⟨.flat, #[⟨#[step], .reg 1, .f32, .f32, none⟩], #[], none⟩ reason
+    checkBad ⟨.flat, #[⟨#[step], .reg 1, .f32, .f32, none, false⟩], #[], none⟩ reason
   badWorker (.binary .add (.reg 0) (.lit 0)) "type mismatch"
   badWorker (.fp .mul .i64 (.lit 0) (.lit 1)) "type mismatch"
   badWorker (.fp .add .f64 (.reg 0) (.lit 0)) "type mismatch"
@@ -406,9 +414,9 @@ private def testCheckedProgram : IO Unit := do
   checkBad (fp #[typed, .memory (.launch 1 data 1 none)]) "type mismatch"
   checkBad (fp #[typed, .memory (.launch 1 floats 0 (some 0x100000000))]) "nonzero upper bits"
   checkBad (fp #[typed, .memory (.shardSum floats 1)]) "type mismatch"
-  checkBad (fp #[typed, .memory (.borrow 1 { read with view := floats })]) "one-word read"
+  checkBad (fp #[typed, .memory (.borrow 1 { read with view := floats, right := .write })]) "read access"
   checkBad (fp #[typed, .memory (.borrow 1 { add with view := { floats with count := 1 } })])
-    "one-word read"
+    "read access"
   checkBad (mk #[start, finish, .broadcast 1 0]) "follow its reduction"
   checkBad (mk #[start, finish, .reduce 1 0, .broadcast 2 0]) "follow its reduction"
   let buffer := { data with region := 1 }
@@ -416,6 +424,15 @@ private def testCheckedProgram : IO Unit := do
   checkBad (fp (write.push (.memory (.shardFill buffer 0)))) "type mismatch"
   checkBad (fp (write ++ #[.memory (.borrow 2 { add with view := buffer, right := .accumulate 2 }),
     .memory (.add 2 .all (.field 0))])) "type mismatch"
+  let paired := fun (ops : Array Op) =>
+    { (mk ops) with workers := #[{ Worker.identity with center := true, result := .reg 1 }] }
+  checkBad (paired #[start]) "two-argument worker"
+  checkBad (paired launched) "missing stencil center input"
+  let pairOps := inputs ++ #[Op.memory (.startRead 3 data), .memory (.stencil 4 dst 0 0)]
+  checkBad (mk pairOps) "invalid stencil center input"
+  checkBad (paired (pairOps.push (.memory (.free 0)))) "conflicting loan"
+  let _ ← IO.ofExcept (paired (pairOps ++ #[.memory (.awaitTask 4), .memory (.finishRead 3 0),
+    .memory (.finishRead 2 0), .memory (.free 0), .memory (.free 1)])).check
   checkBad (mk inputs) "missing stencil launch"
   checkBad (mk (inputs.push (.memory (.stencil 4 dst 0 0)))) "wrong stencil ticket"
   checkBad (mk (inputs.push (.memory (.stencil 3 dst 1 0)))) "invalid stencil"
@@ -1148,7 +1165,53 @@ private def parseControl (text : String) : IO Control.Checked := do
   ensure (decoded.code == p.code) "control image round-trip"
   return decoded
 
+private def testBootEntry : IO Unit := do
+  let label := fun text : String => text.replace "@boot() {\n" "@boot() {\nentry:\n"
+  let dynamic := fun (text : String) => do
+    let implicitBlock ← parseControl text
+    let explicitBlock ← parseControl (label text)
+    ensure (implicitBlock.code == explicitBlock.code) "entry label changed the graph"
+    return implicitBlock
+  let replica ← IO.FS.readFile "tests/fixtures/abi8-control/replica.llo"
+  let simple := replica.replace "entry:\n" ""
+  let p ← checkStraightLine simple
+  let .llo q ← IO.ofExcept (← parseInput replica) | throw (IO.userError "expected lowered replica")
+  ensure (p.encode == q.encode) "entry label changed the straight-line image"
+  let released := simple.replace "  %j =" "  release %s\n  %j ="
+  let scalar ← dynamic released
+  ensure ((← IO.ofExcept (Control.Reference.run scalar 3)).out.map (·.result) == #[4, 4])
+    "replicated scalar outlives its field"
+  let fill := fun (arg : String) =>
+    s!"%buf = alloc i64 4 across all\n%job = launch @fill(i64 {arg}) write %buf\n" ++
+    "wait %job\n%w = borrow.window read %buf on 0\n%sum = window.sum i64 %w\n" ++
+    "close %w\nprint i64 %sum\nrelease %buf\n"
+  let withSum := released.replace "release %s\n" ("release %s\n" ++ fill "%s")
+  let both ← dynamic withSum
+  ensure ((← IO.ofExcept (Control.Reference.run both 3)).out.map (·.result) == #[16, 4, 4])
+    "use a released replica's scalar for launch and spawn"
+  let boot := fun body => "system @s = ring 5\ndefine llo @boot() {\n" ++ body ++ "ret void\n}"
+  for (arg, expected) in [("%size", 12), ("%nodes", 20)] do
+    let g ← dynamic (boot (fill arg))
+    ensure ((← IO.ofExcept (Control.Reference.run g 3)).out.map (·.result) == #[expected])
+      s!"uniform launch with {arg}"
+  let rank := boot (fill "%rank")
+  for source in [rank, label rank] do
+    rejects ((← parseInput source).mapError toString) "rank-dependent worker input"
+  -- Even an unused PID read needs a placement check at launch.
+  let read ← dynamic (boot "%t = spawn @identity(i64 1) on 0\n%v = wait %t\n%x = extract i64 %v on 0\n")
+  rejects (Control.Reference.run read 2) "rank-local extraction"
+  discard <| dynamic (boot "%a = alloc.local i64 1\nrelease %a\n")
+  IO.println "Implicit and explicit boot entry, replica lifetime and image compatibility passed"
+
 private def testControl : IO Unit := do
+  for width in [1:65] do
+    let parse := fun s => (SSA.Text.literal width s).mapError (·.reason)
+    ensure ((← IO.ofExcept (parse "-0")) == 0 && (← IO.ofExcept (parse "-00")) == 0)
+      s!"negative zero at i{width}"
+    let half := 2^(width-1)
+    ensure ((← IO.ofExcept (parse s!"-{half}")) == half.toUInt64) s!"signed minimum at i{width}"
+    rejects (parse s!"-{half + 1}") "exceeds"
+    rejects (parse (toString (2*half))) "exceeds"
   let p ← parseControl (← IO.FS.readFile "examples/control-loop.llo")
   rejects (Control.Reference.run p 3 1) "instruction limit"
   let alter := fun (i : Nat) (f : Control.Block → Control.Block) =>
@@ -1201,6 +1264,7 @@ def main : IO Unit := do
   testDiagnostics
   testCoTangent
   testCheckedProgram
+  testBootEntry
   testControl
   testLaunch
   testGrid

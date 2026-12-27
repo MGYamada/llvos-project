@@ -70,9 +70,17 @@ straight-line language. Use [`LLVOS.parseInput`](../LLVOS/Input.lean) or
   produce `error` with `input-error`. Missing `@main`, unavailable definitions
   and target code generation errors are diagnosed during host compilation.
 * Mixed modules retain the original line numbers in the LLVM portion.
+  For an unknown LLO worker operation, the checker keeps the LLO repair
+  suggestion when LLVM rejects the same line or its tools are unavailable.
+  LLVM operations such as `shl` still require the LLVM reader.
   A valid LLVM function that cannot be replayed as a worker is diagnosed
   at the first `spawn` or `launch` that requests it. Follow any named
   callee in the message to inspect a transitive operation.
+* A root-only reduction produces a field on PID 0. Add `on all` to
+  `reduce.add i64` for a replicated register. A branch needs an `i1`
+  comparison. To display an integer register use `%t = spawn @identity(i64 %x) on 0`
+  and `wait %t`. A failed private access points to the operation, and
+  inconsistent private ownership points to the allocation on the affected arm.
 * A scalar `phi` needs an input of the declared width available on every
   incoming edge. A linear `phi` must transfer a live name with matching
   loan conditions. For an invariant mismatch, inspect the named edge,
@@ -80,9 +88,13 @@ straight-line language. Use [`LLVOS.parseInput`](../LLVOS/Input.lean) or
   cross the edge once, even if several outgoing branches mention it.
 * A rank named in a protocol needs a feasible path at source checking
   time. At launch, every feasible path for every actual rank must match
-  the projection. Errors include the offending rank and numeric block or
-  join when applicable. Compare these to `--emit-protocol FILE SIZE RANK`
-  for a valid placement. A rank with no logical PID may still need a
+  the projection. The reference and inspection commands locate an
+  inaccessible PID at the `extract` line and name its block and field.
+  A choice outside the world points to its declaration. Numeric block
+  and join IDs correspond to `--emit-protocol FILE SIZE RANK` for a
+  valid placement. Executable images omit source locations. To locate
+  a preparation error, run `llvos --run-ref FILE SIZE` with the same
+  `LLVOS_PLACEMENT`. A rank with no logical PID may still need a
   receipt to enter a World operation. See [decision.llo](../examples/decision.llo).
 * An instruction-limit diagnostic describes incomplete reference execution.
   The distributed path and its trace cannot be certified from that prefix.

@@ -114,7 +114,10 @@ private def memory (d : Protocol.Direct S n) (s : Window.Schedule d ops)
       out := out.push ⟨"domain-sync", i, v.region, #[v.region]⟩
   | .startRead id v => out := out.push ⟨"stencil-read", i, id, #[v.region]⟩
   | .finishRead id region => out := out.push ⟨"stencil-return", i, id, #[region]⟩
-  | .stencil id v .. => out := out.push ⟨"task", i, id, #[v.region, id-1]⟩
+  | .stencil id v .. =>
+    let mut deps := #[v.region, id-1]
+    if i ≥ 2 && (ops[i-2]? matches some (.memory (.startRead ..))) then deps := deps.push (id-2)
+    out := out.push ⟨"task", i, id, deps⟩
   | .launch id v .. => out := out.push ⟨"task", i, id, #[v.region]⟩
   | .awaitTask id =>
     let some v := ops.findSome? (fun op => match op with

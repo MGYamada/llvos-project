@@ -48,6 +48,66 @@ def values(output):
     return [v for seq in rows(output).values() for _, v in seq]
 
 
+def entry_blocks(c):
+    negative_zero = """define llo @boot() {
+entry:
+  %flag = icmp eq i8 -0, 0
+  br i1 %flag, label %yes, label %no
+yes:
+  %a = spawn @identity(i64 1) on all
+  %x = wait %a
+  print i64 %x
+  ret void
+no:
+  ret void
+}
+"""
+    out, _, _ = c.launch(c.build("negative-zero", negative_zero), 2)
+    check(values(out) == [1, 1], out)
+    bad(c, negative_zero.replace("-0", "-129"), "exceeds")
+
+    fixture = ROOT / "tests/fixtures/abi8-control"
+    source = (fixture / "replica.llo").read_text()
+    image = c.build("replica", source)
+    out, _, fresh = c.launch(image, 1)
+    check(values(out) == [4, 4], out)
+    embedded = (fresh / "rank-0.llvproto").read_text().splitlines()[2]
+    check("program" in json.loads(embedded), embedded)
+    # The archived graph contains flow events. A new run of the same source
+    # can use a field argument and has a straight-line image.
+    for command in ("protocol", "window", "lifetime"):
+        run([c.compiler, f"--check-{command}-trace", image[0], 1, fixture], env=c.env)
+    for capture in (fixture, fresh):
+        report, _ = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"], env=c.env)
+        check(("control path matched" in report) == (capture == fixture), report)
+    other = c.root / "changed.llo"
+    other.write_text(source.replace("i64 2", "i64 3"))
+    _, error = run([c.compiler, "--check-traces", other, 1, fixture], env=c.env, success=False)
+    check("different program image" in error, error)
+
+    implicit = """define llo @boot() {
+  %buf = alloc i64 4 across all
+  %job = launch @fill(i64 %size) write %buf
+  wait %job
+  %w = borrow.window read %buf on 0
+  %sum = window.sum i64 %w
+  close %w
+  print i64 %sum
+  release %buf
+  ret void
+}
+"""
+    image = c.build("implicit", implicit)
+    out, _, capture = c.launch(image, 3)
+    check(values(out) == [12], out)
+    explicit = c.root / "explicit.llo"
+    explicit.write_text(implicit.replace("{\n", "{\nentry:\n"))
+    run([c.compiler, "--check-traces", explicit, 3, capture, "--lifetime"], env=c.env)
+    for text in (implicit, explicit.read_text()):
+        bad(c, text.replace("%size", "%rank"), "rank-dependent worker input")
+    print("Single-block launch, ABI 8 graph and straight-line replay passed", flush=True)
+
+
 def loans(c, assembler):
     source = example("control")
     image = c.build("choice", source)
@@ -288,6 +348,91 @@ done:
     print("Exchange readers, stencil-pair phis, returned loans and window phis passed", flush=True)
 
 
+def region_swap(c):
+    source = """define llo @boot() {
+entry:
+  %a = alloc i64 8 across all
+  %b = alloc i64 8 across all
+  br label %l
+l:
+  %x = phi region [ %a, %entry ], [ %y, %l ]
+  %y = phi region [ %b, %entry ], [ %x, %l ]
+  %i = phi i64 [ 0, %entry ], [ %i1, %l ]
+  %j = launch @identity(i64 neighbors %x) write %y
+  wait %j
+  %i1 = add i64 %i, 1
+  %c = icmp ult i64 %i1, 4
+  br i1 %c, label %l, label %d
+d:
+  release %x
+  release %y
+  ret void
+}
+"""
+    seeded = source.replace("  br label %l", "  %seed = launch @identity(i64 %index) write %a\n"
+                           "  wait %seed\n  br label %l").replace("  release %x", """  %w = borrow.window read %y on 0
+  %s = window.sum i64 %w
+  close %w
+  print i64 %s
+  release %x""")
+    for steps in (3, 4):
+        image = c.build(f"swap-{steps}", seeded.replace("%i1, 4", f"%i1, {steps}"))
+        xs = list(range(8))
+        for _ in range(steps):
+            padded = [0, *xs, 0]
+            xs = [padded[i] + padded[i+2] for i in range(8)]
+        for ranks in (1, 3):
+            out, _, _ = c.launch(image, ranks)
+            check(values(out) == [sum(xs)], out)
+    bad(c, source.replace("[ %x, %l ]", "[ %y, %l ]"), "duplicate linear phi input")
+    no_task = source.replace("  %j = launch @identity(i64 neighbors %x) write %y\n  wait %j\n", "")
+    for allocation in ["alloc i64 9", "alloc.shared i64 8", "alloc f64 8"]:
+        bad(c, no_task.replace("%b = alloc i64 8", "%b = " + allocation), "invariant")
+    borrow = no_task.replace("  br label %l", "  %w = borrow.window read %a on 0\n  br label %l")
+    bad(c, borrow.replace("  release %x", "  close %w\n  release %x"), "loan")
+
+
+def launch_locations(c):
+    source = """define llo @boot() {
+entry:
+  %t = spawn @identity(i64 7) on 0
+  %v = wait %t
+  %other = icmp eq i64 %rank, 1
+  br i1 %other, label %peek, label %join
+peek:
+  %x = extract i64 %v on 0
+  br label %join
+join:
+  ret void
+}
+"""
+    image = c.build("read", source)
+    path, _ = image
+    run([c.compiler, "--check", path], env=c.env)
+    run([c.compiler, "--run-ref", path, 1], env=c.env)
+    for option in ("--run-ref", "--emit-protocol", "--emit-windows", "--emit-llvm"):
+        args = [] if option == "--run-ref" else [0]
+        _, err = run([c.compiler, option, path, 2, *args], env=c.env, success=False)
+        check(f"{path}: line 8:" in err and "%peek" in err and "%v" in err
+              and "rank 1 cannot read PID 0 in block 1" in err, err)
+    _, log, _ = c.launch(image, 2, reject="cannot read PID 0")
+    check("llvos --run-ref FILE 2" in log and "LLVOS_PLACEMENT" in log, log)
+    _, _, capture = c.launch(image, 2, LLVOS_PLACEMENT="1,0")
+    # Renaming the source and shifting every line preserves the numeric image.
+    renamed = c.root / "renamed.llo"
+    renamed.write_text("\n\n" + source.replace("peek", "read").replace("%v", "%field"))
+    run([c.compiler, "--check-traces", renamed, 2, capture, "--lifetime"],
+        env=c.settings(LLVOS_PLACEMENT="1,0"))
+    # The first extract is legal. Point to the second, before the terminator.
+    renamed.write_text(source.replace("on 0\n  %v", "on all\n  %v")
+                       .replace("  %x =", "  %first = extract i64 %v on 1\n  %x ="))
+    _, err = run([c.compiler, "--run-ref", renamed, 2], env=c.env, success=False)
+    check("line 9:" in err and "cannot read PID 0" in err, err)
+    choice = ROOT / "examples/decision.llo"
+    _, err = run([c.compiler, "--run-ref", choice, 2], env=c.env, success=False)
+    check(f"{choice}: line 4:" in err and "%choice" in err and "outside MPI world" in err, err)
+
+
 def admission(c):
     source = """define llo @boot() {
 entry:
@@ -513,6 +658,9 @@ def subgroup(c, config, probe):
 def main(launcher, config, assembler, probe):
     with tempfile.TemporaryDirectory(prefix="llvos control ") as d:
         c = Campaign(Path(d), launcher, config)
+        entry_blocks(c)
+        launch_locations(c)
+        region_swap(c)
         loans(c, assembler)
         switches(c, assembler)
         fields(c)

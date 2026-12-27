@@ -40,6 +40,8 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   with exchanges or a mix of Windows and workers. CI checks the result and
   the diagnostic for reusing an early ticket. It also checks thousands of
   simultaneous windows and the precise order of missing-wait diagnostics.
+  The reference loop checks the final site and result after 8,000 and
+  24,000 iterations of spawn, wait and reduction on two ranks.
   To compare median times
   locally, run `python3 -B tests/scaling.py 3` on an idle machine.
 * `INCOMPATIBLE_MPICC` must report a different MPI **standard** version.

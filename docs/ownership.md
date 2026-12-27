@@ -34,6 +34,15 @@ and [replaying observed operations](control.md#inspection-and-replay).
 
 ## Straight-line programs
 
+The CLI admits every `@boot` through the [graph verifier](../LLVOS/Control/Verify.lean).
+It uses `Verify.step` for resource instructions and `Check.step` for their
+numeric operations. [Single-block lowering](../LLVOS/Control/Lower.lean)
+produces a `Program` that must pass the original numeric checker.
+The pure Lean API `LLVOS.compile` retains its original straight-line
+domain and theorem statements. [Regression tests](../Tests.lean) compare
+its encoded images with the CLI's images and inspect the ownership cuts
+for the lowered ownership and stencil examples.
+
 [`LLVOS.Ownership.compile_ownership`](../LLVOS/Ownership.lean) proves the
 R2 property for the straight-line CPU language. Its only premise is
 `LLVOS.compile text = .ok p`. It returns the parsed source and, for **every**
@@ -116,9 +125,10 @@ in a single live owner. Distinct loans satisfy [the CoTangent rule](../CoTangent
 [`Retained` and `Discharge`](../LLVOS/Ownership/Effect.lean) constrain
 changes to protected bindings between adjacent states. [Interval lemmas](../LLVOS/Ownership/Interval.lean)
 derive `task_until_wait`, `stencil_until_wait`, `window_until_close` and
-`returned_until_last` across intervening work. The stencil lemma keeps
-both loans until the wait on this task, even when another task reads
-the same input. [`partition_retired` and `after_free`](../LLVOS/Ownership/Retire.lean)
+`returned_until_last` across intervening work. The more general
+`stencil_read_until_wait` applies separately to each input read and its
+write ticket. All loans remain live until the wait on this task, even
+when another task reads the same input. [`partition_retired` and `after_free`](../LLVOS/Ownership/Retire.lean)
 exclude reuse of consumed input names and access to released storage.
 `allocation_ids` proves strict increase even across frees. A site therefore
 identifies a generation within a run. Reusing sites would require a new

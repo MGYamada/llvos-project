@@ -110,8 +110,8 @@ theorem execute_preserves {instr : Instruction}
       cases ok
       have unused := Option.isNone_iff_eq_none.mp missing
       have own := view_ok hv
-      let binding := Binding.inputRead c.next v job
-      refine ⟨Nat.le_succ _, ?_, ⟨rfl, rfl, avail, src, inputKey job, job, own, ?_⟩, ?_, ?_⟩
+      let binding := Binding.inputRead c.next v (visibleJob job)
+      refine ⟨Nat.le_succ _, ?_, ⟨rfl, rfl, avail, src, inputKey job, visibleJob job, own, ?_⟩, ?_, ?_⟩
       · exact Keeps.retained (keeps_fresh (c := c) unused binding)
       · simp [lookup_set]
       · intro m h

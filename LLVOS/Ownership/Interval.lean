@@ -73,15 +73,16 @@ theorem task_until_wait {dst : Access} (ok : run source s lines = .ok t)
 /-- A worker keeps its input even if an unrelated task reading the same
     region has already been joined. Only the matching wait can consume the
     write ticket, which is a prerequisite for returning the read ticket. -/
-theorem stencil_until_wait {job : String} {dst : Slice} (ok : run source s lines = .ok t)
+theorem stencil_read_until_wait {ticket : Nat} {job : String} {dst : Slice}
+    (ok : run source s lines = .ok t)
     {tail : List Op} (code : t.code.toList = s.code.toList ++ tail)
     (input : s.context.env.lookup k = some (.inputRead id v job))
-    (output : s.context.env.lookup job = some (.pending (id+1) (.task dst) .writer))
-    (noWait : Op.memory (.awaitTask (id+1)) ∉ tail) :
+    (output : s.context.env.lookup job = some (.pending ticket (.task dst) .writer))
+    (noWait : Op.memory (.awaitTask ticket) ∉ tail) :
     t.context.env.lookup k = some (.inputRead id v job) ∧
-    t.context.env.lookup job = some (.pending (id+1) (.task dst) .writer) := by
+    t.context.env.lookup job = some (.pending ticket (.task dst) .writer) := by
   refine across ok (P := fun c => c.env.lookup k = some (.inputRead id v job) ∧
-    c.env.lookup job = some (.pending (id+1) (.task dst) .writer)) code ⟨input, output⟩ ?_
+    c.env.lookup job = some (.pending ticket (.task dst) .writer)) code ⟨input, output⟩ ?_
   intro c d op h inside found
   constructor
   · rcases h.retained found.1 trivial with same | ⟨_, _, ending⟩
@@ -92,6 +93,16 @@ theorem stencil_until_wait {job : String} {dst : Slice} (ok : run source s lines
     · exact same
     · cases ending
       exact (noWait (inside _ (by simp))).elim
+
+/-- The neighbor read immediately precedes the write ticket. -/
+theorem stencil_until_wait {job : String} {dst : Slice} (ok : run source s lines = .ok t)
+    {tail : List Op} (code : t.code.toList = s.code.toList ++ tail)
+    (input : s.context.env.lookup k = some (.inputRead id v job))
+    (output : s.context.env.lookup job = some (.pending (id+1) (.task dst) .writer))
+    (noWait : Op.memory (.awaitTask (id+1)) ∉ tail) :
+    t.context.env.lookup k = some (.inputRead id v job) ∧
+    t.context.env.lookup job = some (.pending (id+1) (.task dst) .writer) :=
+  stencil_read_until_wait ok code input output noWait
 
 theorem window_until_close (ok : run source s lines = .ok t)
     {tail : List Op} (code : t.code.toList = s.code.toList ++ tail)

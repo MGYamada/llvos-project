@@ -127,13 +127,14 @@ private def synchronize (c : Code) (cursors : Array Cursor) (step : Nat)
     let gen := rounds[id]!
     let token : Rights.Notice := ⟨id, gen, d.owner, x⟩
     let mut receipts := #[]
-    let mut cs := cursors
-    let mut leader := cs[d.owner]!.record "flow-decide" step id #[gen, x.toNat]
+    let (owner, rest) := cursors.swapAt! d.owner default
+    let mut cs := rest
+    let mut leader := owner.record "flow-decide" step id #[gen, x.toNat]
     for r in (if reverseDelivery then targets.reverse else targets) do
-      let s := cs[r]!
+      let (s, rest) := cs.swapAt! r default
       let .choice key none _ := s.status | throw "missing receive right"
       receipts := receipts.push (Rights.Receipt.mk { token with choice := key } r)
-      cs := cs.set! r (s.record "flow-receive" step id #[gen, d.owner, x.toNat])
+      cs := rest.set! r (s.record "flow-receive" step id #[gen, d.owner, x.toNat])
     let some (next, value) := Rights.resume token targets.toList receipts.toList |
       throw s!"choice {id}, generation {gen}: unmatched receive rights"
     -- MPI confirmations are consumed in the declaration order. Local
@@ -142,9 +143,10 @@ private def synchronize (c : Code) (cursors : Array Cursor) (step : Nat)
       leader := leader.record "flow-confirm" step id #[gen, r]
     cs := cs.set! d.owner leader
     for r in d.members cs.size do
-      let s := cs[r]!.record "flow-sync" step id #[gen, value.toNat]
+      let (cursor, rest) := cs.swapAt! r default
+      let s := cursor.record "flow-sync" step id #[gen, value.toNat]
       let .choice _ _ reg := s.status | throw "missing continuation"
-      cs := cs.set! r { s with status := .running, regs := s.regs.set! reg value }
+      cs := rest.set! r { s with status := .running, regs := s.regs.set! reg value }
     return (cs, rounds.set! id next)
   throw "no enabled decision: inconsistent rank procedures"
 
@@ -169,10 +171,12 @@ def run (p : Checked) (n : Nat) (fuel := 10000000) (reverseDelivery := false) : 
   let mut remaining := fuel
   for _ in [:fuel+1] do
     for r in [:n] do
-      let (s, m, left) ← advance c cursors[r]! ops.size sites state owner r remaining
+      -- Give advance sole ownership of the growing trace until it stops.
+      let (cursor, rest) := cursors.swapAt! r default
+      let (s, m, left) ← advance c cursor ops.size sites state owner r remaining
       remaining := left
       state := m
-      cursors := cursors.set! r s
+      cursors := rest.set! r s
     if cursors.any (fun s => s.status matches .choice ..) then
       let (cs, rs) ← synchronize c cursors ops.size rounds reverseDelivery
       cursors := cs

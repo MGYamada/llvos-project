@@ -38,6 +38,195 @@ def old_adapter(c, config):
     check(not out and "inconsistent global program" in log, log)
 
 
+def worker_limit(c):
+    # One entry jump, (width + 3) steps per iteration and one return.
+    # Vary the register count at exactly the same default fuel boundary.
+    path = c.root / "wide.llo"
+    for width, iterations in [(124, 7874), (7871, 127)]:
+        chain = ["  %a0 = xor i64 %i, %x"]
+        chain.extend(f"  %a{k} = add i64 %a{k-1}, {k}" for k in range(1, width))
+        body = "\n".join(chain)
+        source = f"""define i64 @wide(i64 %x) {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+{body}
+  %j = add i64 %i, 1
+  %c = icmp ult i64 %j, {iterations}
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %a{width-1}
+}}
+define llo @boot() {{
+  %t = spawn @wide(i64 %pid) on 0
+  wait %t
+  ret void
+}}
+"""
+        path.write_text(source)
+        out, _ = run([c.compiler, "--run-ref", path, 1], env=c.env)
+        expected = width * (width - 1) // 2 + iterations - 1
+        check(rows(out) == {(0, 0): [(0, expected)]}, out)
+        path.write_text(source.replace("entry:", "entry:\n  %extra = add i64 %x, 0"))
+        _, err = run([c.compiler, "--run-ref", path, 1], env=c.env, success=False)
+        check("worker reference execution exhausted its instruction limit" in err, err)
+
+
+COUNT = """define i64 @count(i64 %x) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %j = add i64 %i, 1
+  %c = icmp ult i64 %j, 5
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %j
+}
+"""
+
+
+def scheduling(c):
+    # @short jumps backwards in the listing, but the graph is acyclic.
+    source = COUNT + """define i64 @short(i64 %x) {
+entry:
+  br label %go
+done:
+  ret i64 %x
+go:
+  br label %done
+}
+define llo @boot() {
+  %s = spawn @count(i64 %pid) on all
+  %q = spawn @short(i64 1) on all
+  wait %q
+  wait %s
+  %a = alloc i64 4 across all
+  %b = alloc i64 4 across all
+  %j = launch @count(i64 %index) write %a
+  wait %j
+  %k = launch @count(i64 neighbors %a) write %b
+  wait %k
+  release %a
+  release %b
+  ret void
+}
+"""
+    image = c.build("scheduling", source)
+    ir, _ = run([c.compiler, "--emit-llvm", image[0], 2, 0], env=c.env)
+    spawn = [line for line in ir.splitlines() if "call void %spawn(" in line]
+    check(len(spawn) == 2 and spawn[0].endswith("i64 1)") and spawn[1].endswith("i64 0)"), spawn)
+    # Range and stencil commands put the scheduling cost before the input type.
+    commands = [line for line in ir.splitlines() if line.startswith("@mem") and
+                ("[i64 1," in line or "[i64 12," in line)]
+    check(len(commands) == 2 and all(int(line.rsplit("i64 ", 2)[1].split(",")[0]) > 32
+                                     for line in commands), commands)
+    out, _, _ = c.launch(image, 2)
+    check(rows(out) == {(r, r): [(1, 1), (0, 5)] for r in range(2)}, out)
+
+
+def quoted_names(c):
+    source = r"""define i64 @plus(i64 %"input value") {
+"entry block":
+  %"next value" = call i64 @"add seven"(i64 %"input value")
+  br label %"end; block[]"
+"end; block[]":
+  %"res,ult" = phi i64 [ %"next value", %"entry block" ]
+  ret i64 %"res,ult"
+}
+define internal i64 @"add seven"(i64 %"x (in)") {
+"entry; []":
+  %"x [out]\22" = add i64 %"x (in)", 7
+  ret i64 %"x [out]\22"
+}
+define llo @boot() {
+  %job = spawn @plus(i64 5) on all
+  wait %job
+  ret void
+}
+"""
+    out, _, _ = c.launch(c.build("quoted", source), 2)
+    check(rows(out) == {(r, r): [(0, 12)] for r in range(2)}, out)
+
+
+def metadata(c):
+    plain = COUNT + """define llo @boot() {
+  %job = spawn @count(i64 5) on all
+  wait %job
+  ret void
+}
+"""
+    tags = ", !dbg !10, !llvm.loop !0, !prof !2, !unpredictable !3, !annotation !4"
+    marked = plain.replace("%x) {", "%x) !dbg !8 {").replace("label %done", "label %done" + tags)
+    marked += """!0 = distinct !{!0, !1}
+!1 = !{!"llvm.loop.mustprogress"}
+!2 = !{!"branch_weights", i32 4, i32 1}
+!3 = !{}
+!4 = !{!"loop annotation"}
+!llvm.dbg.cu = !{!5}
+!llvm.module.flags = !{!6}
+!5 = distinct !DICompileUnit(language: DW_LANG_C, file: !7, producer: "test", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!6 = !{i32 2, !"Debug Info Version", i32 3}
+!7 = !DIFile(filename: "count.c", directory: ".")
+!8 = distinct !DISubprogram(name: "count", scope: !7, file: !7, line: 1, type: !9, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !5)
+!9 = !DISubroutineType(types: !3)
+!10 = !DILocation(line: 2, column: 1, scope: !8)
+"""
+    out, _, capture = c.launch(c.build("marked", marked), 2)
+    check(rows(out) == {(r, r): [(0, 5)] for r in range(2)}, out)
+    # Removing the attachments must preserve the entire numeric image.
+    path = c.root / "plain.llo"
+    path.write_text(plain)
+    run([c.compiler, "--check-traces", path, 2, capture, "--lifetime"], env=c.env)
+
+    restricted = """define internal i64 @helper(i64 %x) {
+  ret i64 %x
+}
+define i64 @count(i64 %x) {
+  %v = call i64 @helper(i64 %x), !range !0, !annotation !1
+  ret i64 %v
+}
+define llo @boot() {
+  %job = spawn @count(i64 5) on all
+  wait %job
+  ret void
+}
+!0 = !{i64 0, i64 10}
+!1 = !{!"example"}
+"""
+    for tag in ("!range", "!unknown"):
+        path.write_text(restricted.replace("!range", tag))
+        out, _ = run([c.compiler, "--check", path, "--json"], success=False, env=c.env)
+        diag, = json.loads(out)["diagnostics"]
+        check("unsupported instruction metadata " + tag in diag["message"], diag)
+
+
+def unrelated_shift(c):
+    source = """define i64 @shift(i64 %x) {
+  %y = lshr i64 1, %x
+  ret i64 %y
+}
+define f64 @g(i64 %x) {
+  %d = uitofp i64 %x to f64
+  ret f64 %d
+}
+define llo @boot() {
+  %t = spawn @g(i64 3) on all
+  wait %t
+  ret void
+}
+"""
+    image = c.build("unrelated", source)
+    out, _, _ = c.launch(image, 2)
+    check(rows(out) == {(r, r): [(0, "f0x4008000000000000")] for r in range(2)}, out)
+    for count in ("%x", "64"):
+        image[0].write_text(source.replace("1, %x", "1, " + count).replace("spawn @g", "spawn @shift"))
+        report, _ = run([c.compiler, "--check", image[0], "--json"], env=c.env, success=False)
+        diag, = json.loads(report)["diagnostics"]
+        check(diag["line"] == 2 and "lshr" in diag["message"], diag)
+
+
 def dialects(c):
     text = """source_filename = "first
 define llo @boot() {
@@ -199,6 +388,10 @@ def main(launcher, config, assembler):
         root = Path(d)
         c = Campaign(root, launcher, config)
         old_adapter(c, config)
+        worker_limit(c)
+        scheduling(c)
+        quoted_names(c)
+        metadata(c)
         source = (ROOT / "examples/llvm-worker.llo").read_text()
         pure = root / "standalone.ll"
         pure.write_text(source.split("define llo ")[0])
@@ -233,9 +426,21 @@ def main(launcher, config, assembler):
             report, _ = run([c.compiler, "--check", pure, "--json"], success=False, env=c.env)
             diag = json.loads(report)["diagnostics"][0]
             check("cannot use @f" in diag["message"] and diag["line"] == len(func.splitlines())+2, diag)
+        pure.write_text("""define i32 @g(i32 %a, i32 %b) { ret i32 %a }
+define i64 @f(i64 %x) {
+  %a = trunc i64 %x to i32
+  %b = call i32 @g(i32 %a, i32 %a)
+  %v = zext i32 %b to i64
+  ret i64 %v
+}
+""" + boot)
+        report, _ = run([c.compiler, "--check", pure, "--json"], env=c.env, success=False)
+        d, = json.loads(report)["diagnostics"]
+        check("@g" in d["message"] and "call i64 @g(i64 %x)" in d["suggestion"], d)
         # A standard @main function is still a worker if the boot entry is present.
         src = "define i64 @main(i64 %x) { ret i64 %x }\n" + boot.replace("@f", "@main")
         c.launch(c.build("entry", src), 2)
+        unrelated_shift(c)
         dialects(c)
         helpers(c)
         compare_widths(c, assembler, config.with_suffix(".llvm").read_text().splitlines()[1])

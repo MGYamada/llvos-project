@@ -61,11 +61,18 @@ def Edge.validate (e : Edge) (types : Array ScalarType) (entry : Entry) : Except
     throw "missing field at end of scope"
   for (src, dst) in e.moves do
     let some s := entry.slots.lookup src | throw "missing linear phi input"
-    unless movable s && src < types.size && types[src]? == types[dst]? do
+    if s matches .region .. then
+      -- Region moves are a permutation of existing, equally shaped
+      -- allocations. Destination uniqueness is checked by transfer.
+      unless entry.slots.lookup dst == some s do throw "region phi changes extent or storage kind"
+      if entry.slots.any (fun p => p.2.loan.any (·.view.region == src)) then
+        throw "region phi moves a borrowed allocation"
+    else unless movable s do throw "invalid linear phi transfer"
+    unless src < types.size && types[src]? == types[dst]? do
       throw "invalid linear phi transfer or element type"
   for (id, s) in entry.slots do
     if s matches .inputRead .. then
-      unless (entry.slots.lookup (id+1) matches some (.task ..)) &&
+      unless (entry.slots.lookup (id+1) matches some (.task ..) | some (.inputRead ..)) &&
           e.lookup (id+1) == e.lookup id + 1 do
         throw "stencil ticket separated from its input read"
     if let some group := s.loan.bind (·.right.group?) then
@@ -113,7 +120,7 @@ def checkBlock (c : Code) (p : Program) (idx : SSA.Index) (defs : SSA.Defs)
   let mut buffers := entry.privateBuffers
   let mut last := none
   let mut k := 0
-  Check.header { p with workers := #[], ops := b.actions.filterMap Action.op? }
+  Check.checkSequence { p with ops := b.actions.filterMap Action.op? }
   for a in b.actions do
     if let .scratch op := a then
       buffers ← Local.check buffers op
@@ -260,14 +267,27 @@ def analyze (c : Code) : Except String (Analysis c) := do
       return ⟨idx, types, defs, entries, validated, start, coverage all⟩
   throw "incomplete control-flow admission"
 
+structure SourceSite where
+  line : Nat
+  name : String
+
+/-- Diagnostic information for placement-dependent checks. Only Code
+    goes into an executable or a trace. Decoded graphs have no source map. -/
+structure SourceMap where
+  file : String := ""
+  choices : Array SourceSite := #[]
+  blocks : Array SourceSite := #[]
+  extracts : Array (Array SourceSite) := #[]
+
 structure Checked where
   code : Code
   analysis : Analysis code
   admitted : analyze code = .ok analysis
+  source : SourceMap := {}
 
 def Code.check (c : Code) : Except String Checked :=
   match h : analyze c with
-  | .ok a => .ok ⟨c, a, h⟩
+  | .ok a => .ok ⟨c, a, h, {}⟩
   | .error s => .error s
 
 def Checked.program (p : Checked) := p.code.static p.analysis.cfg

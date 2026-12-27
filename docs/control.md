@@ -78,7 +78,9 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
 
 * Imported functions take one `i64` and return one `i64`. Direct calls
   to compatible definitions in the same module can be inlined. Formal
-  parameters and local names are fresh for each call. A continuation
+  parameters and local names are fresh for each call. Quoted LLVM
+  parameters, registers and labels may contain spaces and punctuation.
+  A continuation
   `phi` merges return values, including multiple returns on a back edge.
   Expansion checks the whole call chain and bounds it at 64 levels and
   65,536 source instructions counted with repeated calls.
@@ -94,6 +96,10 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
   undefined operands. Such functions can still be part of a standalone
   LLVM module. Existing [LLO floating workers](llo.md#floating-point-values)
   retain their conversions, precision and rounding rules.
+* After LLVM verification, the importer discards instruction attachments
+  of kinds `!dbg`, `!llvm.loop`, `!prof`, `!unpredictable` and `!annotation`,
+  including combinations on one instruction. Other kinds are rejected
+  by name. For example, `!range` can make a result poison.
 * Labels and registers become numbers in the stored graph. The verifier
   checks widths, definitions, dominance, successors, reachable blocks,
   and the exact incoming edges of each `phi`. It repeats these checks
@@ -102,8 +108,11 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
 ## Boot blocks and runtime values
 
 A label occupies its own line, such as `entry:`. The implicit first
-block of `@boot` is `%0`. The entry has no predecessor. Each block
-starts with its `phi` instructions and ends with exactly one of the
+block of `@boot` is `%0`. The entry has no predecessor. Both forms use
+the [same graph verifier](../LLVOS/Control/Verify.lean), even for a single
+block. For example, `%job = launch @fill(i64 %size) write %buf` works
+with either spelling. A `launch` using `%rank` is rejected in both cases.
+Each block starts with its `phi` instructions and ends with exactly one of the
 following terminators. Put the closing brace on a separate line.
 
 ```llvm
@@ -166,9 +175,13 @@ The selected predecessor must own each input exactly once. A moved name
 is unavailable at the destination. Matching kinds, element types, PID
 membership, allocation, range, access mode and associated loans are
 required where applicable. An exchange can move together with its
-borrowed field. A stencil's input read travels with its output task.
+borrowed field. A stencil transfers all its input reads with its output task.
 A deferred contribution remains charged to its open accumulation group.
-Two distinct allocations of equal length are different owners.
+A group of `phi region` instructions may permute whole allocations with
+the same length, element type and storage kind. Each allocation must
+occur once and have no outstanding loans. The edge transfers the handles
+simultaneously, so a pair of buffers can swap roles without copying data.
+A slice must retain its original allocation.
 
 Only ordinary values may pass through scalar `select` and arithmetic.
 LLO handles cannot escape through an LLVM pointer, memory store or
@@ -313,7 +326,21 @@ that path. Use `--check-lifetime-trace FILE SIZE DIRECTORY --rejected`
 for a failed preparation vote.
 
 The numeric image and native adapter use ABI 8. The trace envelope remains
-version 1. Relink distributed programs for this ABI. Earlier image
+version 1. After checking the graph and rank protocol, the compiler
+[lowers a single return block](../LLVOS/Control/Lower.lean) to the
+straight-line image when all actions have a direct representation.
+It restores `print` at its original position and can pass a replicated
+integer to `spawn` through its live field. A use of that scalar after
+`release`, a dynamic `launch`, or a rank-local read keeps the graph.
+The resulting straight-line image must pass `Program.check`.
+
+Replay also accepts [older ABI 8 traces](../tests/fixtures/abi8-control/)
+that recorded a now-lowerable block as a graph. The first stream identifies
+the image format. Every rank and stream must still match the complete
+image rebuilt from source with the same launch policy, including all
+expected control events for graph captures.
+
+Relink distributed programs for this ABI. Earlier image
 versions are accepted only for offline replay of the instructions they
 could encode. The [ABI 7 capture](../tests/fixtures/abi7/),
 [v0.1.1 floating example](../tests/fixtures/v0.1.1/) and

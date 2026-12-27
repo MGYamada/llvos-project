@@ -34,6 +34,11 @@ private def resultType (regs : Array ScalarType) (step : Calculation) : Except S
     operand regs .i64 rhs
     step.checkShift
     return .i64
+  | .olt ty lhs rhs =>
+    floating ty
+    operand regs ty lhs
+    operand regs ty rhs
+    return .i64
   | .fp _ ty lhs rhs =>
     floating ty
     operand regs ty lhs
@@ -48,11 +53,12 @@ private def resultType (regs : Array ScalarType) (step : Calculation) : Except S
     and can only refer to the already checked part of the worker. -/
 def workerTypes (w : Worker) : Except String Unit := do
   if let some graph := w.graph? then
-    unless w.body.isEmpty && w.result == .reg 0 && w.input == .i64 && w.output == .i64 do
+    unless !w.center && w.body.isEmpty && w.result == .reg 0 && w.input == .i64 && w.output == .i64 do
       throw "ambiguous worker graph or invalid signature"
     discard <| SSA.validate graph
     return
-  let mut regs := #[w.input]
+  if w.center then requireType w.input w.output
+  let mut regs := if w.center then #[w.input, w.input] else #[w.input]
   for step in w.body do
     let ty ← resultType regs step
     regs := regs.push ty
@@ -84,6 +90,7 @@ private def memoryTypes (p : Program) (types : Array ScalarType) (op : MemoryOp)
     appendType types v.region v.ty
   | .launch id v k arg =>
     let w ← workerAt p k
+    if w.center then throw "two-argument worker requires a stencil"
     requireType (← site types v.region) v.ty
     requireType v.ty w.output
     unless arg.isNone && w.input == .i64 do requireType v.ty w.input
@@ -101,8 +108,8 @@ private def memoryTypes (p : Program) (types : Array ScalarType) (op : MemoryOp)
     appendType types id v.ty
   | .borrow id w =>
     requireType (← site types w.view.region) w.view.ty
-    if w.view.ty.isFloat && (w.right != .read || w.view.count != 1) then
-      throw "floating windows require a one-word read"
+    if w.view.ty.isFloat && w.right != .read then
+      throw "floating windows require read access"
     appendType types id w.view.ty
   | .sum handle id => appendType types id (← site types handle)
   | .shardSum v id =>
@@ -124,6 +131,7 @@ private def siteStep (p : Program) (types : Array ScalarType) (op : Op) :
   match op with
   | .spawn ticket k arg _ =>
     let w ← workerAt p k
+    if w.center then throw "two-argument worker requires a stencil"
     argType types w.input arg
     appendType types ticket w.output
   | .broadcast ticket src | .exchange ticket src _ => appendType types ticket (← site types src)

@@ -50,7 +50,8 @@ static void optimizeRanges(LLVMModuleRef module) {
     for (auto loop : loops) {
         if (failure) break;
         failure = LLVMRunPassesOnFunction(loop,
-            "instcombine,simplifycfg,loop-simplify,loop-vectorize,instcombine,simplifycfg",
+            "instcombine<no-verify-fixpoint>,simplifycfg,loop-simplify,loop-vectorize,"
+            "instcombine<no-verify-fixpoint>,simplifycfg",
             machine, options);
     }
     LLVMDisposePassBuilderOptions(options);

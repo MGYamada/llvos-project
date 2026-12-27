@@ -127,6 +127,10 @@ private def calculation (env : Registers) (rhs : List String) :
       throw <| diagnostic .malformedInstruction s!"unsupported floating-point flag '{flag}'" []
         (some s!"Remove '{flag}' and use '{op} TYPE VALUE, VALUE' to round each operation separately")
   match rhs with
+  | ["fcmp", "olt", ty, x, ",", y] =>
+    let ty ← scalarType ty
+    unless ty.isFloat do throw <| diagnostic .typeMismatch "fcmp olt needs f32 or f64 operands"
+    return (.olt ty (← operand env ty x) (← operand env ty y), .i64)
   | [op, ty, x, ",", y] =>
     let ty ← scalarType ty
     if let some fp := fpOp? op then
@@ -160,8 +164,14 @@ private def calculation (env : Registers) (rhs : List String) :
       (some "Expected 'OP TYPE VALUE, VALUE' or 'CAST TYPE VALUE to TYPE'")
 
 private def worker (head : Line) (body : List Line) : Except Diagnostic (String × Worker) := do
-  let ["define", outTy, id, "(", inTy, arg, ")", "{"] := head.words
-    | throw <| (diagnostic .syntaxError "expected 'define TYPE @name(TYPE %arg) {'").onLine head.number
+  let (outTy, id, inTy, arg, second) ← head.check <| match head.words with
+    | ["define", outTy, id, "(", ty, x, ")", "{"] => .ok (outTy, id, ty, x, none)
+    | ["define", outTy, id, "(", ty, x, ",", ty', y, ")", "{"] => do
+      unless ty == ty' do throw <| diagnostic .typeMismatch "stencil parameters must have the same type"
+      name '%' y
+      if x == y then throw <| diagnostic .duplicateName s!"duplicate worker parameter {y}" [y]
+      return (outTy, id, ty, x, some y)
+    | _ => .error (diagnostic .syntaxError "expected 'define TYPE @name(TYPE %arg) {'")
   let input ← head.check (scalarType inTy)
   let output ← head.check (scalarType outTy)
   head.check (name '@' id)
@@ -169,6 +179,7 @@ private def worker (head : Line) (body : List Line) : Except Diagnostic (String 
   let some ret := body.getLast? |
     throw <| (diagnostic .syntaxError s!"missing 'ret {output} VALUE' in {id}" [id]).onLine head.number
   let mut env : Registers := [(arg, 0, input)]
+  if let some y := second then env := (y, 1, input) :: env
   let mut code := #[]
   for line in body.dropLast do
     let reg :: "=" :: rhs := line.words
@@ -178,12 +189,12 @@ private def worker (head : Line) (body : List Line) : Except Diagnostic (String 
       throw <| (diagnostic .duplicateName s!"duplicate worker value {reg}" [reg]).onLine line.number
     let (step, ty) ← line.check (calculation env rhs)
     code := code.push step
-    env := (reg, code.size, ty) :: env
+    env := (reg, code.size + second.isSome.toNat, ty) :: env
   let ["ret", ty, result] := ret.words |
     throw <| (diagnostic .syntaxError s!"expected 'ret {output} VALUE'").onLine ret.number
   let ty ← ret.check (scalarType ty)
   ret.check (requireType output ty s!"return from {id}" [id])
-  return (id, ⟨code, ← ret.check (operand env output result), input, output, none⟩)
+  return (id, ⟨code, ← ret.check (operand env output result), input, output, none, second.isSome⟩)
 
 structure Source where
   system : Layout
@@ -201,7 +212,7 @@ private def expand (line : Line) : List Line :=
       { line with words := [ticket, "=", "iexchange", ty, src, "to", dir] ++ rest }
   | _ => [line]
 
-/-- A stencil owns two linear tickets. Markers containing spaces cannot
+/-- A stencil owns one or two read tickets and a write ticket. Markers containing spaces cannot
     be source tokens. Keep both steps at the original launch or wait line. -/
 def bootLines (lines : List Line) : List Line := Id.run do
   let mut jobs : Std.HashSet String := {}
@@ -215,6 +226,12 @@ def bootLines (lines : List Line) : List Line := Id.run do
       out := out.push { line with words := [root, "=", "reduce.add", ty, src] }
       out := out.push { line with words := ["broadcast root", dst, root] }
       out := out.push { line with words := ["release", root] }
+    | [job, "=", "launch", _, "(", _, "neighbors", src, ",", _, center, ")", "write", _] =>
+      let extra := "center " ++ job
+      jobs := (jobs.insert job).insert extra
+      out := out.push { line with words := ["stencil input", extra, center] }
+      out := out.push { line with words := ["stencil input", job, src] }
+      out := out.push line
     | [job, "=", "launch", _, "(", _, "neighbors", src, ")", "write", _] =>
       jobs := jobs.insert job
       out := out.push { line with words := ["stencil input", job, src] }
@@ -224,11 +241,16 @@ def bootLines (lines : List Line) : List Line := Id.run do
       if jobs.contains job then
         out := out.push { line with words := ["stencil return", job] }
         jobs := jobs.erase job
+        let extra := "center " ++ job
+        if jobs.contains extra then
+          out := out.push { line with words := ["stencil return", extra] }
+          jobs := jobs.erase extra
     | _ => for expanded in expand line do out := out.push expanded
   return out.toList
 
-/-- Parse pure workers first. Keep line numbers for the process verifier. -/
-def parse (text : String) : Except Diagnostic Source := do
+/-- Keep the actual return line for graph diagnostics, including when the
+    source has trailing comments or no final newline. -/
+def parseWithReturn (text : String) : Except Diagnostic Source := do
   let mut lines := tokenize text
   let mut system := Layout.flat
   if let first :: rest := lines then
@@ -250,7 +272,7 @@ def parse (text : String) : Except Diagnostic Source := do
     if head.words == ["define", "llo", "@boot", "(", ")", "{"] then
       unless (body.getLast?.map (·.words)) == some ["ret", "void"] do
         throw <| (diagnostic .syntaxError "expected 'ret void' before closing @boot").onLine line.number
-      boot := some (bootLines body.dropLast)
+      boot := some (bootLines body)
     else
       let (id, code) ← worker head body
       if workers.any (·.1 == id) then
@@ -262,5 +284,10 @@ def parse (text : String) : Except Diagnostic Source := do
     throw <| (diagnostic .syntaxError "missing definition of 'define llo @boot()'" ["@boot"]).onLine
       (text.splitOn "\n").length
   return ⟨system, workers, body⟩
+
+/-- The straight-line proof API treats the final return as shutdown. -/
+def parse (text : String) : Except Diagnostic Source := do
+  let src ← parseWithReturn text
+  return { src with boot := src.boot.dropLast }
 
 end LLVOS.Parser

@@ -121,7 +121,7 @@ def agreed (results : Results) (p : SSA.Phi) : Option Nat := do
 /-- Propagate rank dependence through ordinary SSA, including the
     implicit data dependency of a phi on its incoming edge. A phi of
     confirmed decisions needs a separate, checked coverage certificate. -/
-def splits (c : Code) (results : Results) : Except String (List Region) := do
+def rankDependence (c : Code) (results : Results) : Except String (Nat × List Region) := do
   let mut marked := 1 -- register zero is %rank
   let mut regions : List Region := []
   let mut localPhi := 0
@@ -147,18 +147,21 @@ def splits (c : Code) (results : Results) : Except String (List Region) := do
         let r ← region c.scalar i
         for j in r.join :: r.inside do localPhi := localPhi ||| (1 <<< j)
         regions := r :: regions
-    if marked == before && prior == localPhi then
-      for b in c.blocks, i in [:c.blocks.size] do
-        for a in b.actions do
-          if let .apply _ arg := a then
-            if bit marked arg then
-              throw s!"rank-dependent worker input in block {i} requires a field or an agreed value"
-      let outer := regions.filter fun r => !regions.any fun t => t.inside.contains r.root
-      for r in regions do
-        unless outer.any (fun p => p.root == r.root || p.inside.contains r.root) do
-          throw s!"cyclic rank-dependent control at block {r.root}"
-      return outer
+    if marked == before && prior == localPhi then return (marked, regions)
   throw "nonconvergent rank dependence"
+
+def splits (c : Code) (results : Results) : Except String (List Region) := do
+  let (marked, regions) ← rankDependence c results
+  for b in c.blocks, i in [:c.blocks.size] do
+    for a in b.actions do
+      if let .apply _ arg := a then
+        if bit marked arg then
+          throw s!"rank-dependent worker input in block {i} requires a field or an agreed value"
+  let outer := regions.filter fun r => !regions.any fun t => t.inside.contains r.root
+  for r in regions do
+    unless outer.any (fun p => p.root == r.root || p.inside.contains r.root) do
+      throw s!"cyclic rank-dependent control at block {r.root}"
+  return outer
 
 def regions (c : Code) : Except String (List Region) := do
   let results := decisionResults c
@@ -325,35 +328,63 @@ theorem projected {c r rank facts} {table : Ledger}
   rw [done, List.append_nil] at eq
   exact ⟨eq.symm, eq ▸ distinct⟩
 
+def located (src : SourceMap) (n : Nat) (site : Option SourceSite) (msg : String) : String :=
+  match site with
+  | some s =>
+    let file := if src.file.isEmpty then "" else src.file ++ ": "
+    s!"{file}line {s.line}: {msg} ({s.name})"
+  | none =>
+    msg ++ s!". To find the source line, run 'llvos --run-ref FILE {n}' with the same LLVOS_PLACEMENT."
+
+def checkReads (c : Code) (src : SourceMap) (i : Nat) {n : Nat}
+    (owner : Nat → Fin n) (rank : Option Nat) : Except String Unit := do
+  let mut k := 0
+  for a in c.blocks[i]!.actions do
+    let .read _ (some pid) := a | continue
+    let allowed := pid < c.layout.size n && match rank with
+      | some r => (owner pid).val == r
+      | none => n == 1
+    unless allowed do
+      let msg := match rank with
+        | some r => s!"rank {r} cannot read PID {pid} in block {i}"
+        | none => s!"PID {pid} requires a rank-local extraction"
+      let site := do
+        let b ← src.blocks[i]?
+        let reads ← src.extracts[i]?
+        let s ← reads[k]?
+        pure { s with name := s!"{b.name}, {s.name}" }
+      throw <| located src n site msg
+    k := k + 1
+
 /-- A rank holds exactly the suffix of its projected protocol. At a
     reconvergence the suffix must be the same regardless of the path. -/
 def checkRank (c : Code) (r : Region) (n rank : Nat) (owner : Nat → Fin n)
-    (facts : Facts) : Except String (PLift (Conforms c r rank facts)) := do
+    (facts : Facts) (src : SourceMap := {}) : Except String (PLift (Conforms c r rank facts)) := do
   let expected := projection c r rank
+  -- The virtual exit has no terminator. Locate it at the split instead.
+  let atBlock := fun i => located src n src.blocks[if i == c.blocks.size then r.root else i]?
   let mut states := (Array.replicate (c.blocks.size+1) (none : Option (List Turn))).set! r.root (some expected)
   for j in r.root :: r.inside do
     let some pending := states[j]! | continue
     let mut rest := pending
     if j != r.root then
-      for a in c.blocks[j]!.actions do
-        if let .read _ (some pid) := a then
-          unless pid < c.layout.size n && (owner pid).val == rank do
-            throw s!"rank {rank} cannot read PID {pid} in block {j}"
+      checkReads c src j owner (some rank)
       let performed := turns c.blocks[j]!
       let some future := consume pending performed |
-        throw s!"rank {rank}, block {j}: wrong execution or receive right, expected {repr pending}, got {repr performed}"
+        throw <| atBlock j s!"rank {rank}, block {j}: wrong execution or receive right, expected {repr pending}, got {repr performed}"
       rest := future
     for target in successors c facts j do
       if let some prev := states[target]! then
-        unless prev == rest do throw s!"rank {rank} has inconsistent receive rights on entry to block {target}"
+        unless prev == rest do
+          throw <| atBlock target s!"rank {rank} has inconsistent receive rights on entry to block {target}"
       states := states.set! target (some rest)
   if last : states[r.join]?.join = some [] then
     if start : states[r.root]?.join = some expected then
       if distinct : (expected.map Prod.fst).Nodup then
         if ok : (r.root :: r.inside).all (consistent c r facts states) then
           return ⟨projected start last distinct ok⟩
-    throw s!"rank {rank} has an invalid projection at block {r.root}"
-  else throw s!"rank {rank} has an unconsumed choice at join {r.join}"
+    throw <| atBlock r.root s!"rank {rank} has an invalid projection at block {r.root}"
+  else throw <| atBlock r.join s!"rank {rank} has an unconsumed choice at join {r.join}"
 
 def allChecked {α : Type} (P : α → Prop) (check : ∀ a, Except String (PLift (P a))) :
     (xs : List α) → Except String (PLift (∀ a ∈ xs, P a))
@@ -380,18 +411,16 @@ def bind (p : Checked) (n : Nat) : Except String (Bound p.code n) := do
   let rs ← regions c
   for choice in c.choices, id in [:c.choices.size] do
     unless choice.owner < n && (choice.targets n).all (· < n) do
-      throw s!"choice {id} names a rank outside MPI world of size {n}"
-  for b in c.blocks, i in [:c.blocks.size] do
+      throw <| located p.source n p.source.choices[id]? s!"choice {id} names a rank outside MPI world of size {n}"
+  for i in [:c.blocks.size] do
     if rs.any (·.inside.contains i) then continue
-    for a in b.actions do
-      if let .read _ (some pid) := a then
-        unless n == 1 && pid < c.layout.size n do throw s!"PID {pid} requires a rank-local extraction"
+    checkReads c p.source i owner none
   if h : rs = [] then return ⟨rs, by simp [h]⟩
   let valid := fun rank : Fin n => fun r => Conforms c r rank.val (rankFacts c n rank)
   let checked ← allChecked (fun rank => ∀ r ∈ rs, valid rank r)
     (fun rank =>
       let facts := rankFacts c n rank
-      allChecked (valid rank) (fun r => checkRank c r n rank.val owner facts) rs)
+      allChecked (valid rank) (fun r => checkRank c r n rank.val owner facts p.source) rs)
     (List.finRange n)
   return ⟨rs, fun r => checked.down r (List.mem_finRange r)⟩
 

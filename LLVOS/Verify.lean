@@ -382,8 +382,8 @@ def windowSpec (c : Context) (layout : Layout) (v : Slice) (access : String)
     | ["via", "rma"] => pure Route.rma
     | ["via", "shared"] => pure Route.shared
     | _ => throw <| diagnostic .windowMode "expected via local, shared, rma or messages"
-  if v.ty.isFloat && (right != .read || range.val.count != 1) then
-    throw <| diagnostic .typeMismatch "floating windows require a one-word read" []
+  if v.ty.isFloat && right != .read then
+    throw <| diagnostic .typeMismatch "floating windows require read access" []
       (some s!"Use 'borrow.window read %region from OFFSET count 1 on PID' and 'window.load {v.ty} %w'")
   let w : Window := ⟨range.val, user, right, route⟩
   w.checkMode.mapError (diagnostic .windowMode ·)
@@ -475,8 +475,9 @@ def memoryType (op ty : String) : Except Diagnostic Unit := do
       (some "Use i64 for this operation. Read a single floating word with 'window.load'")
 
 def memoryWorker (p : Parser.Source) (c : Context) (fn ty dst : String) (index : Bool)
-    (input : Option String := none) : Except Diagnostic (Nat × ScalarType) := do
+    (input : Option String := none) (center := false) : Except Diagnostic (Nat × ScalarType) := do
   let (k, w) ← findWorker p fn
+  unless w.center == center do throw <| diagnostic .typeMismatch s!"wrong number of launch arguments for {fn}"
   let arg ← Parser.scalarType ty
   let out ← c.view dst
   let expected := out.ty
@@ -511,7 +512,16 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
       (if element.isFloat then some element else none)
   | ["stencil input", job, src] => return .startRead job src
   | ["stencil return", job] => return .finishRead job
+  | [job, "=", "launch", fn, "(", ty, "neighbors", src, ",", other, center, ")", "write", dst] =>
+    let (k, arg) ← memoryWorker p c fn ty dst false (some src) true
+    let v ← c.view center
+    unless other == ty && v.ty == arg && v.total == (← c.view src).total do
+      throw <| diagnostic .typeMismatch "stencil inputs need the same type and length" [src, center]
+    return .stencil job dst k
   | [job, "=", "launch", fn, "(", ty, "neighbors", src, ")", "write", dst] =>
+    let v ← c.view src
+    unless v.ty.isFloat || 2 ≤ v.count do
+      throw <| diagnostic .invalidRange "neighbors requires at least two words" [src]
     return .stencil job dst (← memoryWorker p c fn ty dst false (some src)).1
   | [v, "=", "launch", fn, "(", ty, x, ")", "write", dst] =>
     let (k, argTy) ← memoryWorker p c fn ty dst (x == "%index")
@@ -536,7 +546,7 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
     let (id, w) ← c.window win .read
     let load := words[2]? == some "window.load"
     let actual := w.view.ty
-    unless (← Parser.scalarType ty) == actual && (load || actual == .i64) do
+    unless (← Parser.scalarType ty) == actual do
       throw <| diagnostic .typeMismatch s!"incompatible read of {actual} window {win}" [win]
         (some s!"Use 'window.load {actual} {win}' for a single word")
     if load && w.view.count != 1 then
@@ -556,6 +566,7 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
   | ["close", win] => return .close win
   | [v, "=", "spawn", fn, "(", ty, x, ")", "on", place] =>
     let (worker, w) ← findWorker p fn
+    if w.center then throw <| diagnostic .typeMismatch s!"{fn} needs a two-input stencil launch"
     let ty ← Parser.scalarType ty
     Parser.requireType w.input ty s!"argument of {fn}" [fn]
     let t ← target p.system place
@@ -610,6 +621,8 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
 /-- Reserved, unspellable key for the read half of a stencil. -/
 def inputKey (job : String) := "input " ++ job
 
+def visibleJob (job : String) := (job.dropPrefix "center ").toString
+
 /-- Apply precisely one checked source step, including erased operations. -/
 def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic (Context × Option Op)
   | .split a b src k => do
@@ -638,13 +651,13 @@ def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic 
     return (← c.define v (.view view), some (.memory (.alloc view)))
   | .startRead job src => do
     let v ← c.view src
-    unless v.first == 0 && v.count == v.total && (v.ty.isFloat || 2 ≤ v.count) do
-      throw <| diagnostic .invalidRange "neighbors requires a complete input of at least two words" [src]
+    unless v.first == 0 && v.count == v.total && 0 < v.count do
+      throw <| diagnostic .invalidRange "neighbors requires a complete nonempty input" [src]
     c.available ⟨v, .read⟩
-    c.fresh job
+    c.fresh (visibleJob job)
     unless (c.env.lookup (inputKey job)).isNone do
       throw <| diagnostic .duplicateName s!"duplicate job {job}" [job]
-    let c' := c.set (inputKey job) (.inputRead c.next v job)
+    let c' := c.set (inputKey job) (.inputRead c.next v (visibleJob job))
     return ({ c' with next := c.next + 1 }, some (.memory (.startRead c.next v)))
   | .stencil job dst k => do
     let some (.inputRead id input _) := c.env.lookup (inputKey job) |

@@ -51,10 +51,10 @@ class Memory {
 
     void allocate(Word id, bool shared, Word count);
     void launch(Word id, const Word *data, RangeWorker range, Word cost);
-    void stencil(Word id, const Word *data, Worker worker, RangeWorker range, Word cost, Word type);
+    void stencil(Word id, const Word *data, EdgeWorker worker, RangeWorker range, Word cost, Word type, bool paired);
     void await(Word id);
     void borrow(Word id, const Word *data);
-    Word transfer(Window &window, Word value);
+    Word transfer(Window &window, Word value, Word type = 0);
     void accumulate(Window &w);
     void close(Word id, bool commit);
     void release(Word id);
@@ -65,7 +65,7 @@ class Memory {
 public:
     explicit Memory(Runtime &runtime)
         : rt(runtime), world(runtime.world), trace(world.windowTrace), life(world.lifetimeTrace) {}
-    void execute(Word index, const Word *data, Word length, Worker worker, RangeWorker range);
+    void execute(Word index, const Word *data, Word length, EdgeWorker worker, RangeWorker range);
     bool empty() const { return arenas.empty() && windows.empty() && tasks.empty() && stencilReads.empty(); }
     size_t taskCount() const { return tasks.size(); }
     size_t windowCount() const { return windows.size(); }

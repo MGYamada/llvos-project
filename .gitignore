@@ -37,3 +37,6 @@ __pycache__/
 !tests/fixtures/abi7/rank-*.llvtrace
 !tests/fixtures/abi7/rank-*.llvproto
 !tests/fixtures/abi7/rank-*.llvlife
+!tests/fixtures/abi8-control/rank-*.llvtrace
+!tests/fixtures/abi8-control/rank-*.llvproto
+!tests/fixtures/abi8-control/rank-*.llvlife
