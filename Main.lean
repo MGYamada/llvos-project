@@ -2,7 +2,7 @@ import LLVOS
 
 open LLVOS System
 
-private def version := "LLVOS 0.1.1"
+private def version := "LLVOS 0.1.2"
 
 private def usage := version ++ "\n\n" ++
   "  llvos --version\n" ++

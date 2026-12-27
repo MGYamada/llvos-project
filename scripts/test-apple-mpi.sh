@@ -13,6 +13,8 @@ container system status
 mkdir -p "$cache" "$root/builds"
 mkdir -m 700 "$setup"
 lake build llvos
+# The host re-imports this mixed module during reference execution and replay.
+.lake/build/bin/llvos --check examples/llvm-worker.llo
 
 bash scripts/arm64-tools.sh fetch "$cache" native
 
@@ -38,7 +40,14 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-container run --rm --detach --name "$a" --cpus 5 --memory 7G --shm-size 384M \
+# Keep /tmp on the root disk. Apple container cp uses it for transfers
+# and cannot see files written to a guest-only tmpfs mount.
+builder=(--memory 7G)
+if [[ "${LLVOS_VM_TMPFS:-0}" == 1 ]]; then
+    builder=(--memory 12G --tmpfs /opt)
+fi
+echo "Builder ${builder[*]}"
+container run --rm --detach --name "$a" --cpus 5 "${builder[@]}" --shm-size 384M \
     --mount "type=bind,source=$cache,target=/archives,readonly" \
     --progress none "$image" sleep infinity
 started="$a"
@@ -49,7 +58,8 @@ container cp "$setup/project.tar.gz" "$a:/tmp/project.tar.gz"
 container exec "$a" mkdir -p /opt/llvos/build/deps
 mpich="mpich-5.0.3.tar.gz"
 if [[ -f "build/deps/$mpich" ]]; then
-    container cp "build/deps/$mpich" "$a:/opt/llvos/build/deps/$mpich"
+    container cp "build/deps/$mpich" "$a:/tmp/$mpich"
+    container exec "$a" mv "/tmp/$mpich" "/opt/llvos/build/deps/$mpich"
 fi
 
 # Hydra forwards stdin to rank zero. Read the entire script before invoking

@@ -27,10 +27,13 @@ __pycache__/
 # macOS
 .DS_Store
 
-# Frozen public-example capture for backwards-compatible replay.
+# Frozen public examples for backwards-compatible replay.
 !tests/fixtures/v0.1.0/rank-*.llvtrace
 !tests/fixtures/v0.1.0/rank-*.llvproto
 !tests/fixtures/v0.1.0/rank-*.llvlife
+!tests/fixtures/v0.1.1/rank-*.llvtrace
+!tests/fixtures/v0.1.1/rank-*.llvproto
+!tests/fixtures/v0.1.1/rank-*.llvlife
 !tests/fixtures/abi7/rank-*.llvtrace
 !tests/fixtures/abi7/rank-*.llvproto
 !tests/fixtures/abi7/rank-*.llvlife

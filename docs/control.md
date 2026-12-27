@@ -315,6 +315,7 @@ for a failed preparation vote.
 The numeric image and native adapter use ABI 8. The trace envelope remains
 version 1. Relink distributed programs for this ABI. Earlier image
 versions are accepted only for offline replay of the instructions they
-could encode. The [ABI 7 capture](../tests/fixtures/abi7/) and the
-[older example](../tests/fixtures/v0.1.0/) exercise that boundary.
+could encode. The [ABI 7 capture](../tests/fixtures/abi7/),
+[v0.1.1 floating example](../tests/fixtures/v0.1.1/) and
+[v0.1.0 integer example](../tests/fixtures/v0.1.0/) exercise that boundary.
 See [diagnostics](diagnostics.md#llvm-and-control-flow) for failure stages.

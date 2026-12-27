@@ -35,15 +35,35 @@ class QualificationTests(unittest.TestCase):
     def test_vm_schedule(self):
         original = Campaign.schedule(1)
         previous = Campaign.schedule(2)
+        floating = Campaign.schedule(3)
         current = Campaign.schedule(SUITE)
-        self.assertEqual((len(original), len(previous), len(current)), (62, 73, 77))
+        self.assertEqual((len(original), len(previous), len(floating), len(current)), (62, 73, 77, 82))
         self.assertEqual(previous[:62], original)
-        self.assertEqual(current[:73], previous)
+        self.assertEqual(floating[:73], previous)
+        self.assertEqual(current[:77], floating)
         self.assertEqual([(name, slots, probe, opts.get("policy"))
-                          for _, name, slots, probe, opts in current[73:]], [
+                          for _, name, slots, probe, opts in floating[73:]], [
             ("floating", (1, 1), None, None), ("fp-pairs", (1, 1), "fp", None),
             ("floating", (2, 1), None, None), ("fp-pairs", (2, 1), "fp", "parity"),
         ])
+        self.assertEqual([(name, slots, probe, opts.get("policy"))
+                          for _, name, slots, probe, opts in current[77:]], [
+            ("decision", (2, 2), None, "decision"), ("subgroup", (2, 2), None, None),
+            ("feedback", (1, 1), None, None), ("jacobi-f64", (1, 1), None, None),
+            ("llvm-worker", (2, 1), None, None),
+        ])
+
+    def test_cross_host_decisions(self):
+        for name, crossings, syncs in (("decision", 6, 12), ("subgroup", 1, 2)):
+            counts = Counter({"flow-receive": crossings, "flow-confirm": crossings,
+                              "flow-sync": syncs})
+            Campaign.coverage(name, (2, 2), counts)
+            for event in counts:
+                for delta in (-1, 1):
+                    altered = counts.copy()
+                    altered[event] += delta
+                    with self.assertRaises(AssertionError):
+                        Campaign.coverage(name, (2, 2), altered)
 
     def test_suites(self):
         suite = ET.Element("testsuite")

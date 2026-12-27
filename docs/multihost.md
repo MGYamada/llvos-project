@@ -16,11 +16,21 @@ below also works during development.
 
 The opt-in [driver](../scripts/test-apple-mpi.sh) uses the Apple `container`
 CLI on an Apple Silicon Mac. The tested configuration used version 1.6.1,
-Lean 4.36.0, Python 3.9 or later and two Debian trixie ARM64 guests. Allow
+Lean 4.36.0, Python 3.9 or later and two Debian trixie ARM64 guests.
+For suite 4, install LLVM 23.1.7 on the Mac as well. The host imports
+the mixed LLVM worker for reference execution and offline replay. The
+driver checks that example before building the guests. Allow
 eight virtual CPUs, 10 GiB of guest memory and about 20 GiB of free disk.
 The first build needs network access. The script checks the Lean and LLVM
 archive hashes, pins the Debian image index, and uses the project's
 [MPICH bootstrap](../scripts/build-mpich.sh).
+
+On a Mac with spare memory and limited disk space, set
+`LLVOS_VM_TMPFS=1` before running the driver or `bash scripts/ci.sh vm`.
+This allocates 12 GiB to the builder and 3 GiB to the worker. The builder
+unpacks the toolchains and builds under a memory-backed `/opt`. The
+container service, guest transfers, download cache and private evidence
+still need disk space. Both modes use the same builds and checks.
 
 Start the container service if needed. The following setup uses a dedicated
 data directory. Leave an existing service's settings unchanged.
@@ -36,8 +46,8 @@ idle service with `container system stop`. The driver keeps the Linux build
 and CTest logs under `build/multihost/builds/qualification/`. The capture
 directory contains the input programs, rank files, PMPI records and
 `report.json`. It includes host identifiers, process data and memory words.
-Keep it private. A previously collected run can be checked without a VM,
-an MPI installation or an LLVM installation.
+Keep it private. Offline replay works without a VM or an MPI installation.
+Suites 1 through 3 also work without an LLVM installation.
 
 ```sh
 lake build llvos
@@ -158,7 +168,20 @@ MPI failures do not produce a certified rejection.
 
 ## Candidate campaign
 
-[Suite 3](../tests/multihost.py) runs 77 jobs. Four of them exercise
+[Suite 4](../tests/multihost.py) retains the 77 jobs of suite 3 and adds
+five runs across two kernels. Ranks are assigned to the first guest
+before the second. The runner compares output per PID, replays the four
+trace families and checks the following results.
+
+| Program | Ranks | Expected result |
+| --- | --- | --- |
+| [Decision](../examples/decision.llo) | 2+2 | Placement `3,0,2,3,0` assigns PID 0 to rank 3 and no PID to rank 1. Sums 5, 10 and 20 give decisions 1, 1 and 0. Six receipts and six confirmations cross hosts. All four ranks synchronize three times. |
+| [Subgroup](../examples/subgroup.llo) | 2+2 | Only ranks 3 and 0 synchronize. One receipt and its confirmation cross hosts. |
+| [Feedback](../examples/feedback.llo) | 1+1 | Replicated sums 4 and 6 drive a loop back edge and an early exit. The bulk write yields 212. |
+| [Floating stencil](../examples/jacobi-f64.llo) | 1+1 | The left neighbor of word 7 lives on the other guest. The result is binary64 8.5. |
+| [LLVM worker](../examples/llvm-worker.llo) | 2+1 | The imported worker computes 0, 1 and 3 for the three PIDs and 20 for the bulk sum. One Window message crosses hosts. |
+
+Suite 3 runs 77 jobs. Four of them exercise
 floating-point traffic across two Linux kernels. The
 [mixed-precision dot product](../examples/floating.llo) must print the
 same bits for 40 and 34 at 1+1 and 2+1 ranks. A 31-PID
@@ -191,7 +214,7 @@ one byte below it. All ranks must finalize in both cases.
 The report records each launch policy. Offline checking reconstructs the
 policy from the suite and requires it to match the report. For an individual
 replay, supply the same [launch policy](llo.md#launch-policy) to the CLI.
-Suites 1 and 2 remain available for offline replay. The
+Suites 1, 2 and 3 remain available for offline replay. The
 [qualification record](https://github.com/MGYamada/llvos-project/issues/5)
 identifies the tested v0.1.0 commit.
 
