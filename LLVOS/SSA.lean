@@ -133,10 +133,14 @@ def Expr.eval (regs : Array UInt64) : Expr → UInt64
 
 /-- All operands use the pre-edge register file, including on self edges. -/
 def enter (phis : Array Phi) (pred : Nat) (regs : Array UInt64) : Except String (Array UInt64) := do
-  let mut result := regs
+  -- Snapshot just the incoming values. The writes can then reuse the
+  -- register array even on a back edge with simultaneous assignments.
+  let mut inputs := #[]
   for p in phis do
     let some (_, v) := p.inputs.find? (·.1 == pred) | throw "missing phi input"
-    result := result.set! p.dst (v.read regs)
+    inputs := inputs.push (p.dst, v.read regs)
+  let mut result := regs
+  for (dst, x) in inputs do result := result.set! dst x
   return result
 
 def Exit.next (regs : Array UInt64) : Exit → Option Nat
@@ -166,14 +170,19 @@ def step (g : Graph) (s : State) : Except String (Sum UInt64 State) := do
   let .ret (some v) := b.exit | throw "worker needs a value"
   return .inl (v.read regs)
 
+/-- Consume each state exactly once. A for-loop with an early return retains
+    the old state during step, forcing a full register copy on each write. -/
+def run.go (g : Graph) (s : State) : Nat → Except String UInt64
+  | 0 => .error "worker reference execution exhausted its instruction limit"
+  | fuel + 1 =>
+    match step g s with
+    | .error msg => .error msg
+    | .ok (.inl x) => .ok x
+    | .ok (.inr next) => run.go g next fuel
+
 /-- A reference run is bounded independently of verification. Native code
     retains the LLVM loop and does not impose this interpreter limit. -/
-def run (g : Graph) (arg : UInt64) (fuel : Nat := 1000000) : Except String UInt64 := do
-  let mut s : State := { regs := (Array.replicate (registers g 1) (0 : UInt64)).set! 0 arg }
-  for _ in [:fuel] do
-    match ← step g s with
-    | .inl x => return x
-    | .inr next => s := next
-  throw "worker reference execution exhausted its instruction limit"
+def run (g : Graph) (arg : UInt64) (fuel : Nat := 1000000) : Except String UInt64 :=
+  run.go g { regs := (Array.replicate (registers g 1) (0 : UInt64)).set! 0 arg } fuel
 
 end LLVOS.SSA

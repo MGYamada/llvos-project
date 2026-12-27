@@ -38,6 +38,41 @@ def old_adapter(c, config):
     check(not out and "inconsistent global program" in log, log)
 
 
+def worker_limit(c):
+    # One entry jump, (width + 3) steps per iteration and one return.
+    # Vary the register count at exactly the same default fuel boundary.
+    path = c.root / "wide.llo"
+    for width, iterations in [(124, 7874), (7871, 127)]:
+        chain = ["  %a0 = xor i64 %i, %x"]
+        chain.extend(f"  %a{k} = add i64 %a{k-1}, {k}" for k in range(1, width))
+        body = "\n".join(chain)
+        source = f"""define i64 @wide(i64 %x) {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+{body}
+  %j = add i64 %i, 1
+  %c = icmp ult i64 %j, {iterations}
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %a{width-1}
+}}
+define llo @boot() {{
+  %t = spawn @wide(i64 %pid) on 0
+  wait %t
+  ret void
+}}
+"""
+        path.write_text(source)
+        out, _ = run([c.compiler, "--run-ref", path, 1], env=c.env)
+        expected = width * (width - 1) // 2 + iterations - 1
+        check(rows(out) == {(0, 0): [(0, expected)]}, out)
+        path.write_text(source.replace("entry:", "entry:\n  %extra = add i64 %x, 0"))
+        _, err = run([c.compiler, "--run-ref", path, 1], env=c.env, success=False)
+        check("worker reference execution exhausted its instruction limit" in err, err)
+
+
 def dialects(c):
     text = """source_filename = "first
 define llo @boot() {
@@ -199,6 +234,7 @@ def main(launcher, config, assembler):
         root = Path(d)
         c = Campaign(root, launcher, config)
         old_adapter(c, config)
+        worker_limit(c)
         source = (ROOT / "examples/llvm-worker.llo").read_text()
         pure = root / "standalone.ll"
         pure.write_text(source.split("define llo ")[0])
