@@ -1,5 +1,5 @@
 name = "llvos"
-version = "0.1.2"
+version = "0.1.3"
 defaultTargets = ["FinSystem", "CoTangent", "LLVOS", "llvos"]
 testDriver = "tests"
 
