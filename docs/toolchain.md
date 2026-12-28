@@ -84,8 +84,26 @@ Use `-` for streams, including a binary pipeline. Named pipes and
 interactive terminals follow the stock tool path in automatic mode.
 
 ```sh
-llvos-as examples/llvm-worker.llo -o - | llvos-opt -O2 - -o - | mpiexec -n 3 llvos-lli --llvos-broadcast -
+llvos-as examples/llvm-worker.llo -o - | llvos-opt -O2 -o - | mpiexec -n 3 llvos-lli --llvos-broadcast -
 ```
+
+## Choosing optimizer passes
+
+For `llvos-opt`, a file, an explicit `-` and an omitted input name use
+the same checks on distributed source, bitcode and disassembled IR.
+In a pipeline you can write either `llvos-opt -O2 - -o -` or
+`llvos-opt -O2 -o -`. The compatibility alias `opt` uses the same rules.
+
+| Option | Effect on a distributed program |
+| --- | --- |
+| `-O2` or `-passes='default<O2>'` | Request O2 on each rank's compute functions at JIT time. |
+| `-passes=verify` | Check the stored program and the LLVM module while keeping the existing JIT policy. |
+| Other levels or pipelines, such as `-O3` or `-passes=instcombine` | Report the unsupported request and exit 1 before writing output. |
+
+The `-p` spelling and a separate pipeline argument also work, for example
+`-p verify`. `llvos-opt --print-passes` prints LLVM's ordinary pass list
+on stdout and describes the distributed choices on stderr. The alias
+`opt --print-passes` preserves LLVM's output on both streams.
 
 ## Running on multiple ranks
 

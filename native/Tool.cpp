@@ -2,16 +2,28 @@
 #include "Command.hpp"
 #include "Detection.hpp"
 #include "ToolInput.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <unistd.h>
 
 using namespace llvos::cli;
 
 namespace {
+// Only consult this table for implicit stdin. LLVM still parses the original
+// arguments and produces its own diagnostics for an unknown option.
+bool unknownOptFlag(std::string_view arg) {
+    static constexpr std::string_view flags[] = {
+#include "llvos_opt_flags.inc"
+    };
+    return !std::binary_search(std::begin(flags), std::end(flags), arg.substr(0, arg.find('=')));
+}
+
 // Rewind a consumed pipe (including arbitrary binary input) or supply LLVM
 // with the generated IR. No filename is exposed to LLVM or left on disk.
 void supply(const std::string &bytes) {
@@ -49,6 +61,9 @@ int main(int argc, char **argv) {
         if (tool != "llvm-as" && tool != "opt" && tool != "lli")
             throw std::runtime_error("unknown tool");
         const auto opts = options(args, tool);
+        if (tool == "opt" && !opts.input &&
+            std::any_of(opts.unsupported.begin(), opts.unsupported.end(), unknownOptFlag))
+            stock(std::move(args), tool);
         file = opts.input ? args[opts.input] : "-";
         std::string bytes;
         try {
@@ -74,7 +89,7 @@ int main(int argc, char **argv) {
             if (file == "-") supply(bytes);
             stock(std::move(args), tool);
         }
-        requireSupported(opts);
+        requireSupported(opts, tool);
         if (tool == "lli") {
             supply(bytes);
             launch(opts, file);

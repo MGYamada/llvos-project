@@ -75,6 +75,35 @@ def main(tools, stock):
                 check(result == default and result, "implicit llvm-as output changed")
             dest.unlink()
         compare("llvm-as", src.name, "-o", "host.bc")
+        host = (root / "host.bc").read_bytes()
+        for flags in (["-O3"], ["-passes=instcombine"], ["--passes", "instcombine"],
+                      ["-p", "instcombine"], ["-strip-debug"]):
+            compare("opt", *flags, "host.bc", "-o", "-")
+            compare("opt", *flags, "-", "-o", "-", data=host)
+            compare("opt", *flags, "-o", "-", data=host)
+        # Keep the writer open so reading even a byte would block the query.
+        reader, writer = os.pipe()
+        try:
+            for directory, tool in [(tools, "llvos-opt"), (compat, "opt")]:
+                for flag in ("--help", "--version", "--print-passes", "--print-passes=1"):
+                    p = subprocess.run([directory / tool, flag], stdin=reader,
+                                       capture_output=True, timeout=10)
+                    check(p.returncode == 0 and p.stdout, (tool, flag, p.stderr))
+                    if flag == "--print-passes":
+                        expected = invoke(stock, ["opt", flag], b"")
+                        check(p.stdout == expected[1], tool)
+                        if tool == "opt":
+                            check(p.stderr == expected[2], p.stderr)
+                        else:
+                            check(b"distributed" in p.stderr and b"-O2" in p.stderr and
+                                  b"-passes=verify" in p.stderr, p.stderr)
+                for flags in (["-o"], ["-passes"], ["-O4"], ["-O3", "--no-such-option"]):
+                    p = subprocess.run([directory / tool, *flags], stdin=reader,
+                                       capture_output=True, timeout=10)
+                    check(p.returncode == 1 and not p.stdout and p.stderr, (tool, flags, p))
+        finally:
+            os.close(reader)
+            os.close(writer)
         compare("lli", "--jit-kind=orc", "host.bc")
         compare("lli", "host.bc", "--version", success=False)
         compare("lli", "host.bc", "-x", "--llvos-broadcast", success=False)

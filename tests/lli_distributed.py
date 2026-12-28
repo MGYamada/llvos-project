@@ -122,6 +122,9 @@ def main(tools, stock, mpi):
             check(result.returncode == 0 and not result.stderr and
                   rows(result.stdout.decode()) == rows(ref), result)
         compare(src, 3, [lli, "--llvos-per-rank", bc])
+        piped = root / "stdin-o2.bc"
+        subprocess.run([opt, "-O2", "-o", piped], input=bc.read_bytes(), check=True, timeout=20)
+        compare(src, 3, [lli, "--llvos-per-rank", piped], True)
         compare(src, 2, [lli, "--llvos-broadcast", bc],
                 settings={"LLVOS_MPI_START_TIMEOUT_SECONDS": "unused"})
         compare(src, 3, [compat / "lli", src])

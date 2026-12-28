@@ -19,6 +19,13 @@ namespace {
 bool information(const Args &args, const std::string &command, const std::string &tool) {
     if (args.size() != 2 || command == tool) return false;
     const auto &arg = args[1];
+    if (tool == "opt" && (arg == "--print-passes" || arg == "-print-passes")) {
+        // Keep LLVM's list on stdout so callers can still parse it.
+        std::fputs("llvos-opt: The LLVM pass list applies to ordinary IR. For distributed programs, "
+                   "use -O2 or -passes='default<O2>' for rank-local JIT optimization, "
+                   "or -passes=verify to check the program.\n", stderr);
+        return false;
+    }
     const bool version = arg == "--version" || arg == "-version";
     if (!version && arg != "--help" && arg != "-help" && arg != "-h") return false;
     std::printf("LLVOS %s (%s, LLVM %s)\n", LLVOS_VERSION, command.c_str(), LLVOS_LLVM_VERSION);
@@ -31,7 +38,10 @@ bool information(const Args &args, const std::string &command, const std::string
                   "Disassemble bitcode to standard LLVM IR, preserving a stored LLVOS program.");
     else if (tool == "opt")
         std::puts("Usage: llvos-opt [-O2] [-S] [FILE] [-o OUTPUT]\n"
-                  "Optimize LLVM IR. For distributed programs, -O2 also selects rank-local JIT optimization.");
+                  "Read FILE, or stdin if FILE is omitted or '-'.\n"
+                  "For distributed programs, -O2 or -passes='default<O2>' selects rank-local JIT optimization.\n"
+                  "Use -passes=verify to check the program without changing its JIT policy.\n"
+                  "The --print-passes list applies to ordinary LLVM IR.");
     else
         std::puts("Usage: llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE\n"
                   "Run LLVM IR or a distributed program. Use mpiexec for multiple ranks.\n"

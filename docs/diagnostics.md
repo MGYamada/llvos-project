@@ -113,6 +113,7 @@ reports line 10 and suggests `close %second`.
 | Missing native bitcode reader | Run the [native build](../README.md#build-the-native-compiler-and-runtime). Keep `bin/llvos-tool` alongside the configured build's `llvos.link` directory. |
 | Invalid LLVOS bitcode, unsupported version, missing `@llvm.used`, bad policy or noncanonical image | Reassemble the original source with `llvos-as`. Verify with `llvos --check`. Stock LLVM can validate the outer module without checking its program. |
 | Multiple distributed programs | Supply one whole module containing the boot entry and its workers. |
+| Unsupported optimizer option for a distributed program | Use `llvos-opt -O2` for rank-local JIT optimization or `llvos-opt -passes=verify -disable-output` to validate the input. The [pass list](toolchain.md#choosing-optimizer-passes) covers ordinary LLVM IR. |
 | Missing file or failed lookup on only one host | Use `llvos-lli --llvos-broadcast FILE` if rank zero has the input. Use `llvos-lli --llvos-per-rank FILE` to check the local copy on every rank after MPI initialization. |
 | MPI startup timed out in automatic mode | Check other ranks for a failed lookup or ordinary LLVM input. Use the same explicit input mode on every rank. For slow startup, increase `LLVOS_MPI_START_TIMEOUT_SECONDS` from its default of 5. |
 | Expected distributed bitcode or `define llo @boot()` | For ordinary LLVM, drop the LLVOS-specific flag. Use `llvos-lli` for distributed input. If using an alias, check `command -v lli`. |
