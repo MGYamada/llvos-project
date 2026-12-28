@@ -175,7 +175,7 @@ a trusted **private** mirror on `main`. Use a dedicated `llvos-vm` runner and
 restrict access to the `vm-qualification` environment. Keep self-hosted
 runners off the public repository, following
 [GitHub's runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
-For the distributed toolchain, require successful single-host jobs and a
+For [v0.1.3](v0.1.3-release-notes.md#upgrade-and-verification), require successful single-host jobs and a
 fresh [87-job suite 5 campaign](multihost.md#distributed-input-delivery)
 on the same revision. [v0.1.2](v0.1.2-release-notes.md#upgrade-and-verification)
 used the [82-job suite 4 campaign](multihost.md#candidate-campaign).
