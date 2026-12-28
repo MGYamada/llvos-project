@@ -85,6 +85,7 @@ def workers(c, assembler):
     # More than 32 instructions take the worker-pool path.
     chain = ["fadd f64 %x, 1.0"] + [f"fadd f64 %v{i}, 1.0" for i in range(32)]
     case("f64", "0.5", "4040c00000000000", *chain)
+    case("f64", "f0xfff0000000001234", "7ff8000000000000", *chain)
     image = c.build("workers", "\n".join([*defs, *boot, "ret void", "}", ""]))
     out, _, _ = c.launch(image, 2)
     check(rows(out) == {(0, 0): expected}, (out, expected))
@@ -93,6 +94,10 @@ def workers(c, assembler):
     ll.write_text(ir)
     run([assembler, ll, "-o", c.root / "workers.bc"])
     check(not re.search(r"\b(fast|reassoc|contract|nnan|ninf|nsz|arcp|afn)\b|llvm\.fm(a|uladd)", ir), ir)
+    workers = re.findall(r"define internal i64 @worker\d+\(.*?\n\}", ir, re.S)
+    check(workers and all(body.count("fcmp uno") <= 1 for body in workers), ir)
+    check(any(body.count("fadd double") == 33 and body.count("fcmp uno") == 1
+              for body in workers), ir)
     for op in ("fadd", "fsub", "fmul", "fdiv", "uitofp", "fpext", "fptrunc"):
         check(f" {op} " in ir, f"missing {op} in worker IR")
 

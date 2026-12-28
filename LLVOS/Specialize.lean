@@ -27,15 +27,17 @@ private def operand (ty : ScalarType) : Operand → String
   | .reg i => s!"%v{i}"
   | .lit x => ty.format x
 
-/-- LLVM permits several NaN payloads. Canonicalize the result of each
-    floating operation, without touching mere moves or ABI bitcasts. -/
-private def fpResult (i : Nat) (ty : ScalarType) (rhs : String) : String :=
+/-- Straight-line workers cannot observe the payload of intermediate NaNs.
+    Normalize only arithmetic that supplies the returned register. The
+    neighbor sum is a separate boundary since the worker can copy it. -/
+private def fpResult (i : Nat) (ty : ScalarType) (rhs : String) (normalize := true) : String :=
+  if !normalize then s!"  %v{i} = {rhs}\n" else
   let t := scalar ty
   let nan := if ty == .f32 then "f0x7fc00000" else "f0x7ff8000000000000"
   s!"  %raw{i} = {rhs}\n  %nan{i} = fcmp uno {t} %raw{i}, %raw{i}\n" ++
   s!"  %v{i} = select i1 %nan{i}, {t} {nan}, {t} %raw{i}\n"
 
-private def instruction (i : Nat) : Calculation → String
+private def instruction (i : Nat) (returned : Bool) : Calculation → String
   | .binary op a b =>
     let rhs := s!"{op.mnemonic} i64 {operand .i64 a}, {operand .i64 b}"
     match op with
@@ -45,13 +47,13 @@ private def instruction (i : Nat) : Calculation → String
   | .olt ty a b =>
     s!"  %cmp{i} = fcmp olt {scalar ty} {operand ty a}, {operand ty b}\n  %v{i} = zext i1 %cmp{i} to i64\n"
   | .fp op ty a b =>
-    fpResult i ty s!"{op.mnemonic} {scalar ty} {operand ty a}, {operand ty b}"
+    fpResult i ty s!"{op.mnemonic} {scalar ty} {operand ty a}, {operand ty b}" returned
   | .cast src dst a =>
     if src == .i64 then
       s!"  %v{i} = uitofp i64 {operand src a} to {scalar dst}\n"
     else
       let op := if src == .f32 then "fpext" else "fptrunc"
-      fpResult i dst s!"{op} {scalar src} {operand src a} to {scalar dst}"
+      fpResult i dst s!"{op} {scalar src} {operand src a} to {scalar dst}" returned
 
 /-- Each argument and the result occupy one word. Arithmetic runs at its
     declared precision. No fast-math, reassociation or contraction flags. -/
@@ -71,7 +73,7 @@ private def kernel (id : Nat) (w : Worker) : String := Id.run do
       | .f64 => "  %v1 = bitcast i64 %second to double\n"
   let first := 1 + w.center.toNat
   for step in w.body, i in [first:w.body.size+first] do
-    text := text ++ instruction i step
+    text := text ++ instruction i (w.result == .reg i) step
   let result := operand w.output w.result
   let exit := match w.output with
     | .i64 => s!"  ret i64 {result}\n"
