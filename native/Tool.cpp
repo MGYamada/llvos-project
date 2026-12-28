@@ -2,9 +2,11 @@
 #include "Command.hpp"
 #include "Detection.hpp"
 #include "ToolInput.hpp"
+#include <llvm/Support/Program.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <unistd.h>
@@ -12,6 +14,25 @@
 using namespace llvos::cli;
 
 namespace {
+// LLVM parses option names and values before --print-passes exits. Check
+// only the unrecognized flags, with no input, output path or diagnostics.
+// On rejection the real invocation reports the error with the original argv.
+bool optRejects(const Args &flags) {
+    const auto opt = stockPath("opt").string();
+    std::vector<llvm::StringRef> probe{opt, "--print-passes"};
+    for (llvm::StringRef flag : flags) {
+        // Plugins may register their own options. Never load them twice.
+        const auto name = flag.split('=').first;
+        if (name == "-load" || name == "-load-pass-plugin" || name == "-x86-lvi-load-opt-plugin")
+            return false;
+        probe.push_back(flag);
+    }
+    const std::optional<llvm::StringRef> discard = llvm::StringRef();
+    const int status = llvm::sys::ExecuteAndWait(opt, probe, std::nullopt, {discard, discard, discard});
+    if (status < 0) throw std::runtime_error("cannot check arguments with " + opt);
+    return status != 0;
+}
+
 // Rewind a consumed pipe (including arbitrary binary input) or supply LLVM
 // with the generated IR. No filename is exposed to LLVM or left on disk.
 void supply(const std::string &bytes) {
@@ -50,6 +71,8 @@ int main(int argc, char **argv) {
             throw std::runtime_error("unknown tool");
         const auto opts = options(args, tool);
         file = opts.input ? args[opts.input] : "-";
+        if (tool == "opt" && file == "-" && !opts.unsupported.empty() && optRejects(opts.unsupported))
+            stock(std::move(args), tool);
         std::string bytes;
         try {
             bytes = llvos::readInput(file);
@@ -74,7 +97,7 @@ int main(int argc, char **argv) {
             if (file == "-") supply(bytes);
             stock(std::move(args), tool);
         }
-        requireSupported(opts);
+        requireSupported(opts, tool);
         if (tool == "lli") {
             supply(bytes);
             launch(opts, file);

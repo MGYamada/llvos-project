@@ -31,6 +31,38 @@ def main(tools, stock):
             check(("control" if kind == "C" else "program") in decoded, kind)
             return policy, body
 
+        def check_opt_inputs(inputs, program):
+            target = root / "opt-input.bc"
+            for path in inputs:
+                data = path.read_bytes()
+                for args, stdin in [([path], b""), (["-"], data), ([], data)]:
+                    # Unsupported flags must fail before touching the output,
+                    # even if stock opt could optimize the container itself.
+                    for flags in (["-O3"], ["-passes=instcombine"], ["--passes", "instcombine"],
+                                  ["-p", "instcombine"], ["-strip-debug"], ["-time-passes=false"],
+                                  ["-unroll-count=3"], ["-mtriple", "aarch64-unknown-linux-gnu"]):
+                        p = subprocess.run([opt, *flags, *args, "-o", "-"], input=stdin,
+                                           capture_output=True, timeout=20)
+                        check(p.returncode == 1 and not p.stdout and
+                              flags[-1].encode() in p.stderr and b"-O2" in p.stderr and
+                              b"distributed" in p.stderr, (path, flags, args, p.returncode, p.stderr))
+                    for flags, policy in [(["-O2"], "2"), (["-passes=default<O2>"], "2"),
+                                          (["-p", "default<O2>"], "2"),
+                                          (["-passes=verify"], "0"), (["-passes", "verify"], "0")]:
+                        subprocess.run([opt, *flags, *args, "-o", target], input=stdin,
+                                       check=True, timeout=20)
+                        check(image(target) == (policy, program), (path, flags, args))
+            data = inputs[1].read_bytes()
+            for tool in (opt, compat / "opt"):
+                for existing in (False, True):
+                    target = root / f"rejected-{existing}.bc"
+                    if existing:
+                        target.write_bytes(b"keep")
+                    p = subprocess.run([tool, "-O3", "-o", target], input=data,
+                                       capture_output=True, timeout=20)
+                    check(p.returncode == 1 and not p.stdout and b"-O3" in p.stderr, p.stderr)
+                    check((target.read_bytes() == b"keep") if existing else not target.exists(), target)
+
         for name in ("control", "llvm-worker"):
             src = ROOT / f"examples/{name}.llo"
             path = root / "mixed input.ll"
@@ -100,6 +132,9 @@ def main(tools, stock):
             check(image(temp) == ("2", program), "LLVOS reassembly changed the JIT policy")
 
         original, _ = run([stock / "llvm-dis", bc, "-o", "-"])
+        recovered = root / "recovered.ll"
+        recovered.write_text(original)
+        check_opt_inputs([path, bc, recovered], program)
         kept = root / "retained.ll"
         kept.write_text(original.replace("[1 x ptr] [ptr @__llvos_program]",
                                          "[2 x ptr] [ptr @__llvos_program, ptr @keep]") +

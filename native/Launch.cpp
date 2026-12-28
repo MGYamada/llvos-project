@@ -143,7 +143,7 @@ static bool exchangeImage(const World &world, Program &program, bool broadcast, 
             same = false;
         offset += length;
     }
-    return unanimous(same);
+    return same;
 }
 
 // A boot identifier distinguishes kernels even when ranks have different
@@ -222,19 +222,29 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner, cons
             else initializeEmbedded();
         }
     } catch (const std::exception &e) {
-        program.image = std::string("error: ") + e.what();
+        program.image = "error: ";
+        if (input.file) program.image += std::string(input.file) + ": ";
+        program.image += e.what();
     }
     const auto &image = program.image;
     auto agree = [&](bool distributing) {
-        if (!exchangeImage(world, program, distributing, windows, protocol, lifetime, hosts)) {
+        const bool same = exchangeImage(world, program, distributing, windows, protocol, lifetime, hosts);
+        if (!unanimous(same)) {
             if (image.compare(0, 7, "error: ") == 0)
                 std::fprintf(stderr, "LLVOS rank %d input %s\n", world.rank, image.c_str());
-            if (world.rank == 0)
+            else if (!same && input.file)
+                std::fprintf(stderr, "LLVOS rank %d: %s: input or launch settings differ from rank 0\n",
+                             world.rank, input.file);
+            if (world.rank == 0) {
                 std::fprintf(stderr, "LLVOS inconsistent global program, launch options, adapter ABI or trace mode across ranks\n");
+                if (input.file && !input.broadcast)
+                    std::fprintf(stderr, "Check each local copy or use --llvos-broadcast if rank 0 has the input.\n");
+            }
             return false;
         }
         if (image.compare(0, 7, "error: ") != 0) return true;
-        if (!world.rank) std::fprintf(stderr, "LLVOS launch %s\n", image.c_str());
+        if (!world.rank)
+            std::fprintf(stderr, "LLVOS %s %s\n", input.file ? "rank 0 input" : "launch", image.c_str());
         return false;
     };
     const auto distribution = Clock::now();

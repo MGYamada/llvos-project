@@ -11,6 +11,67 @@ import tempfile
 from native import ROOT, check, rows, run
 
 
+def automatic_startup(mpi, lli, alias, env, root, source, bc):
+    # The rank with a missing file runs stock lli. Only the peer that found
+    # a distributed program can bound its wait for MPI startup.
+    missing = root / "no such file.bc"
+    unmarked = root / "no-extension"
+    unmarked.write_bytes(bc.read_bytes())
+    host = root / "ordinary.ll"
+    host.write_text("define i32 @main() { ret i32 0 }\n")
+    timed = dict(env, LLVOS_MPI_START_TIMEOUT_SECONDS="1")
+    for tool, first, second, n, job in [(lli, bc, missing, 1, env), (alias, missing, source, 3, timed),
+                                        (lli, unmarked, host, 1, timed)]:
+        out, err = run([mpi, "-n", 1, tool, first, ":", "-n", n, tool, second],
+                       env=job, success=False, limit=15)
+        # With several blocked ranks the launcher can report its own cleanup
+        # on stdout. No distributed entry may have run.
+        check("result=" not in out and "MPI startup timed out" in err and
+              "--llvos-per-rank" in err and "--llvos-broadcast" in err, (first, second, out, err))
+        if missing in (first, second):
+            check(str(missing) in err, err)
+
+    # Conversely, no rank should enter MPI when the other file is ordinary.
+    out, err = run([mpi, "-n", 1, lli, host, ":", "-n", 1, lli, missing],
+                   env=timed, success=False, limit=12)
+    check(not out and str(missing) in err and "MPI startup" not in err, (out, err))
+
+    # An invalid timeout on one rank must still reach the input agreement.
+    for value in ("0", "1s", "99999999999999999999"):
+        out, err = run([mpi, "-n", 1, lli, bc, ":", "-n", 1, "env",
+                        f"LLVOS_MPI_START_TIMEOUT_SECONDS={value}", lli, bc],
+                       env=env, success=False, expected_exit=2, limit=12)
+        check(not out and "rank 1" in err and "must be a positive integer" in err, err)
+
+
+def ordinary_mpi(mpi, tools, env, root):
+    # Exercise the user's own MPI initialization on the shared MPICH builds
+    # used by both CI platforms. A static archive cannot be loaded by lli.
+    libraries = (tools.parent / "llvos.link").read_text().splitlines()
+    library = next((p for p in libraries if Path(p).name in ("libmpi.dylib", "libmpi.so")), None)
+    if not library:
+        return
+    host = root / "mpi.ll"
+    host.write_text("""declare i32 @MPI_Initialized(ptr)
+declare i32 @MPI_Init(ptr, ptr)
+declare i32 @MPI_Finalize()
+define i32 @main() {
+  %flag = alloca i32
+  %rc = call i32 @MPI_Initialized(ptr %flag)
+  %before = load i32, ptr %flag
+  %initialized = call i32 @MPI_Init(ptr null, ptr null)
+  %finalized = call i32 @MPI_Finalize()
+  %a = or i32 %rc, %before
+  %b = or i32 %initialized, %finalized
+  %result = or i32 %a, %b
+  ret i32 %result
+}
+""")
+    out, err = run([mpi, "-n", 2, tools / "llvos-lli", f"--dlopen={library}", host],
+                   env=dict(env, LLVOS_MPI_START_TIMEOUT_SECONDS="invalid"), limit=20)
+    check(not out and not err, (out, err))
+
+
 def main(tools, stock, mpi):
     cli, lli, assembler, opt = (tools / name for name in ("llvos", "llvos-lli", "llvos-as", "llvos-opt"))
     compat = tools.parent / "compat/bin"
@@ -50,6 +111,8 @@ def main(tools, stock, mpi):
         bc, optimized = root / "plain.bc", root / "o2.bc"
         run([assembler, src, "-o", bc], env=env)
         run([opt, "-O2", bc, "-o", optimized], env=env)
+        ordinary_mpi(mpi, tools, env, root)
+        automatic_startup(mpi, lli, compat / "lli", env, root, src, bc)
         # A stdin stream is owned by rank zero. Only explicit distribution
         # is portable for multiple ranks with no shared input file.
         for n, flag, file in [(1, [], src), (3, ["--llvos-broadcast"], optimized)]:
@@ -59,6 +122,11 @@ def main(tools, stock, mpi):
             check(result.returncode == 0 and not result.stderr and
                   rows(result.stdout.decode()) == rows(ref), result)
         compare(src, 3, [lli, "--llvos-per-rank", bc])
+        piped = root / "stdin-o2.bc"
+        subprocess.run([opt, "-O2", "-o", piped], input=bc.read_bytes(), check=True, timeout=20)
+        compare(src, 3, [lli, "--llvos-per-rank", piped], True)
+        compare(src, 2, [lli, "--llvos-broadcast", bc],
+                settings={"LLVOS_MPI_START_TIMEOUT_SECONDS": "unused"})
         compare(src, 3, [compat / "lli", src])
         compare(src, 3, [compat / "lli", "--llvos-broadcast", optimized], True)
         dump = root / "ir"
@@ -139,12 +207,11 @@ def main(tools, stock, mpi):
         def refuse(command, reason):
             out, err = run([mpi, *command], env=env, success=False, expected_exit=2, limit=20)
             check(not out and err.count(reason) == 1, (command, out, err))
+            return err
 
         for flag in ([], ["--llvos-broadcast"]):
             refuse(["-n", 3, lli, *flag, ROOT / "tests/invalid/partial-cotangent.llo"], "close %second")
         refuse(["-n", 3, lli, "--llvos-broadcast", missing], "cannot open input")
-        refuse(["-n", 1, lli, "--llvos-per-rank", bc, ":", "-n", 1, lli,
-                "--llvos-per-rank", missing], "cannot open input")
         refuse(["-n", 1, lli, bc, ":", "-n", 1, "env", f"LLVOS_JIT_DUMP={missing}",
                 lli, bc], "rank 1 preparation failed: cannot write")
         unknown = root / "undefined.llo"
@@ -157,6 +224,14 @@ def main(tools, stock, mpi):
         malformed.write_text(text.read_text().replace("|P|2|", "|P|9|") + host.read_text())
         broken = root / "broken.bc"
         run([stock / "llvm-as", malformed, "-o", broken])
+        for bad, reason in [(missing, "cannot open input"), (broken, "unknown JIT policy"),
+                            (host, "expected distributed"), (large, "inconsistent global program")]:
+            err = refuse(["-n", 1, lli, "--llvos-per-rank", bc, ":", "-n", 1, lli,
+                          "--llvos-per-rank", bad], reason)
+            check("rank 1" in err and str(bad) in err and "--llvos-broadcast" in err, err)
+        err = refuse(["-n", 1, lli, "--llvos-per-rank", missing, ":", "-n", 1, lli,
+                      "--llvos-per-rank", optimized], "cannot open input")
+        check("rank 0" in err and str(missing) in err, err)
         for flag in ([], ["--llvos-broadcast"]):
             refuse(["-n", 2, lli, *flag, broken], "unknown JIT policy")
         for first, second in [([lli, bc], [lli, optimized]),
