@@ -28,6 +28,9 @@ compatible MPI and system libraries, plus LLVM for shared builds.
 They do not need the Lean compiler,
 the source file or a directory of generated modules.
 
+The [LLVM compatibility roadmap (in Japanese)](docs/llvm-compatibility-design.ja.md)
+describes the current limits, proposed changes and acceptance tests.
+
 Start with the [v0.1.0 design](docs/v0.1.0.md), the
 [release review](docs/v0.1.0-release-review.md), the
 [clean build and CI guide](docs/ci.md), the
