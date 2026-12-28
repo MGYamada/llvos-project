@@ -125,7 +125,7 @@ private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
       [1, id, v.region, if value.isNone then 1 else 0, (value.getD 0).toNat, v.count, rows.length] ++
         rows.flatMap Prod.snd }, t)
   | .startRead id v => return (fixed [11, id, v.region], t)
-  | .stencil id dst src k => return (stencil (shards φ dst.total).toArray id dst src k, t)
+  | .stencil id dst src k => return (stencil (shards φ dst.total).toArray id dst src k.worker, t)
   | .finishRead id region => return (fixed [13, id, region], t)
   | .awaitTask id => return (fixed [2, id], t)
   | .borrow id w =>

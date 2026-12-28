@@ -67,6 +67,11 @@ def setArgument (op : Op) (value : UInt64) : Option Op :=
   match op with
   | .spawn i k (.lit 0) t => some (.spawn i k (.lit value) t)
   | .memory (.launch i v k (some 0)) => some (.memory (.launch i v k (some value)))
+  | .memory (.stencil i v src s) =>
+    if s.uniform? == some 0 then
+      let args := s.args.map fun a => if a == .uniform 0 then .uniform value else a
+      some (.memory (.stencil i v src { s with args }))
+    else none
   | _ => none
 
 structure Edge where

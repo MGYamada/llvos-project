@@ -220,7 +220,7 @@ end Env
     fresh env id (.inputRead v)
   | .stencil ticket dst src k =>
     let some (.inputRead v) := env.slots[ticket-1]? | throw "missing stencil input"
-    unless k < p.workers.size && v.region == src && dst.first == 0 && dst.count == dst.total &&
+    unless k.worker < p.workers.size && v.region == src && dst.first == 0 && dst.count == dst.total &&
         dst.count == v.count do throw "invalid stencil dimensions, source or worker"
     reserve env dst .write
     fresh env ticket (.task dst)
@@ -313,8 +313,9 @@ def checkSequence (p : Program) : Except String Unit := do
     unless m > 0 && m ≤ 2147483647 do throw "invalid ring size"
   if let .grid rows cols .. := p.layout then
     unless 0 < rows * cols && rows * cols ≤ 2147483647 do throw "invalid grid size"
-  -- A stencil's read slots precede the write ticket. The center read,
-  -- when present, is first to be issued and last to be returned.
+  -- Read slots are issued in reverse order immediately before the write
+  -- ticket and discharged in forward order immediately after its wait.
+  let mut reads : Array (Nat × Slice) := #[]
   for op in p.ops, i in [:p.ops.size] do
     match op with
     | .broadcast _ src =>
@@ -322,21 +323,22 @@ def checkSequence (p : Program) : Except String Unit := do
         | some (.reduce id _) | some (.fpReduce id ..) | some (.memory (.sum _ id)) => id == src
         | _ => false) do throw "broadcast must follow its reduction"
     | .memory (.startRead id v) =>
-      match p.ops[i+1]? with
-      | some (.memory (.stencil ticket _ _ k)) =>
-        unless ticket == id+1 do throw "wrong stencil ticket"
-        unless v.ty.isFloat || 2 ≤ v.count || p.workers[k]?.any (·.center) do
-          throw "neighbors requires at least two words"
-      | some (.memory (.startRead next other)) =>
-        let some (.memory (.stencil _ _ _ k)) := p.ops[i+2]? | throw "missing stencil launch"
-        unless next == id+1 && p.workers[k]?.any (·.center) &&
-            v.ty == other.ty && v.total == other.total do throw "invalid stencil center input"
-      | _ => throw "missing stencil launch"
-    | .memory (.stencil ticket _ _ k) =>
-      if p.workers[k]?.any (·.center) then
-        unless i ≥ 2 && ticket ≥ 2 && (p.ops[i-1]? matches some (.memory (.startRead ..))) &&
-            (p.ops[i-2]? matches some (.memory (.startRead ..))) do
-          throw "missing stencil center input"
+      unless p.ops[i+1]? matches some (.memory (.startRead ..)) | some (.memory (.stencil ..)) do
+        throw "missing stencil launch"
+      reads := reads.push (id, v)
+    | .memory (.stencil ticket dst _ s) =>
+      let some w := p.workers[s.worker]? | throw "unknown stencil worker"
+      let args := s.inputs w
+      let count := Stencil.readCount args
+      unless count > 0 && reads.size == count && ticket ≥ count do
+        if s.args.isEmpty && w.legacyPair then throw "missing stencil center input"
+        throw "invalid stencil center input or read count"
+      for (id, v) in reads, j in [:count] do
+        unless id + count == ticket + j do throw "wrong stencil ticket"
+        unless v.total == dst.total do throw "invalid stencil dimensions"
+      if s.args.isEmpty && !w.legacyPair && !dst.ty.isFloat && dst.count < 2 then
+        throw "neighbors requires at least two words"
+      reads := #[]
     | .memory (.finishRead id _) =>
       unless i > 0 && (p.ops[i-1]? == some (.memory (.awaitTask (id+1))) ||
           (match p.ops[i-1]? with
@@ -438,6 +440,8 @@ def Program.needsV9 (p : Program) : Bool := Id.run do
   if p.workers.any Worker.needsV9 then return true
   let mut windowResult := false
   for op in p.ops do
+    if let .memory (.stencil _ _ _ s) := op then
+      if !s.args.isEmpty then return true
     if windowResult && (op matches .broadcast ..) then return true
     windowResult := op matches .memory (.sum ..)
   return false

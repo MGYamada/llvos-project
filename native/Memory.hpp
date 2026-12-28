@@ -51,7 +51,8 @@ class Memory {
 
     void allocate(Word id, bool shared, Word count);
     void launch(Word id, const Word *data, RangeWorker range, Word cost);
-    void stencil(Word id, const Word *data, EdgeWorker worker, RangeWorker range, Word cost, Word type, bool paired);
+    void stencil(Word id, const Word *data, EdgeWorker worker, RangeWorker range,
+                 Word cost, Word reads, bool halo, Word uniform);
     void await(Word id);
     void borrow(Word id, const Word *data);
     Word transfer(Window &window, Word value, Word type = 0);

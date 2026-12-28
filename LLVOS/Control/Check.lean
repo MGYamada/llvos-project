@@ -143,7 +143,9 @@ def checkBlock (c : Code) (p : Program) (idx : SSA.Index) (defs : SSA.Defs)
         let worker := match op with
           | .spawn _ w .. | .memory (.launch _ _ w _) => some w
           | _ => none
-        unless worker.bind (fun w => p.workers[w]?.map (·.input)) == some .i64 do
+        -- Stencil parameter types are checked individually by siteTypes.
+        unless (op matches .memory (.stencil ..)) ||
+            worker.bind (fun w => p.workers[w]?.map (·.input)) == some .i64 do
           throw "dynamic argument requires an i64 worker"
       if op matches .print .. then throw "a print must be a rank-local observation"
       env ← Check.step p env op

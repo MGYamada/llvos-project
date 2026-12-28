@@ -158,9 +158,9 @@ the actual communicator and the position of this call for both arena kinds.
 4. The [ledger](../LLVOS/Lifetime/Ledger.lean) prevents duplicate live keys,
    use without acquisition and release with live dependents. Each request
    depends on its reader, which depends on the source field and group.
-   A stencil task depends on its output arena and one or two input read
+   A stencil task depends on its output arena and all its input read
    tickets. Each `stencil-read` retains its input arena through `task-done`,
-   even if both reads use the same arena. The matching `stencil-return`
+   even if several reads use the same arena. The matching `stencil-return`
    events release the reads in reverse order at the same source wait.
    The synchronous halo exchange finishes before `task` and leaves no
    pending requests. Its per-boundary messages appear in `LLVOS_TRACE`.

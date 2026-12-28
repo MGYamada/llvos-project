@@ -58,56 +58,95 @@ private def instruction (i : Nat) (returned : Bool) : Calculation → String
     declared precision. No fast-math, reassociation or contraction flags. -/
 private def kernel (id : Nat) (w : Worker) : String := Id.run do
   if let some graph := w.graph? then return SSA.kernel id graph w.input w.output
-  let params := if w.center then #[w.input, w.input] else #[w.input]
+  let params := w.params
   let signature := String.intercalate ", " (params.toList.zipIdx.map fun (t, i) => SSA.parameter i t)
   let mut text := s!"define internal i64 @worker{id}({signature}) alwaysinline " ++ "{\n"
   for ty in params, i in [:params.size] do text := text ++ SSA.unpack i ty
-  let first := 1 + w.center.toNat
+  let first := params.size
   for step in w.body, i in [first:w.body.size+first] do
     text := text ++ instruction i (w.result == .reg i) step
   let result := operand w.output w.result
   return text ++ SSA.returnWord w.output result ++ "}\n\n"
 
-/-- C++ supplies only nonempty spans. For stencils it handles the two
-    edges, then passes pointers to the first interior input and output.
-    Plain launches use a stride of zero for a literal or one for %index. -/
-private def rangeKernel (id : Nat) (neighbors : Bool) (w : Worker) : String :=
-  let ty := w.input
-  let name := if neighbors then "stencil" else "range"
-  let load := "  %before = add i64 %i, -1\n  %after = add i64 %i, 1\n" ++
-    "  %lp = getelementptr i64, ptr %in, i64 %before\n  %rp = getelementptr i64, ptr %in, i64 %after\n" ++
-    "  %left = load i64, ptr %lp\n  %right = load i64, ptr %rp\n"
-  let arg := if !neighbors then
-      if ty == .i64 then "  %offset = mul i64 %i, %stride\n  %arg = add i64 %start, %offset\n"
-      else
-        "  %indexed = icmp ne i64 %stride, 0\n  %index = add i64 %start, %i\n" ++
-        s!"  %converted = uitofp i64 %index to {scalar ty}\n" ++
-        (if ty == .f32 then "  %low = bitcast float %converted to i32\n  %bits = zext i32 %low to i64\n"
-         else "  %bits = bitcast double %converted to i64\n") ++
-        "  %arg = select i1 %indexed, i64 %bits, i64 %start\n"
-    else if ty == .i64 then load ++ "  %arg = add i64 %left, %right\n"
-    else
-      let t := scalar ty
-      let cast := fun x => if ty == .f32 then
-          s!"  %{x}32 = trunc i64 %{x} to i32\n  %{x}fp = bitcast i32 %{x}32 to float\n"
-        else s!"  %{x}fp = bitcast i64 %{x} to double\n"
-      load ++ cast "left" ++ cast "right" ++ fpResult 0 ty s!"fadd {t} %leftfp, %rightfp" ++
-        (if ty == .f32 then "  %bits = bitcast float %v0 to i32\n  %arg = zext i32 %bits to i64\n"
-         else "  %arg = bitcast double %v0 to i64\n")
-  let extra := if w.center then ", i64 %element" else ""
-  let edge := if !neighbors then "" else
-    s!"define internal i64 @edge{id}(i64 %arg, i64 %element) " ++ "{\n" ++
-    s!"  %value = call i64 @worker{id}(i64 %arg{extra})\n  ret i64 %value\n" ++ "}\n\n"
-  let element := if !w.center then "" else
-    "  %cp = getelementptr i64, ptr %center, i64 %i\n  %element = load i64, ptr %cp\n"
-  -- The read-only inputs may alias one another, never the output.
-  edge ++ s!"define internal void @{name}{id}(ptr noalias %out, ptr readonly %in, " ++
-    "i64 %count, i64 %start, i64 %stride, ptr readonly %center) {\nentry:\n  br label %loop\nloop:\n" ++
-    "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n" ++ arg ++
-    element ++ s!"  %value = call i64 @worker{id}(i64 %arg{extra})\n" ++
-    "  %dst = getelementptr i64, ptr %out, i64 %i\n  store i64 %value, ptr %dst\n" ++
+/-- C++ only supplies nonempty spans. The output is disjoint from all
+    read loans. A worker reading its old output does so through %dst. -/
+private def rangeLoop (name scalarName setup body : String) : String :=
+  s!"define internal void @{name}(ptr noalias %out, ptr readonly %in, i64 %count, i64 %start, " ++
+    s!"i64 %{scalarName}, ptr readonly %inputs, i64 %packed) " ++ "{\nentry:\n" ++
+    setup ++ "  br label %loop\nloop:\n  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n" ++
+    "  %dst = getelementptr i64, ptr %out, i64 %i\n" ++ body ++
     "  %next = add nuw i64 %i, 1\n  %done = icmp eq i64 %next, %count\n" ++
     "  br i1 %done, label %exit, label %loop\nexit:\n  ret void\n}\n\n"
+
+private def indexWord (ty : ScalarType) (name : String) : String :=
+  s!"  %{name}fp = uitofp i64 %index to {ty.llvm}\n" ++
+  if ty == .f32 then
+    s!"  %{name}lo = bitcast float %{name}fp to i32\n  %{name} = zext i32 %{name}lo to i64\n"
+  else s!"  %{name} = bitcast double %{name}fp to i64\n"
+
+private def rangeKernel (id : Nat) (w : Worker) : String :=
+  let arg := if w.input == .i64 then
+      "  %offset = mul i64 %i, %stride\n  %arg = add i64 %start, %offset\n"
+    else
+      "  %indexed = icmp ne i64 %stride, 0\n  %index = add i64 %start, %i\n" ++
+        indexWord w.input "bits" ++ "  %arg = select i1 %indexed, i64 %bits, i64 %start\n"
+  rangeLoop s!"range{id}" "stride" "" <| arg ++
+    s!"  %value = call i64 @worker{id}(i64 %arg)\n  store i64 %value, ptr %dst\n"
+
+private def neighborSum (ty : ScalarType) : String :=
+  if ty == .i64 then "  %sum = add i64 %left, %right\n" else
+  let cast := fun x => if ty == .f32 then
+      s!"  %{x}32 = trunc i64 %{x} to i32\n  %{x}fp = bitcast i32 %{x}32 to float\n"
+    else s!"  %{x}fp = bitcast i64 %{x} to double\n"
+  cast "left" ++ cast "right" ++ fpResult 0 ty s!"fadd {ty.llvm} %leftfp, %rightfp" ++
+    (if ty == .f32 then "  %bits = bitcast float %v0 to i32\n  %sum = zext i32 %bits to i64\n"
+     else "  %sum = bitcast double %v0 to i64\n")
+
+/-- The boundary and interior adapters use the same argument lowering.
+    The former receives two words from the halo exchange. The latter
+    loads neighbors directly so LLVM can vectorize the whole span. -/
+private def stencilKernel (id : Nat) (s : Stencil) (w : Worker) : String := Id.run do
+  let args := s.inputs w
+  let mut setup := ""
+  let mut body := ""
+  if args.contains .neighbors then body := body ++ neighborSum w.output
+  if args.contains .output then body := body ++ "  %old = load i64, ptr %dst\n"
+  if args.contains .index then body := body ++ "  %index = add i64 %start, %i\n"
+  let mut values := #[]
+  let mut j := 0
+  for arg in args, ty in w.params, i in [:args.size] do
+    let v ← match arg with
+      | .neighbors => pure "%sum"
+      | .left => pure "%left"
+      | .right => pure "%right"
+      | .output => pure "%old"
+      | .uniform _ => pure "%uniform"
+      | .literal bits => pure (toString bits)
+      | .index => do
+        if ty.isFloat then
+          body := body ++ indexWord ty s!"index{i}"
+          pure s!"%index{i}"
+        else pure "%index"
+      | .element => do
+        setup := setup ++ s!"  %slot{j} = getelementptr ptr, ptr %inputs, i64 {j}\n" ++
+          s!"  %base{j} = load ptr, ptr %slot{j}\n" ++
+          s!"  %src{j} = getelementptr i64, ptr %base{j}, i64 %packed\n"
+        body := body ++ s!"  %ptr{j} = getelementptr i64, ptr %src{j}, i64 %i\n" ++
+          s!"  %element{j} = load i64, ptr %ptr{j}\n"
+        j := j + 1
+        pure s!"%element{j-1}"
+    values := values.push ("i64 " ++ v)
+  body := body ++ s!"  %value = call i64 @worker{s.worker}({String.intercalate ", " values.toList})\n" ++
+    "  store i64 %value, ptr %dst\n"
+  let load := if !args.any Element.halo then "" else
+    "  %before = add i64 %i, -1\n  %after = add i64 %i, 1\n" ++
+    "  %lp = getelementptr i64, ptr %in, i64 %before\n  %rp = getelementptr i64, ptr %in, i64 %after\n" ++
+    "  %left = load i64, ptr %lp\n  %right = load i64, ptr %rp\n"
+  let edge := if !args.any Element.halo then "" else
+    s!"define internal void @edge{id}(ptr noalias %dst, i64 %left, i64 %right, i64 %start, " ++
+    "i64 %uniform, ptr readonly %inputs, i64 %packed) {\n  %i = add i64 0, 0\n" ++
+    setup ++ body ++ "  ret void\n}\n\n"
+  return edge ++ rangeLoop s!"stencil{id}" "uniform" setup (load ++ body)
 
 /-- All floating reductions on a rank share one table. A stage begins
     with its local pair count, including zero for an idle rank. -/
@@ -146,7 +185,8 @@ def parts (p : Program) {n : Nat} (r : Fin n)
   let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n"
   let size := projection.steps.length
   let mut calls := #[]
-  let mut ranges : List (Nat × Bool) := []
+  let mut ranges : List Nat := []
+  let mut stencils : Array Stencil := #[]
   if !projection.rounds.isEmpty then globals := globals ++ pairTable projection.rounds
   let localCount := projection.pids.length
   let mut needPids := false
@@ -226,13 +266,19 @@ def parts (p : Program) {n : Nat} (r : Fin n)
       let mut fn := "null"
       let mut rangeFn := "null"
       if let some k := cmd.worker then
-        let neighbors := action matches .stencil ..
         if !used.contains k then used := k :: used
-        if !ranges.contains (k, neighbors) then ranges := (k, neighbors) :: ranges
-        fn := if neighbors then s!"@edge{k}" else "null"
-        rangeFn := if neighbors then s!"@stencil{k}" else s!"@range{k}"
         if let some w := p.workers[k]? then
-          if w.center then args := args ++ [1]
+          if let .stencil _ _ _ s := action then
+            let i := stencils.idxOf s
+            if i == stencils.size then stencils := stencils.push s
+            let inputs := s.inputs w
+            let halo := inputs.any Element.halo
+            if halo then fn := s!"@edge{i}"
+            rangeFn := s!"@stencil{i}"
+            args := args ++ [Stencil.readCount inputs, halo.toNat, (s.uniform?.getD 0).toNat]
+          else
+            if !ranges.contains k then ranges := k :: ranges
+            rangeFn := s!"@range{k}"
           args := args ++ [w.cost, w.input.code]
       let data := String.intercalate ", " (args.map fun x => s!"i64 {x}")
       globals := globals ++ s!"@mem{command} = private constant [{args.length} x i64] [{data}]\n"
@@ -248,8 +294,9 @@ def parts (p : Program) {n : Nat} (r : Fin n)
       globals := globals ++ s!"declare {ty.llvm} @llvm.sqrt.{ty}({ty.llvm})\n"
   for w in p.workers, i in [:p.workers.size] do
     if used.contains i then globals := globals ++ kernel i w
-    for neighbors in [false, true] do
-      if ranges.contains (i, neighbors) then globals := globals ++ rangeKernel i neighbors w
+    if ranges.contains i then globals := globals ++ rangeKernel i w
+  for s in stencils, i in [:stencils.size] do
+    if let some w := p.workers[s.worker]? then globals := globals ++ stencilKernel i s w
   return ⟨globals, calls, peak⟩
 
 private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)

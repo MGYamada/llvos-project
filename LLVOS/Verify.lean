@@ -404,7 +404,7 @@ inductive Instruction where
   | merge (dst left right : String)
   | alloc (dst : String) (n : Nat) (shared : Bool) (element : Option ScalarType)
   | startRead (job src : String)
-  | stencil (job dst : String) (worker : Nat)
+  | stencil (job dst : String) (worker : Stencil)
   | finishRead (job : String)
   | launch (job src : String) (worker : Nat) (value : Option UInt64)
   | borrow (dst src access : String) (args : List String)
@@ -485,9 +485,9 @@ def memoryType (op ty : String) : Except Diagnostic Unit := do
     throw <| diagnostic .typeMismatch s!"{op} requires i64, got {ty}" [] (some hint)
 
 def memoryWorker (p : Parser.Source) (c : Context) (fn ty dst : String) (index : Bool)
-    (input : Option String := none) (center := false) : Except Diagnostic (Nat × ScalarType) := do
+    (input : Option String := none) : Except Diagnostic (Nat × ScalarType) := do
   let (k, w) ← findWorker p fn
-  unless w.center == center do throw <| diagnostic .typeMismatch s!"wrong number of launch arguments for {fn}"
+  unless w.extra.isEmpty do throw <| diagnostic .typeMismatch s!"wrong number of launch arguments for {fn}"
   let arg ← Parser.scalarType ty
   let out ← c.view dst
   let expected := out.ty
@@ -510,6 +510,45 @@ def integerRegion (c : Context) (src : String) : Except Diagnostic Unit := do
     throw <| diagnostic .typeMismatch s!"expected an i64 region, got {region.ty}" [src]
       (some s!"Use 'window.load {region.ty} %w' on a one-word read window or allocate i64 storage")
 
+def bulk (p : Parser.Source) (c : Context) (b : Parser.Bulk) : Except Diagnostic Instruction := do
+  let (k, w) ← findWorker p b.fn
+  let dst ← c.view b.dst
+  unless w.params.size == b.args.size do
+    throw <| diagnostic .typeMismatch s!"{b.fn} expects {w.params.size} launch arguments, got {b.args.size}" [b.fn]
+  Parser.requireType w.output dst.ty b.dst [b.dst]
+  let mut args := #[]
+  let mut halo := none
+  for a in b.args, ty in w.params do
+    let t ← Parser.scalarType a.ty
+    Parser.requireType ty t b.fn [b.fn]
+    let arg ← match a.kind with
+      | .index => pure a.kind
+      | .literal _ => pure <| Element.literal (← Parser.typedLiteral t a.value)
+      | .uniform _ => do
+        unless t == .i64 do throw <| diagnostic .typeMismatch "uniform bulk arguments require i64"
+        pure a.kind
+      | .output => do
+        Parser.requireType t dst.ty b.dst [b.dst]
+        pure a.kind
+      | .neighbors | .left | .right | .element => do
+        let src ← c.view a.value
+        Parser.requireType t src.ty a.value [a.value]
+        unless dst.total == src.total do
+          throw <| diagnostic .invalidRange "bulk inputs and output need equal lengths" [a.value, b.dst]
+        if a.kind.halo then
+          Parser.requireType t dst.ty b.dst [b.dst]
+          if let some old := halo then
+            if old != a.value then
+              throw <| diagnostic .invalidArgument "left, right and neighbors must share one input region" [old, a.value]
+          halo := some a.value
+        pure a.kind
+    args := args.push arg
+  unless Stencil.readCount args > 0 do
+    throw <| diagnostic .invalidArgument "a bulk launch needs an input region distinct from its output" [b.dst]
+  -- Preserve the encoding of the original two-read launch.
+  let saved := if w.legacyPair && args == #[.neighbors, .element] then #[] else args
+  return .stencil b.job b.dst ⟨k, saved⟩
+
 def resolve (p : Parser.Source) (c : Context) (words : List String) :
     Except Diagnostic Instruction := do
   match words with
@@ -522,17 +561,11 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
       (if element.isFloat then some element else none)
   | ["stencil input", job, src] => return .startRead job src
   | ["stencil return", job] => return .finishRead job
-  | [job, "=", "launch", fn, "(", ty, "neighbors", src, ",", other, center, ")", "write", dst] =>
-    let (k, arg) ← memoryWorker p c fn ty dst false (some src) true
-    let v ← c.view center
-    unless other == ty && v.ty == arg && v.total == (← c.view src).total do
-      throw <| diagnostic .typeMismatch "stencil inputs need the same type and length" [src, center]
-    return .stencil job dst k
   | [job, "=", "launch", fn, "(", ty, "neighbors", src, ")", "write", dst] =>
     let v ← c.view src
     unless v.ty.isFloat || 2 ≤ v.count do
       throw <| diagnostic .invalidRange "neighbors requires at least two words" [src]
-    return .stencil job dst (← memoryWorker p c fn ty dst false (some src)).1
+    return .stencil job dst ⟨(← memoryWorker p c fn ty dst false (some src)).1, #[]⟩
   | [v, "=", "launch", fn, "(", ty, x, ")", "write", dst] =>
     let (k, argTy) ← memoryWorker p c fn ty dst (x == "%index")
     if (c.view x).toOption.isSome then
@@ -542,6 +575,9 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
       else if argTy.isFloat then some <$> Parser.typedLiteral argTy x
       else some <$> literalArg x "launch takes a literal or %index, or use neighbors %input for a stencil"
     return .launch v dst k arg
+  | _ :: "=" :: "launch" :: _ =>
+    let some b := Parser.bulk? words | throw (malformed words)
+    bulk p c b
   | v :: "=" :: "borrow.window" :: access :: src :: rest =>
     return .borrow v src access rest
   | [v, "=", "shard.sum", ty, src] =>
@@ -581,7 +617,7 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
   | ["close", win] => return .close win
   | [v, "=", "spawn", fn, "(", ty, x, ")", "on", place] =>
     let (worker, w) ← findWorker p fn
-    if w.center then throw <| diagnostic .typeMismatch s!"{fn} needs a two-input stencil launch"
+    unless w.extra.isEmpty do throw <| diagnostic .typeMismatch s!"{fn} needs a multi-input bulk launch"
     let ty ← Parser.scalarType ty
     Parser.requireType w.input ty s!"argument of {fn}" [fn]
     let t ← target p.system place
@@ -636,7 +672,7 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
 /-- Reserved, unspellable key for the read half of a stencil. -/
 def inputKey (job : String) := "input " ++ job
 
-def visibleJob (job : String) := (job.dropPrefix "center ").toString
+def visibleJob (job : String) := (job.splitOn " ").getLast?.getD job
 
 /-- Apply precisely one checked source step, including erased operations. -/
 def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic (Context × Option Op)

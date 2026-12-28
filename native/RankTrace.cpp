@@ -50,6 +50,13 @@ void RankTrace::write(const char *kind, const uint64_t *values, size_t count) co
     if (std::ferror(stream)) throw std::runtime_error("rank trace write failed");
 }
 
+void RankTrace::task(uint64_t step, uint64_t id, uint64_t region, uint64_t reads) const {
+    if (!stream) return;
+    std::vector<uint64_t> words{step, id, region};
+    for (uint64_t i = 1; i <= reads; ++i) words.push_back(id - i);
+    write("task", words.data(), words.size());
+}
+
 void RankTrace::data(uint64_t step, uint64_t handle, const uint64_t *words, uint64_t count) const {
     if (!stream) return;
     std::fprintf(stream, "data %" PRIu64 " %" PRIu64, step, handle);

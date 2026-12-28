@@ -156,8 +156,9 @@ define i64 @seed(i64 %x) {
 }
 ```
 
-Workers accept one argument and return one result. Their declared types
-can differ. Each instruction binds a fresh register. On `i64` operands,
+Workers return one result. `spawn` takes a unary worker. A [bulk
+launch](#bulk-stencil) can also invoke an LLO worker with multiple
+parameters. Argument and result types can differ. Each instruction binds a fresh register. On `i64` operands,
 `add`, `sub`, `mul`, `and`, `or` and `xor` take two prior values or literals.
 `eq` and `ult` compare two such operands for equality and unsigned
 less-than, respectively. Both return i64 1 for true and 0 for false.
@@ -377,7 +378,7 @@ communicator-relative root.
 
 `alloc`, `alloc.shared`, `launch` and `neighbors` accept `i64`, `f32` and
 `f64`. Each element occupies one 64-bit slot, with the upper 32 bits zero
-for `f32`. A worker takes and returns the region type. For `%index`, the
+for `f32`. The worker returns the output region type. For `%index`, the
 worker may also take an `i64` index and return the region type. A floating
 index argument converts the unsigned absolute index directly to the
 declared precision, rounding once.
@@ -419,7 +420,8 @@ one arena in logical order. Some ranks can own zero elements.
 | `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
 | `%job = launch @f(TYPE ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
 | `%job = launch @f(TYPE neighbors %x) write %y` | Set each `y[i]` to `f(x[i-1] + x[i+1])`. Out-of-bounds inputs are zero. |
-| `%job = launch @f(TYPE neighbors %x, TYPE %w) write %y` | Pass `w[i]` as a second argument. `%w` can be `%x`. |
+| `%job = launch @f(TYPE neighbors %x, TYPE %w) write %y` | Pass `w[i]` as a second argument. `%w` can be `%x` or `%y`. |
+| `%job = launch @f(TYPE left %x, TYPE right %x) write %y` | Pass the adjacent words separately, using a single halo exchange. |
 | `wait %job` | Complete all task spans, check coverage and return the task's loans. |
 | `%v = shard.sum i64 %x` | Read each PID's part of the region or slice. Return one i64 sum per PID, including zero for an empty part. |
 | `shard.fill i64 %v to %x` | Fill each PID's part of the region or slice with its own value from a live full field. |
@@ -499,16 +501,42 @@ define f64 @leapfrog(f64 %neighbors, f64 %previous) {
   ret f64 %value
 }
 ; In @boot
-%j = launch @leapfrog(f64 neighbors %x, f64 %w) write %y
+%j = launch @leapfrog(f64 neighbors %x, f64 %w) write %w
 wait %j
 ```
 
-Use whole regions of the same type and length. The output must be
-distinct from both inputs. The second input has the same shard layout,
-so reading it needs no messages. The two read loans and the write loan
-last through the same wait. Other jobs and windows may read the inputs
-concurrently. Single-input integer stencils require at least two words.
+The [two-region loop](../examples/leapfrog.llo) overwrites the previous
+value at its own index. The range worker loads it through the output
+pointer before storing the result. This uses one write loan for `%w`
+and one read loan for `%x`. Writing the source of `neighbors`, `left` or
+`right` is always rejected.
+
+The [SSH chain](../examples/ssh.llo) uses separate neighbors and a bond
+strength. The [wave step](../examples/wave.llo) uses both the current
+element and another time level. Both run as one launch per step.
+
+```llvm
+%hop = launch @hop(f64 left %x, f64 right %x, f64 %a) write %y
+wait %hop
+%update = launch @step(f64 neighbors %x, f64 %x, f64 %w) write %y
+wait %update
+```
+
+Use complete regions of equal length. Each declared argument type must
+match its parameter and the corresponding region type. All directional
+arguments share a single source with the output's element type. They
+take one read loan together. Each additional region argument reads its
+own element without messages, taking a read loan unless it is the output.
+The loans last through the same wait. Concurrent readers of inputs are
+allowed. Single-input integer `neighbors` requires at least two words.
 For a singleton in the other forms both exterior neighbors are zero.
+
+A multi-argument launch may also pass literals, `%index` and one uniform
+`i64` register, in any parameter position. The index is absolute even
+on noncontiguous placements. For example,
+`launch @axpy(f64 %x, f64 %p, i64 %scale) write %y` reads two local
+words and sends no halos. The worker can convert `%scale` with
+`uitofp`. At least one input region must be distinct from the output.
 
 Neighbors follow logical array order even on a ring or grid. Each pair of
 adjacent nonempty shards on different ranks exchanges one word in each

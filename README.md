@@ -11,6 +11,9 @@ bitcode, direct ORC execution and rank-zero input distribution. Try the
 [command-line tools](#run-distributed-programs-with-llvos) or explore
 [runtime control](docs/control.md), [rank protocols](docs/control.md#rank-protocols)
 and [floating-point stencils](examples/jacobi-converge.llo).
+The development examples include [separate neighbors](examples/ssh.llo),
+[in-place updates](examples/leapfrog.llo), [block reads](examples/window-blocks.llo)
+and [region convergence](examples/region-converge.llo).
 **Rebuild the compiler and runtime together and relink distributed
 programs.** The development build writes ABI 9 images and rechecks
 ABI 8 bitcode on input. Use the exact Git revision when

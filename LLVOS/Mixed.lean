@@ -92,7 +92,7 @@ private def importUsed (base : Parser.Source) (ir : String) : Except Diagnostic 
     of eq/ult is an i64. LLVM icmp produces an i1. -/
 private def dialectLines (lines boot : List Line) : Std.HashSet Nat := Id.run do
   let paired := boot.filterMap fun l => match l.words with
-    | [_, "=", "launch", fn, "(", _, "neighbors", _, ",", _, _, ")", "write", _] => some fn
+    | _ :: "=" :: "launch" :: fn :: _ => if l.words.contains "," then some fn else none
     | _ => none
   let mut begin := none
   let mut dialect := false

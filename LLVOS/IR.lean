@@ -155,12 +155,17 @@ structure Worker where
   input : ScalarType
   output : ScalarType
   graph? : Option SSA.Graph := none
-  /-- A second argument supplies the element at the stencil index. -/
-  center : Bool := false
+  /-- Only a bulk launch can supply additional parameters. -/
+  extra : Array ScalarType := #[]
   deriving DecidableEq, Repr
 
+def Worker.params (w : Worker) : Array ScalarType := #[w.input] ++ w.extra
+
+def Worker.legacyPair (w : Worker) : Bool :=
+  w.extra == #[w.input] && w.output == w.input
+
 def Worker.needsV9 (w : Worker) : Bool :=
-  w.body.any (· matches .sqrt ..) ||
+  (!w.extra.isEmpty && !w.legacyPair) || w.body.any (· matches .sqrt ..) ||
   w.graph?.any fun g => w.input.isFloat || w.output.isFloat || g.any fun b =>
     b.phis.any (fun p => p.ty matches .fp ..) ||
     b.body.any fun (_, e) => e matches .fp .. | .sqrt .. | .fpCast .. | .fcmp .. | .fpSelect ..
@@ -199,7 +204,8 @@ def Worker.cost (w : Worker) : Nat :=
 instance : ToJson Worker where
   toJson w :=
     let fields := [("body", toJson w.body), ("result", toJson w.result)]
-    let fields := if w.center then ("center", toJson true) :: fields else fields
+    let fields := if w.legacyPair then ("center", toJson true) :: fields
+      else if w.extra.isEmpty then fields else ("extra", toJson w.extra) :: fields
     let fields := w.graph?.elim fields fun g => ("graph", toJson g) :: fields
     if w.input == .i64 && w.output == .i64 then Json.mkObj fields
     else Json.mkObj (("input", toJson w.input) :: ("output", toJson w.output) :: fields)
@@ -211,12 +217,15 @@ instance : FromJson Worker where
     let result ← j.getObjValAs? Operand "result"
     let center ← if fields.contains "center" then j.getObjValAs? Bool "center" else pure false
     let graph ← if fields.contains "graph" then some <$> j.getObjValAs? SSA.Graph "graph" else pure none
-    if !fields.contains "input" && !fields.contains "output" then
-      return ⟨body, result, .i64, .i64, graph, center⟩
-    return ⟨body, result, ← j.getObjValAs? ScalarType "input", ← j.getObjValAs? ScalarType "output", graph, center⟩
+    let (input, output) ← if !fields.contains "input" && !fields.contains "output" then
+        pure (ScalarType.i64, ScalarType.i64)
+      else do pure (← j.getObjValAs? ScalarType "input", ← j.getObjValAs? ScalarType "output")
+    let extra ← if fields.contains "extra" then j.getObjValAs? (Array ScalarType) "extra"
+      else pure (if center then #[input] else #[])
+    return ⟨body, result, input, output, graph, extra⟩
 
-def Worker.identity : Worker := ⟨#[], .reg 0, .i64, .i64, none, false⟩
-def Worker.square : Worker := ⟨#[.binary .mul (.reg 0) (.reg 0)], .reg 1, .i64, .i64, none, false⟩
+def Worker.identity : Worker := ⟨#[], .reg 0, .i64, .i64, none, #[]⟩
+def Worker.square : Worker := ⟨#[.binary .mul (.reg 0) (.reg 0)], .reg 1, .i64, .i64, none, #[]⟩
 
 inductive Arg where
   | rank | size | pid | nodes | lit (value : UInt64) | field (id : Nat)
@@ -269,13 +278,52 @@ def Window.checkMode (w : Window) : Except String Unit := do
   if w.right.group?.isSome && (w.route == .rma || w.route == .shared) then
     throw "add requires owner-side reduction"
 
+/-- A stencil has at most one halo source. Each element argument uses
+    another read loan, in argument order. The output can supply its own
+    old word under the write loan. No other index of it is accessible. -/
+inductive Element where
+  | neighbors | left | right | element | output | index
+  | literal (bits : UInt64)
+  | uniform (value : UInt64)
+  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
+
+def Element.halo : Element → Bool
+  | .neighbors | .left | .right => true
+  | _ => false
+
+structure Stencil where
+  worker : Nat
+  args : Array Element := #[]
+  deriving Inhabited, DecidableEq, Repr
+
+/-- The original unary and paired forms stored just the worker index. -/
+def Stencil.inputs (s : Stencil) (w : Worker) : Array Element :=
+  if !s.args.isEmpty then s.args
+  else if w.legacyPair then #[.neighbors, .element]
+  else #[.neighbors]
+
+def Stencil.readCount (args : Array Element) : Nat :=
+  (args.any Element.halo).toNat + args.count .element
+
+def Stencil.uniform? (s : Stencil) : Option UInt64 :=
+  s.args.findSome? fun a => match a with | .uniform v => some v | _ => none
+
+instance : ToJson Stencil where
+  toJson s := if s.args.isEmpty then toJson s.worker
+    else Json.mkObj [("worker", toJson s.worker), ("args", toJson s.args)]
+
+instance : FromJson Stencil where
+  fromJson? j := do
+    if let .ok k := fromJson? (α := Nat) j then return { worker := k }
+    return ⟨← j.getObjValAs? Nat "worker", ← j.getObjValAs? (Array Element) "args"⟩
+
 /-- Splits and merges are discharged by the verifier. Only the ranges
     used by executable operations survive in the image. -/
 inductive MemoryOp where
   | alloc (view : Slice)
   | launch (ticket : Nat) (view : Slice) (worker : Nat) (value : Option UInt64)
   | startRead (id : Nat) (view : Slice)
-  | stencil (ticket : Nat) (dst : Slice) (source worker : Nat)
+  | stencil (ticket : Nat) (dst : Slice) (source : Nat) (worker : Stencil)
   | finishRead (id region : Nat)
   | awaitTask (ticket : Nat)
   | borrow (id : Nat) (window : Window)

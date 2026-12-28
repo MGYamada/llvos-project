@@ -25,8 +25,10 @@ namespace llvos {
 
 using Word = uint64_t;
 using Worker = Word (*)(Word);
-using EdgeWorker = Word (*)(Word, Word);
-using RangeWorker = void (*)(Word *, const Word *, Word, Word, Word, const Word *);
+// The final arguments carry local input bases and the packed offset.
+// The logical index may differ from that offset under any placement.
+using EdgeWorker = void (*)(Word *, Word, Word, Word, Word, const Word *const *, Word);
+using RangeWorker = void (*)(Word *, const Word *, Word, Word, Word, const Word *const *, Word);
 Word fieldOp(Word x, Word y, Word type, Word op);
 
 constexpr Word f32 = 1, f64 = 2;

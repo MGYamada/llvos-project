@@ -39,9 +39,10 @@ private def aliases (ctx : Context) (pred : Nat) (transfers : Array Transfer) :
     if (names.lookup src).isSome then
       throw <| (diagnostic .resourceState s!"duplicate linear phi input {src}" [src]).onLine p.line
     names := (src, p.dst) :: names
-    for part in ["", "center "] do
-      if let some (.inputRead ..) := ctx.env.lookup (Verify.inputKey (part ++ src)) then
-        names := (Verify.inputKey (part ++ src), Verify.inputKey (part ++ p.dst)) :: names
+    for i in [:ctx.next] do
+      let key := Verify.inputKey (Parser.inputName src i)
+      unless ctx.env.lookup key matches some (.inputRead ..) do break
+      names := (key, Verify.inputKey (Parser.inputName p.dst i)) :: names
   return names
 
 private def relocate (b : Binding) (id : Nat) (renameKey : String → String) : Binding :=
@@ -164,10 +165,10 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
           continue
       state ← Verify.step source state l
       if let ["wait", job] := l.words then
-        for part in ["", "center "] do
-          let key := part ++ job
-          if let some (.inputRead ..) := state.context.env.lookup (Verify.inputKey key) then
-            state ← Verify.step source state ⟨n, ["stencil return", key]⟩
+        for i in [:state.context.next] do
+          let key := Parser.inputName job i
+          unless state.context.env.lookup (Verify.inputKey key) matches some (.inputRead ..) do break
+          state ← Verify.step source state ⟨n, ["stencil return", key]⟩
       for h : k in [emitted:state.code.size] do
         if let .print id := state.code[k] then actions := actions.push (.observe id)
         else if let some x := arg then actions := actions.push (.apply state.code[k] x)

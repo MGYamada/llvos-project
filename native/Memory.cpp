@@ -89,7 +89,7 @@ void Memory::launch(Word id, const Word *d, RangeWorker range, Word cost) {
         [base = a.base, range, indexed, value, spans = std::move(spans)] {
             Word completed = 0;
             for (const auto &s : spans) {
-                range(base + s.offset, nullptr, s.count, indexed ? s.index : value, indexed, nullptr);
+                range(base + s.offset, nullptr, s.count, indexed ? s.index : value, indexed, nullptr, 0);
                 completed += s.count;
             }
             return completed;
@@ -98,17 +98,22 @@ void Memory::launch(Word id, const Word *d, RangeWorker range, Word cost) {
     life.event("task", step, id, a.region);
 }
 
-// One or two read tickets immediately precede the write ticket. Both inputs
-// stay live until the wait, even though the halo exchange finishes before launch.
-void Memory::stencil(Word id, const Word *d, EdgeWorker worker, RangeWorker range, Word cost, Word type, bool paired) {
+// Read tickets immediately precede the write ticket and remain live
+// until wait. Only the halo source participates in communication.
+void Memory::stencil(Word id, const Word *d, EdgeWorker worker, RangeWorker range,
+                     Word cost, Word reads, bool hasHalo, Word uniform) {
     const auto &src = arenas.at(d[2]);
     auto &dst = arenas.at(d[3]);
     require(id && stencilReads.at(id - 1) == &src, "missing stencil read loan");
     require(&src != &dst && src.size == dst.size, "invalid stencil arenas");
-    const Arena *center = paired ? stencilReads.at(id - 2) : nullptr;
-    require(!center || (center != &dst && center->size == dst.size), "invalid stencil center");
+    std::vector<const Word *> inputs;
+    for (Word i = hasHalo ? 1 : 0; i < reads; ++i) {
+        const Arena *a = stencilReads.at(id - 1 - i);
+        require(a != &dst && a->size == dst.size, "invalid local input");
+        inputs.push_back(a->base);
+    }
     const Word total = d[4];
-    struct Span { Word base, count, left, right; };
+    struct Span { Word base, count, first, left, right; };
     struct Edge { Word boundary; int peer; Word send; Word *receive; };
     std::vector<Span> spans(d[5]);
     std::vector<Edge> edges;
@@ -140,8 +145,11 @@ void Memory::stencil(Word id, const Word *d, EdgeWorker worker, RangeWorker rang
                 "invalid stencil span");
         packed += s.count;
         stop = first + s.count;
-        halo(first, row[3], row[4], s.base, s.left);
-        halo(stop, row[5], row[6], packed - 1, s.right);
+        s.first = first;
+        if (hasHalo) {
+            halo(first, row[3], row[4], s.base, s.left);
+            halo(stop, row[5], row[6], packed - 1, s.right);
+        }
     }
     require(packed == src.size, "incomplete stencil coverage");
     require(edges.size() <= std::numeric_limits<int>::max() / 2, "too many stencil requests");
@@ -160,24 +168,32 @@ void Memory::stencil(Word id, const Word *d, EdgeWorker worker, RangeWorker rang
     }
 
     auto task = schedule(rt, packed, d[5], cost, std::packaged_task<Word()>(
-        [in = src.base, out = dst.base, center, worker, range, type, spans = std::move(spans)] {
+        [in = src.base, out = dst.base, worker, range, uniform, hasHalo,
+         inputs = std::move(inputs), spans = std::move(spans)] {
             Word completed = 0;
             for (const auto &s : spans) {
                 const Word *x = in + s.base;
                 Word *y = out + s.base;
-                const Word *w = center ? center->base + s.base : nullptr;
-                y[0] = worker(fieldOp(s.left, s.count == 1 ? s.right : x[1], type, 0), w ? w[0] : 0);
-                if (s.count > 2) range(y + 1, x + 1, s.count - 2, 0, 0, w ? w + 1 : nullptr);
-                if (s.count > 1)
-                    y[s.count - 1] = worker(fieldOp(x[s.count - 2], s.right, type, 0),
-                                            w ? w[s.count - 1] : 0);
+                if (!hasHalo) {
+                    range(y, nullptr, s.count, s.first, uniform, inputs.data(), s.base);
+                } else {
+                    worker(y, s.left, s.count == 1 ? s.right : x[1], s.first,
+                           uniform, inputs.data(), s.base);
+                    if (s.count > 2)
+                        range(y + 1, x + 1, s.count - 2, s.first + 1,
+                              uniform, inputs.data(), s.base + 1);
+                    if (s.count > 1) {
+                        const Word last = s.count - 1;
+                        worker(y + last, x[last - 1], s.right, s.first + last,
+                               uniform, inputs.data(), s.base + last);
+                    }
+                }
                 completed += s.count;
             }
             return completed;
         }));
     require(tasks.emplace(id, Task{std::move(task), &dst, total}).second, "duplicate task");
-    if (paired) life.event("task", step, id, dst.region, id - 1, id - 2);
-    else life.event("task", step, id, dst.region, id - 1);
+    life.task(step, id, dst.region, reads);
 }
 
 void Memory::await(Word id) {
@@ -647,14 +663,16 @@ void Memory::execute(Word index, const Word *d, Word n, EdgeWorker worker, Range
         life.event("stencil-read", step, id, d[2]);
         break;
     case 12: {
-        require(n >= 8 && d[5] == (n - 8) / 7 && d[n-1] <= f64 && worker && range, "invalid stencil");
-        const Word extra = (n - 8) % 7;
-        require(!extra || (extra == 1 && d[n-3] == 1 && id >= 2), "invalid center descriptor");
-        stencil(id, d, worker, range, d[n - 2], d[n - 1], extra != 0);
+        require(n >= 11 && (n - 11) % 7 == 0 && d[5] == (n - 11) / 7 &&
+                d[n-1] <= f64 && range, "invalid stencil");
+        const Word reads = d[n-5], halo = d[n-4];
+        require(reads && reads <= id && halo <= 1 && (worker != nullptr) == (halo != 0),
+                "invalid stencil inputs");
+        stencil(id, d, worker, range, d[n-2], reads, halo != 0, d[n-3]);
         break;
     }
     case 13:
-        // Return the neighbor read after the task and the center read after its neighbor.
+        // Return each read after the next slot (task or read) has retired.
         require(n == 3 && !tasks.count(id + 1) && !stencilReads.count(id + 1) &&
                 stencilReads.at(id) == &arenas.at(d[2]), "invalid stencil read return");
         stencilReads.erase(id);

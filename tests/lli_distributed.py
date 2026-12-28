@@ -181,7 +181,8 @@ def main(tools, stock, mpi):
 
         for name, n, settings in [("control", 3, {}), ("floating", 3, {}),
                                   ("jacobi-f64", 2, {}), ("shared", 3, {}),
-                                  ("sqrt-loop", 3, {}),
+                                  ("sqrt-loop", 3, {}), ("leapfrog", 4, {}),
+                                  ("wave", 3, {}), ("ssh", 2, {}),
                                   ("decision", 4, {"LLVOS_PLACEMENT": "3,0,2,3,0"})]:
             source = examples / (name + ".llo")
             image = root / (name + ".bc")
