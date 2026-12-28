@@ -36,7 +36,9 @@ bool optRejects(const Args &flags) {
 // A required operand makes the first parse fail and the second succeed.
 // Do not teach the driver a second, incomplete table of LLVM options.
 bool takesValue(const std::string &flag, const std::string &word) {
-    return optRejects({flag}) && !optRejects({flag, word});
+    // Bind the value explicitly so the probe cannot mistake a leading
+    // dash for another option, including an early exit or plugin request.
+    return optRejects({flag}) && !optRejects({flag + "=" + word});
 }
 
 // Rewind a consumed pipe (including arbitrary binary input) or supply LLVM

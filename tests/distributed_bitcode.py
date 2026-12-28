@@ -161,7 +161,9 @@ def main(tools, stock):
         # Separate option values can appear on either side of the input
         # or constitute the only apparent positional argument.
         for option, value in [("-pass-remarks-output", root / "remarks.yaml"),
-                              ("-pass-remarks-filter", ".*"), ("-mattr", "+neon")]:
+                              ("-pass-remarks-filter", ".*"), ("-mattr", "+neon"),
+                              ("-pass-remarks-filter", "-o"), ("-pass-remarks-filter", "--version"),
+                              ("-pass-remarks-filter", "-S"), ("-mattr", "-neon")]:
             for args in ([option, value, bc], [bc, option, value], [option, value, "-"],
                          [f"{option}={value}", bc], [option, value]):
                 temp.write_bytes(b"unchanged")

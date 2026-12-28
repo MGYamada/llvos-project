@@ -78,7 +78,7 @@ Options options(const Args &args, const std::string &tool, TakesValue takesValue
             break;
         }
         if (positional || arg.size() < 2 || arg.front() != '-') {
-            if (result.input && !result.ambiguous) result.passthrough = true;
+            if (result.input) result.passthrough = true;
             result.input = i;
             if (tool == "lli") {
                 // Everything after the input belongs to the user's main.
@@ -126,12 +126,15 @@ Options options(const Args &args, const std::string &tool, TakesValue takesValue
                 if (++i == args.size()) result.passthrough = true;
                 else if (tool == "opt") result.unsupported.back() += "=" + args[i];
             } else if (tool == "opt" && arg.find('=') == arg.npos && i + 1 < args.size() &&
-                       (args[i + 1] == "-" || args[i + 1].find_first_of("-@") != 0)) {
-                // The driver cannot tell a separate option value from the
-                // input. Defer this decision to the linked reader, even when
-                // the apparent input is the only word (implicit stdin).
-                if (!takesValue) result.ambiguous = true;
-                else if (takesValue(arg, args[i + 1])) result.unsupported.back() += "=" + args[++i];
+                       args[i + 1].find('@') != 0) {
+                // Even "-o" or "--version" can be a value. Stop here so
+                // the linked reader resolves this before parsing any more
+                // options, counting inputs or deciding to pass through.
+                if (!takesValue) {
+                    result.ambiguous = true;
+                    break;
+                }
+                if (takesValue(arg, args[i + 1])) result.unsupported.back() += "=" + args[++i];
             }
         }
     }

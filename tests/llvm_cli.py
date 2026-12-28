@@ -83,7 +83,8 @@ def main(tools, stock):
             compare("opt", *flags, "-", "-o", "-", data=host)
             compare("opt", *flags, "-o", "-", data=host)
         for flags in (["-pass-remarks-output", "remarks.yaml"], ["-pass-remarks-filter", ".*"],
-                      ["-mattr", "+neon"]):
+                      ["-mattr", "+neon"], ["-mattr", "-neon"], ["-pass-remarks-filter", "-o"],
+                      ["-pass-remarks-filter", "-S"], ["-pass-remarks-filter", "--version"]):
             compare("opt", "-O2", *flags, "host.bc", "-o", "-")
             compare("opt", "-O2", *flags, "-o", "-", data=host)
         for alias in ("/dev/stdin", "/dev/fd/0"):
