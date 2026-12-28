@@ -292,7 +292,8 @@ private def compute (p : Program) {n : Nat} (rank : Nat → Fin n) (capture : Ca
     env := (site, ⟨.all, values, ty⟩) :: env
   | .broadcast site src =>
     let f ← lookup env src
-    let values := Array.replicate m f.values[0]!
+    let .one user := f.target | throw "broadcast needs one source"
+    let values := Array.replicate m f.values[user]!
     if capture == .protocol then fields := fields.insert site values
     env := (site, ⟨.all, values, f.ty⟩) :: env
   | .fpReduce site src ty =>
@@ -315,7 +316,9 @@ private def compute (p : Program) {n : Nat} (rank : Nat → Fin n) (capture : Ca
     heap := h
     env := e
     if capture == .protocol then
-      if let .shardSum _ dest := action then fields := fields.insert dest (← lookup env dest).values
+      match action with
+      | .shardSum _ dest | .sum _ dest => fields := fields.insert dest (← lookup env dest).values
+      | _ => pure ()
     if capture == .window then
       match action with
       | .shardFill v _ | .shardSum v _ =>

@@ -231,11 +231,14 @@ def bootLines (lines : List Line) : List Line := Id.run do
   let mut out := #[]
   for line in lines do
     match line.words with
-    | [dst, "=", "reduce.add", ty, src, "on", "all"] =>
+    | [dst, "=", op, ty, src, "on", "all"] =>
+      if op != "reduce.add" && op != "window.sum" then
+        out := out.push line
+        continue
       -- The root field is internal. Preserve the ordinary reduction and
       -- release the temporary as soon as all PIDs have its exact bits.
       let root := "root " ++ dst
-      out := out.push { line with words := [root, "=", "reduce.add", ty, src] }
+      out := out.push { line with words := [root, "=", op, ty, src] }
       out := out.push { line with words := ["broadcast root", dst, root] }
       out := out.push { line with words := ["release", root] }
     | [job, "=", "launch", _, "(", _, "neighbors", src, ",", _, center, ")", "write", _] =>

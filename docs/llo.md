@@ -383,6 +383,11 @@ Pairs at strides 1, 2, 4 and so on start at the first element of the
 window. The borrower combines complete subtrees as the fragments arrive.
 The order, rounding, signed zeros and NaN rules match `reduce.add`,
 regardless of placement or PID count. A singleton keeps its original bits.
+Append `on all` to `window.sum` to copy that same bit pattern from the
+borrower's rank to every PID. The read window still has a single borrower,
+which can be any PID. For `i64`, the result is also a uniform register
+available on ranks with no PIDs. [Region relaxation](../examples/region-converge.llo)
+uses the replicated residual to stop after seven steps.
 Shard operations, `window.put` and `window.add` require integer storage.
 
 An LLO worker may use `%flag = fcmp olt f64 %x, 0.0001` (also available
@@ -415,6 +420,7 @@ one arena in logical order. Some ranks can own zero elements.
 | `%w = borrow.window RIGHT %x on PID` | Lend the range to the indicated logical process. RIGHT is `read`, `write` or `add`. |
 | `%s = window.load TYPE %w` | Copy a single word from a read window into a field of the same type. |
 | `%s = window.sum TYPE %w` | Sum a read window into a field belonging to its borrower. |
+| `%s = window.sum TYPE %w on all` | Broadcast the borrower's sum as a full field. |
 | `window.put i64 K to %w` | Fill a write window with the literal K. |
 | `window.add i64 ARG to %w` | Snapshot one scalar per contributor and queue it for each element of the additive window. |
 | `close %w` | Consume this handle. The last additive handle on the allocation commits the group and returns all its loans. |

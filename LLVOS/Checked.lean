@@ -297,7 +297,7 @@ end Env
              else "field.add requires two full fields")
     fresh env dest (.field .all .owned)
   | .broadcast dest src =>
-    unless (← field env src).1 == .one 0 do throw "broadcast requires a PID 0 result"
+    unless (← field env src).1 != .all do throw "broadcast requires a single-PID result"
     fresh env dest (.field .all .owned)
   | .reduce dest src | .fpReduce dest src _ =>
     unless (← field env src).1 == .all do throw "reduction needs a full field"
@@ -319,7 +319,7 @@ def checkSequence (p : Program) : Except String Unit := do
     match op with
     | .broadcast _ src =>
       unless i > 0 && (match p.ops[i-1]? with
-        | some (.reduce id _) | some (.fpReduce id ..) => id == src
+        | some (.reduce id _) | some (.fpReduce id ..) | some (.memory (.sum _ id)) => id == src
         | _ => false) do throw "broadcast must follow its reduction"
     | .memory (.startRead id v) =>
       match p.ops[i+1]? with

@@ -540,7 +540,7 @@ static void reduce(Runtime *rt, Word step, Word dest, Word src, Word root, Word 
     });
 }
 
-// The preceding reduction has already rounded the root. Broadcast its
+// The reduction or Window borrower has already rounded the result. Broadcast its
 // representation to every rank (including empty ones) without arithmetic.
 static void broadcast(Runtime *rt, Word step, Word dest, Word src, Word root, Word type,
                       const Word *pids, Word count) {
@@ -554,7 +554,7 @@ static void broadcast(Runtime *rt, Word step, Word dest, Word src, Word root, Wo
         const auto &source = *rt->fields.at(src);
         const bool owner = rt->world.rank == static_cast<int>(root);
         require(source.size() == (owner ? 1u : 0u), "invalid broadcast source");
-        Word value = owner ? source.at(0) : 0;
+        Word value = owner ? source.begin()->second : 0;
         checkBits(type, value);
         rt->world.lifetimeTrace.event("broadcast", step, dest, src, root, type);
         if (type == f32) {

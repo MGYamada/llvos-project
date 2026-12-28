@@ -177,7 +177,8 @@ def parse (s : Mixed.Source) : Except Diagnostic Syntax := do
           buffers := buffers.insert dst buffers.size
         if scalar && (l.words.head? != some "broadcast root" || integerReduction) then
           regs ← l.check (SSA.Text.defineName regs labels dst)
-      integerReduction := l.words[2]? == some "reduce.add" && l.words[3]? == some "i64"
+      integerReduction := l.words[2]?.any (["reduce.add", "window.sum"].contains ·) &&
+        l.words[3]? == some "i64"
   let explain := fun d : Diagnostic => Id.run do
     if d.code matches .invalidReference then
       if let some name := d.names.head? then

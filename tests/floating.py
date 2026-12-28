@@ -421,6 +421,37 @@ def convergence(c):
         check(results.count(7) == 1 and results.count("f0x3f10000000000000") == 4, results)
 
 
+    source = (ROOT / "examples/region-converge.llo").read_text()
+    image = c.build("region-converge", source)
+    for n, options in [(1, {}), (3, {}), (4, {"LLVOS_PLACEMENT": "1,1,3,0,3"})]:
+        out, _, capture = c.launch(image, n, **options)
+        values = [v for stream in rows(out).values() for _, v in stream]
+        check(values.count(7) == 1 and values.count("f0x3f117b0000000000") == 5, out)
+        if n == 4:
+            # The borrower is PID 2 on rank 3. Rank 2 owns no PIDs.
+            records = events(capture, 2, "broadcast")
+            check(len(records) == 14 and records[-2][2] == 3, records)
+
+    integer = """system @s = grid 2 2
+define llo @boot() {
+  %a = alloc i64 7 across all
+  %t = launch @identity(i64 %index) write %a
+  wait %t
+  %w = borrow.window read %a from 2 count 5 on 3
+  %s = window.sum i64 %w on all
+  close %w
+  %more = add i64 %s, 1
+  %j = spawn @identity(i64 %more) on all
+  wait %j
+  print i64 %s
+  release %a
+  ret void
+}"""
+    out, _, _ = c.launch(c.build("window-replica", integer), 3, LLVOS_PLACEMENT="0,2,0,2")
+    check(len(rows(out)) == 4 and all([v for _, v in row] == [21, 20]
+                                      for row in rows(out).values()), out)
+
+
 def region_sums(c):
     for ty, fmt, nan, canonical, minus in [
         ("f32", "f", "7f800123", "7fc00000", "80000000"),
@@ -471,6 +502,15 @@ define llo @boot() {{
                 out, _, _ = c.launch(image, n, **options)
                 stream, = rows(out).values()
                 check([v for _, v in stream] == expected, (ty, n, out, expected))
+
+
+        # Broadcasting preserves the same pair tree and singleton payload.
+        shared = source.replace("PIDS", "7").replace("on 0 via messages", "on 4 via messages")
+        shared = re.sub(r"window.sum (f.. )(%w\d+)", r"window.sum \1\2 on all", shared)
+        out, _, _ = c.launch(c.build(f"shared-sum-{ty}", shared), 4, LLVOS_PLACEMENT="3,0,3,2,1,0,3")
+        check(len(rows(out)) == 7, out)
+        for (_, pid), stream in rows(out).items():
+            check([v for _, v in stream] == (expected if pid == 0 else expected[:5]), out)
 
 
 def all_reduce(c):
