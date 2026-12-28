@@ -230,12 +230,17 @@ def replicated (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
     (dest src : Nat) (root : S.Node) : Prop :=
   let pid := plan.transport.index root
   let bits := valueAt inputs src pid
-  let window := plan.steps.any fun step => match step with
-    | .memory (.sum _ id) => id == src
-    | _ => false
-  (window = true ∨ pid = 0) ∧ plan.ty dest = plan.ty src ∧
+  let window := plan.steps.findSome? fun step => match step with
+    | .memory (.sum handle id) => if id == src then some handle else none
+    | _ => none
+  let correctRoot := match window with
+    | none => pid == 0
+    | some handle => plan.steps.any fun step => match step with
+      | .memory (.borrow id w) => id == handle && w.user == .one pid
+      | _ => false
+  correctRoot = true ∧ plan.ty dest = plan.ty src ∧
   inputs.lookup src pid = some bits ∧
-  located actual "root" src = (if window then [] else [(plan.transport.rank root, 0, bits)]) ∧
+  located actual "root" src = (if window.isSome then [] else [(plan.transport.rank root, 0, bits)]) ∧
   ∀ r ∈ List.finRange n,
     entries (actual r) "published" dest = (fiber plan r).map (·, bits) ∧
     ∀ pid ∈ fiber plan r, inputs.lookup dest pid = some bits

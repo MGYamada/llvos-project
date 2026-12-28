@@ -148,6 +148,8 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
     | .resource l arg =>
       if let dst :: "=" :: "borrow.window" :: "read" :: src :: "from" :: offset :: "count" :: len :: rest := l.words then
         if offset.startsWith "%" then
+          unless rest.head? == some "on" do
+            throw <| SSA.Text.syntaxAt l "expected 'on PID' after window count"
           let some reg := arg | throw <| (diagnostic .invalidReference
             s!"expected a uniform i64 register for window offset {offset}" [offset]).onLine n
           let count ← l.check (Parser.number len (2^60-1))
@@ -205,6 +207,11 @@ private def privateError? (syn : Syntax) (idx : SSA.Index) : Option Diagnostic :
       else entries := entries.set! j (some owners)
   return none
 
+private def Step.definesRegister : Step → Bool
+  | .read .. => true
+  | .scalar a => a.scalar
+  | _ => false
+
 private def locate (syn : Syntax) (idx : SSA.Index) (code : Code) (msg : String) : Diagnostics := Id.run do
   let d := diagnostic .resourceState msg
   if msg.contains "private" || msg.contains "inconsistent resource invariant" then
@@ -225,6 +232,21 @@ private def locate (syn : Syntax) (idx : SSA.Index) (code : Code) (msg : String)
   let some index := decimalNat? (rest.takeWhile Char.isDigit).toString | return d.single
   let some b := syn.locations[index]? | return d.single
   let mut line := b.term.number
+  -- The scalar graph cannot see operands of resource instructions.
+  -- Replay their use positions only when the numeric checker rejects one.
+  if msg.contains "type or dominance" then
+    if let .ok defs := SSA.infer syn.graph 3 then
+      let mut pos := 1
+      for (n, step) in syn.steps[index]! do
+        if let .resource l (some (.reg id)) := step then
+          unless SSA.available defs idx index pos (.int 64) (.reg id) do
+            let words := (b.body.find? (·.number == n)).map (·.words) |>.getD l.words
+            let name := (words.find? fun x => syn.registers[x]? == some id).getD ""
+            let role := if l.words.contains "borrow.window" then "window offset" else "worker input"
+            return ((diagnostic .typeMismatch
+              s!"{role} {name} requires a dominating i64 register (type or dominance)" [name]
+              (some s!"Define {name} as an i64 before this instruction on every incoming path")).onLine n).single
+        if step.definesRegister then pos := pos + 1
   if msg.startsWith "rank-dependent worker input" || msg.startsWith "rank-dependent window offset" then
     -- Only on rejection, recover the first marked argument from the same
     -- analysis as Protocol.splits. Earlier launches may be uniform.
@@ -261,11 +283,7 @@ private def invalidSSA (syn : Syntax) (source : Parser.Source) (msg : String) : 
         return {d with reason := s!"{msg} at {loc.name}", line := some line.number}.single
     let mut k := 0
     for (line, step) in syn.steps[i]! do
-      let scalar := match step with
-        | .read .. => true
-        | .scalar a => a.scalar
-        | _ => false
-      if !scalar then continue
+      if !step.definesRegister then continue
       let (_, e) := b.body[k]!
       k := k+1
       unless SSA.legal true e && e.uses.all (fun x => SSA.available defs idx i k x.1 x.2) do

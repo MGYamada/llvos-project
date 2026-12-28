@@ -552,7 +552,6 @@ def convergence(c):
         results = [v for stream in rows(out).values() for _, v in stream]
         check(results.count(7) == 1 and results.count("f0x3f10000000000000") == 4, results)
 
-
     source = (ROOT / "examples/region-converge.llo").read_text()
     image = c.build("region-converge", source)
     for n, options in [(1, {}), (3, {}), (4, {"LLVOS_PLACEMENT": "1,1,3,0,3"})]:
@@ -563,6 +562,22 @@ def convergence(c):
             # The borrower is PID 2 on rank 3. Rank 2 owns no PIDs.
             records = events(capture, 2, "broadcast")
             check(len(records) == 14 and records[-2][2] == 3, records)
+            # Claim that PID 0's owner broadcast the residual. Both
+            # the bits and every recorded destination stay unchanged.
+            trace = capture / "rank-2.llvproto"
+            original = trace.read_text()
+            lines = original.splitlines()
+            i = next(i for i, s in enumerate(lines) if s.startswith("broadcast "))
+            words = lines[i].split()
+            check(words[4] == "3", lines[i])
+            words[4] = "1"
+            lines[i] = " ".join(words)
+            trace.write_text("\n".join(lines) + "\n")
+            try:
+                run([c.compiler, "--check-traces", image[0], n, capture, "--lifetime"],
+                    env=c.settings(**options), success=False)
+            finally:
+                trace.write_text(original)
 
     integer = """system @s = grid 2 2
 define llo @boot() {

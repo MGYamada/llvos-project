@@ -21,8 +21,9 @@ require at least version 8. Replication records a `broadcast` on every
 rank and one `published` value per local PID. For a reduction the root
 is PID zero. For `window.sum … on all` the root is the borrowing PID,
 and the result is recorded in the Window stream. Combined replay checks
-the concrete read and every published copy. Dynamic read offsets and
-replicated window sums require version 9.
+the concrete read and every published copy. Dynamic read offsets,
+replicated window sums, extended bulk arguments, square roots and
+imported floating graphs require version 9.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -134,10 +135,11 @@ destination PID. A peer is a physical rank.
 | `completed` | issue step, request count | All requests for a nonempty remote group completed |
 | `received` | header, peer, tag, count, value, issue step | Actual status, `MPI_Get_count` and received word in request order |
 | `join` | expected, discard, local, total | Membership counts passed to and returned by `MPI_Allreduce` |
-| `published` | PID, value | Actual local field after a wait (including print-and-discard), pointwise operation or shard sum (including empty shards) |
+| `published` | PID, value | Actual local field after a wait (including print-and-discard), pointwise operation, broadcast or shard sum (including empty shards) |
 | `term` | input, PID, value, running sum | One local contribution to `reduce.add i64` |
 | `reduce` | input, root, count, partial | Completed `MPI_Reduce` with the local unsigned partial |
-| `root` | PID, value | Published result on the owner of logical PID zero |
+| `root` | PID, value | Published reduction result on the owner of logical PID zero |
+| `broadcast` | input, root rank, type, value | Result copied from the owner of PID zero or of the window borrower |
 | `memory` | opcode | Position of a memory callback relative to joins and reductions |
 
 The [adapter](../native/Runtime.cpp) reads receive buffers only after

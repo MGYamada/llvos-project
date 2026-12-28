@@ -369,6 +369,9 @@ define llo @boot() {
         path.write_text(source.replace(old, new))
         _, error = run([c.compiler, "--check", path], env=c.env, success=False)
         check(reason in error, error)
+        if reason == "type or dominance":
+            line = next(i for i, s in enumerate(source.splitlines(), 1) if "launch @mix" in s)
+            check(f"line {line}" in error and "worker input %a" in error, error)
     print("Uniform registers, literals, indices and purely local inputs passed", flush=True)
 
 

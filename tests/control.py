@@ -1,6 +1,7 @@
 """Data-dependent LLVM control, linear rights and independent MPI evidence."""
 
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -8,7 +9,7 @@ import tempfile
 from field_add import adjacency
 from launch import Campaign
 from native import ROOT, check, rows, run
-from stencil import checksum
+from stencil import bits, checksum, pair_sum
 
 
 def example(name):
@@ -49,7 +50,6 @@ def values(output):
 
 
 def block_windows(c):
-    import struct
     source = example("window-blocks")
     loop = c.build("blocks", source)
     out, _, capture = c.launch(loop, 3)
@@ -63,7 +63,10 @@ def block_windows(c):
     path = c.root / "unrolled.llo"
     path.write_text(flat)
     baseline, _ = run([c.compiler, "--run-ref", path, 3], env=c.env)
-    expected = ["f0x" + struct.pack(">d", 65536*k + 32640).hex() for k in range(256)]
+    expected = bits([pair_sum([math.sqrt(i) for i in range(k, k+256)]) for k in range(0, 65536, 256)])
+    # Independently rounded checkpoints from the LLVM compatibility design.
+    check([expected[i] for i in (0, 1, 255)] ==
+          ["f0x40a544ec3a9a7344", "f0x40b37d82b2245ead", "f0x40eff7f6a828beba"], expected[:2])
     check(values(out) == values(baseline) == expected, values(out)[:4])
     for rank in range(3):
         flow = [e.split()[3:] for e in events(capture, rank) if e.startswith("flow-window ")]
@@ -119,7 +122,11 @@ entry:
     bad(c, view.replace("write %lo", "write %hi"), "conflicts")
     bad(c, view.replace("240, 4", "%rank, 4"), "rank-dependent window offset")
     bad(c, view.replace("%off count", "%missing count"), "uniform i64")
-    bad(c, view.replace("add i64 240, 4", "add i32 240, 4"), "i64")
+    line = next(i for i, s in enumerate(view.splitlines(), 1) if " from %" in s)
+    wrong_type = bad(c, view.replace("add i64 240, 4", "add i32 240, 4"), "i64")
+    check(wrong_type["line"] == line and wrong_type["names"] == ["%off"], wrong_type)
+    duplicate = bad(c, view.replace("count 70", "count 70 from 1 count 80"), "on PID")
+    check(duplicate["line"] == line, duplicate)
     bad(c, view.replace("count 70", "count 759"), "outside slice")
     bad(c, view.replace("count 70", "count %off"))
     bad(c, one.replace("count 1", "count 2"), "requires one word")

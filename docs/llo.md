@@ -254,8 +254,8 @@ For branches, loops and `select`, write the function and its callees as
 The translation uses `llvm.sqrt.f32` or `llvm.sqrt.f64` for square roots.
 
 All arithmetic and conversions round at the declared precision. Signed
-zeros, signed infinities and gradual underflow are supported. An arithmetic
-or conversion result that is NaN becomes the canonical quiet NaN above.
+zeros, signed infinities and gradual underflow are supported. A worker
+canonicalizes a NaN from arithmetic or conversion once at its return.
 Copies, including identity workers and exchanges, preserve all bits of
 the input, even a signaling NaN. Workers and fields store one 64-bit word.
 An `f32` occupies its low 32 bits with the high 32 bits zero.
@@ -453,8 +453,9 @@ A borrow can narrow the interval with `from OFFSET count LENGTH` before
 intersection anywhere rejects the entire borrow.
 
 A read offset can also be a uniform `i64` register. In
-[window-blocks.llo](../examples/window-blocks.llo) one loop reads 256
-successive blocks. The positive count stays literal. A dynamic read holds
+[window-blocks.llo](../examples/window-blocks.llo) one launch computes
+65,536 square roots and a loop sums 256 successive blocks of 256 values.
+The positive count stays literal. A dynamic read holds
 a read loan on the entire named slice until `close`. Use `split` first to
 keep a disjoint part available for writing. Before each transfer all ranks
 check the offset for agreement and require `offset ≤ slice length − count`

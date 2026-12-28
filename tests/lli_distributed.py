@@ -182,7 +182,8 @@ def main(tools, stock, mpi):
         for name, n, settings in [("control", 3, {}), ("floating", 3, {}),
                                   ("jacobi-f64", 2, {}), ("shared", 3, {}),
                                   ("sqrt-loop", 3, {}), ("leapfrog", 4, {}),
-                                  ("wave", 3, {}), ("ssh", 2, {}),
+                                  ("wave", 3, {}), ("ssh", 2, {}), ("window-blocks", 3, {}),
+                                  ("region-converge", 4, {"LLVOS_PLACEMENT": "1,1,3,0,3"}),
                                   ("decision", 4, {"LLVOS_PLACEMENT": "3,0,2,3,0"})]:
             source = examples / (name + ".llo")
             image = root / (name + ".bc")
@@ -219,6 +220,18 @@ def main(tools, stock, mpi):
         for flag in ([], ["--llvos-broadcast"]):
             refuse(["-n", 3, lli, *flag, ROOT / "tests/invalid/partial-cotangent.llo"], "close %second")
         refuse(["-n", 3, lli, "--llvos-broadcast", missing], "cannot open input")
+        # All ranks must leave the JIT together on a dynamic bounds error,
+        # including idle ranks that never own a piece of the read window.
+        first = root / "past-end.llo"
+        text_range = (examples / "window-blocks.llo").read_text().replace(
+            "65536", "256").replace("ring 5", "ring 2").replace("mul i64 %k, 256", "add i64 %k, 1")
+        first.write_text(text_range)
+        past = root / "past-end.bc"
+        run([opt, "-O2", first, "-o", past], env=env)
+        number = next(i for i, line in enumerate(text_range.splitlines(), 1) if " from %" in line)
+        for mode in (["--llvos-broadcast"], []):
+            refuse(["-n", 3, lli, *mode, past],
+                   f"line {number}: read window iteration 1, offset 1 count 256 outside slice of length 256")
         refuse(["-n", 1, lli, bc, ":", "-n", 1, "env", f"LLVOS_JIT_DUMP={missing}",
                 lli, bc], "rank 1 preparation failed: cannot write")
         unknown = root / "undefined.llo"

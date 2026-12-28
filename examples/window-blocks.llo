@@ -1,9 +1,13 @@
-; Sum 256 blocks of 256 elements with one read instruction.
+; Sum square roots in 256 blocks of 256 elements with one read instruction.
 system @cells = ring 5
 
-define f64 @sample(i64 %i) {
-  %x = uitofp i64 %i to f64
-  ret f64 %x
+declare double @llvm.sqrt.f64(double)
+
+define double @sample(i64 %i) {
+entry:
+  %x = uitofp i64 %i to double
+  %y = call double @llvm.sqrt.f64(double %x)
+  ret double %y
 }
 
 define llo @boot() {
