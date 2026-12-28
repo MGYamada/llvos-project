@@ -67,12 +67,15 @@ def read (bytes : ByteArray) (keepGraph := false) (linking := false) :
           let p ← (Input.ofImage (s.drop 1).toString).mapError fun e =>
             (diagnostic .syntaxError s!"invalid LLVOS image: {e}. Reassemble the source").single
           return (p, s.startsWith "2")
-      if binary then
-        let ir ← Reader.disassemble bytes
-        return ir.mapError Diagnostic.single |>.map (fun s => (.llvm s, false))
+  -- llvm-dis can print an invalid module. Check the recovered IR just like text.
+  let ir ← if binary then
+      match ← Reader.disassemble bytes with
+      | .ok ir => pure ir
+      | .error d => return .error d.single
+    else pure bytes
   -- Reader.link already verifies the input while producing its object.
-  if linking then return .ok (.llvm bytes, false)
-  return (← checkHost bytes).map (·, false)
+  if linking then return .ok (.llvm ir, false)
+  return (← checkHost ir).map (·, false)
 
 @[export llvos_is_source]
 def isSource (bytes : ByteArray) : Bool :=

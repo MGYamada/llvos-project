@@ -46,7 +46,9 @@ endings. Quoted names, strings, comments and ordinary functions called
 are part of the common CLI. Every valid textual module for the pinned
 LLVM reader is in scope. A discrepancy is a compatibility bug.
 [The differential tests](../tests/llvm_input.py) exercise a finite corpus.
-For ordinary bitcode the native build uses `llvm-dis` to recover the IR.
+For ordinary bitcode the native build uses `llvm-dis` to recover the IR
+and verifies it with the same assembler before reporting success or
+emitting IR. Linking performs that verification during object generation.
 
 Host compilation uses `llc -filetype=obj -relocation-model=pic` on the
 verified bitcode and the system linker driver. It adds no LLVOS or MPI

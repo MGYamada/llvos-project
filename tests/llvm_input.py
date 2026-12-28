@@ -54,10 +54,37 @@ INVALID = [
 ]
 
 
+def check_host_bitcode(root, llvm, env):
+    src, bc = root / "phi.ll", root / "phi.bc"
+    # Both predecessors must be listed. Disassembly alone accepts the broken PHI.
+    for valid in (True, False):
+        src.write_text(HELLO if valid else HELLO.replace(", [ %argc, %g ]", ""))
+        run([llvm / "llvm-as", "--disable-verify", src, "-o", bc])
+        run([llvm / "llvm-dis", bc, "-o", "-"])
+        for path in (src, bc):
+            out, err = run([CLI, "--check", path], env=env, success=valid)
+            check((out == f"{path}: OK\n" and not err) if valid else
+                  (not out and "PHINode" in err), (out, err))
+            out, err = run([CLI, "--check", path, "--json"], env=env, success=valid)
+            result = json.loads(out)
+            check(not err and result["status"] == ("accepted" if valid else "rejected"), result)
+            if not valid:
+                diag, = result["diagnostics"]
+                check(diag["code"] == "syntax" and "PHINode" in diag["message"], result)
+            out, err = run([CLI, "--emit-llvm", path, 1, 0], env=env, success=valid)
+            check(("phi i32" in out and not err) if valid else
+                  (not out and "PHINode" in err), (out, err))
+        if not valid:
+            exe = root / "broken"
+            _, err = run([CLI, bc, "-o", exe], env=env, success=False)
+            check("PHINode" in err and not exe.exists(), err)
+
+
 def main(config, llvm, cc):
     env = dict(os.environ, LLVOS_LINK_CONFIG=config)
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
+        check_host_bitcode(root, llvm, env)
         generated, _ = run([CLI, "--emit-llvm", ROOT / "examples/memory.llo", 2, 0], env=env)
         for source in [*MODULES, *INVALID, generated]:
             for ext in (".ll", ".llo"):
@@ -153,7 +180,7 @@ define llo @boot() {
         src.write_text("define llo @boot() {\nwait %bad\nret void\n}\n")
         out, _ = run([CLI, "--check", src, "--json"], success=False, env=env)
         check(json.loads(out)["diagnostics"][0]["code"] == "unknown-ticket", out)
-    print("Checked .ll/.llo parity, IR preservation, diagnostics and host execution")
+    print("Checked .ll/.llo/.bc parity, IR preservation, diagnostics and host execution")
 
 
 if __name__ == "__main__":
