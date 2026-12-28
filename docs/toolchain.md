@@ -87,9 +87,14 @@ interactive terminals follow the stock tool path in automatic mode.
 llvos-as examples/llvm-worker.llo -o - | llvos-opt -O2 -o - | mpiexec -n 3 llvos-lli --llvos-broadcast -
 ```
 
+MPICH 5.0.3 on Linux has been observed to drop piped or redirected input
+above about 64 KiB before LLVOS starts. For larger programs, write the
+bitcode to a file on rank zero's host and use
+`mpiexec -n 3 llvos-lli --llvos-broadcast job.bc`.
+
 ## Choosing optimizer passes
 
-For `llvos-opt`, a file, an explicit `-` and an omitted input name use
+For `llvos-opt`, a file, `-`, `/dev/stdin`, `/dev/fd/0` and an omitted input name use
 the same checks on distributed source, bitcode and disassembled IR.
 In a pipeline you can write either `llvos-opt -O2 - -o -` or
 `llvos-opt -O2 -o -`. The compatibility alias `opt` uses the same rules.
@@ -105,7 +110,8 @@ The `-p` spelling and a separate pipeline argument also work, for example
 on stdout and describes the distributed choices on stderr. The alias
 `opt --print-passes` preserves LLVM's output on both streams.
 
-For stdin, LLVOS asks the configured `opt` to check unfamiliar options
+LLVOS asks the configured `opt` to distinguish separate option values
+from input filenames and, for stdin, to check unfamiliar options
 before reading the stream. An invalid value such as `--time-passes=bad`
 gets LLVM's diagnostic even while the writer keeps the pipe open. This
 extra check skips commands that load plugins, which can define options

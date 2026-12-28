@@ -15,11 +15,15 @@ struct Options {
     bool perRank = false;
     bool o2 = false;
     bool passthrough = false;
+    bool ambiguous = false;
     Args unsupported;
+
+    std::string inputFile(const Args &args) const;
 };
 
 std::string llvmTool(const std::string &command);
-Options options(const Args &args, const std::string &tool);
+using TakesValue = bool (*)(const std::string &, const std::string &);
+Options options(const Args &args, const std::string &tool, TakesValue takesValue = nullptr);
 void requireSupported(const Options &opts, const std::string &tool);
 fs::path driver();
 fs::path stockPath(const std::string &tool);

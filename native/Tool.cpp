@@ -33,6 +33,12 @@ bool optRejects(const Args &flags) {
     return status != 0;
 }
 
+// A required operand makes the first parse fail and the second succeed.
+// Do not teach the driver a second, incomplete table of LLVM options.
+bool takesValue(const std::string &flag, const std::string &word) {
+    return optRejects({flag}) && !optRejects({flag, word});
+}
+
 // Rewind a consumed pipe (including arbitrary binary input) or supply LLVM
 // with the generated IR. No filename is exposed to LLVM or left on disk.
 void supply(const std::string &bytes) {
@@ -69,12 +75,17 @@ int main(int argc, char **argv) {
         }
         if (tool != "llvm-as" && tool != "opt" && tool != "lli")
             throw std::runtime_error("unknown tool");
-        const auto opts = options(args, tool);
-        file = opts.input ? args[opts.input] : "-";
+        const auto opts = options(args, tool, takesValue);
+        file = opts.inputFile(args);
+        if (opts.passthrough || (file == "-" && isatty(STDIN_FILENO)))
+            stock(std::move(args), tool);
         if (tool == "opt" && file == "-" && !opts.unsupported.empty() && optRejects(opts.unsupported))
             stock(std::move(args), tool);
         std::string bytes;
         try {
+            // Ambiguous options may have bypassed the driver's regular-file filter.
+            std::error_code ec;
+            if (file != "-" && !fs::is_regular_file(file, ec)) stock(std::move(args), tool);
             bytes = llvos::readInput(file);
         } catch (const std::system_error &) {
             if (file != "-") stock(std::move(args), tool);

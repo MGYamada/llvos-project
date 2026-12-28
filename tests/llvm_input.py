@@ -74,6 +74,9 @@ def check_host_bitcode(root, llvm, env):
             out, err = run([CLI, "--emit-llvm", path, 1, 0], env=env, success=valid)
             check(("phi i32" in out and not err) if valid else
                   (not out and "PHINode" in err), (out, err))
+        if valid:
+            check(out.startswith("; ModuleID = 'input.bc'") and
+                  out == run([CLI, "--emit-llvm", bc, 1, 0], env=env)[0], out)
         if not valid:
             exe = root / "broken"
             _, err = run([CLI, bc, "-o", exe], env=env, success=False)

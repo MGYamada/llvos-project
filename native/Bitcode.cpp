@@ -22,6 +22,21 @@ std::string pack(const Program &program) {
            std::to_string(program.image.size()) + "|" + program.image;
 }
 
+// Bound recursion before calling the Lean JSON reader on a native thread.
+// Leave syntax and schema checking to the reader, including escaped strings.
+void checkDepth(std::string_view image) {
+    unsigned depth = 0;
+    bool quoted = false, escaped = false;
+    for (const char c : image) {
+        if (escaped) escaped = false;
+        else if (quoted && c == '\\') escaped = true;
+        else if (c == '"') quoted = !quoted;
+        else if (!quoted && (c == '[' || c == '{')) {
+            if (++depth > 64) invalid("image nested too deeply");
+        } else if (!quoted && (c == ']' || c == '}') && depth) --depth;
+    }
+}
+
 Program unpack(std::string_view bytes) {
     auto field = [&]() {
         const auto end = bytes.find('|');
@@ -36,6 +51,7 @@ Program unpack(std::string_view bytes) {
     if (policy != "0" && policy != "2") invalid("unknown JIT policy");
     if (size != std::to_string(bytes.size()) || bytes.empty()) invalid("wrong image length");
     if (bytes.find('\0') != bytes.npos) invalid("embedded zero byte");
+    checkDepth(bytes);
     Program program{std::string(bytes), policy == "2"};
     if (kind != (bytes.substr(0, 11) == "{\"control\":" ? "C" : "P"))
         invalid("wrong program kind");

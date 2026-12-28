@@ -59,10 +59,15 @@ fs::path stockPath(const std::string &tool) {
     execute(path, std::move(args));
 }
 
+std::string Options::inputFile(const Args &args) const {
+    if (!input || args[input] == "/dev/stdin" || args[input] == "/dev/fd/0") return "-";
+    return args[input];
+}
+
 // This is not a second LLVM option parser. Only intercept unambiguous
 // single-input invocations. Let LLVM handle informational flags, response
 // files, other tool modes, diagnostics and the complete ordinary CLI.
-Options options(const Args &args, const std::string &tool) {
+Options options(const Args &args, const std::string &tool, TakesValue takesValue) {
     Options result;
     bool positional = false;
     for (size_t i = 1; i < args.size(); ++i) {
@@ -73,7 +78,7 @@ Options options(const Args &args, const std::string &tool) {
             break;
         }
         if (positional || arg.size() < 2 || arg.front() != '-') {
-            if (result.input) result.passthrough = true;
+            if (result.input && !result.ambiguous) result.passthrough = true;
             result.input = i;
             if (tool == "lli") {
                 // Everything after the input belongs to the user's main.
@@ -120,6 +125,13 @@ Options options(const Args &args, const std::string &tool) {
                 arg == "-mcpu" || arg == "-march" || arg == "-data-layout") {
                 if (++i == args.size()) result.passthrough = true;
                 else if (tool == "opt") result.unsupported.back() += "=" + args[i];
+            } else if (tool == "opt" && arg.find('=') == arg.npos && i + 1 < args.size() &&
+                       (args[i + 1] == "-" || args[i + 1].find_first_of("-@") != 0)) {
+                // The driver cannot tell a separate option value from the
+                // input. Defer this decision to the linked reader, even when
+                // the apparent input is the only word (implicit stdin).
+                if (!takesValue) result.ambiguous = true;
+                else if (takesValue(arg, args[i + 1])) result.unsupported.back() += "=" + args[++i];
             }
         }
     }

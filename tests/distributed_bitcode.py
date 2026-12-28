@@ -135,6 +135,38 @@ def main(tools, stock):
         recovered = root / "recovered.ll"
         recovered.write_text(original)
         check_opt_inputs([path, bc, recovered], program)
+        # Separate option values can appear on either side of the input
+        # or constitute the only apparent positional argument.
+        for option, value in [("-pass-remarks-output", root / "remarks.yaml"),
+                              ("-pass-remarks-filter", ".*"), ("-mattr", "+neon")]:
+            for args in ([option, value, bc], [bc, option, value], [option, value, "-"],
+                         [f"{option}={value}", bc], [option, value]):
+                temp.write_bytes(b"unchanged")
+                p = subprocess.run([opt, "-O2", *args, "-o", temp], input=bc.read_bytes(),
+                                   capture_output=True, timeout=20)
+                check(p.returncode == 1 and b"unsupported option" in p.stderr and
+                      option.encode() in p.stderr and temp.read_bytes() == b"unchanged", (args, p))
+        check(not (root / "remarks.yaml").exists(), "option probe wrote remarks")
+        for alias in ("/dev/stdin", "/dev/fd/0"):
+            for exe, flags, source, expected in [(assembler, [], path, "0"), (opt, ["-O2"], bc, "2")]:
+                with source.open("rb") as stream:
+                    subprocess.run([exe, *flags, alias, "-o", temp], stdin=stream, check=True, timeout=20)
+                check(image(temp) == (expected, program), (exe, alias))
+            with bc.open("rb") as stream:
+                p = subprocess.run([opt, "-O3", alias, "-o", temp], stdin=stream,
+                                   capture_output=True, timeout=20)
+            check(p.returncode == 1 and b"unsupported option" in p.stderr, p)
+        legacy = root / "legacy.ll"
+        for policy in ("0", "9"):
+            legacy.write_bytes(b"; caf\xe9\n" + original.replace("|P|0|", f"|P|{policy}|").encode())
+            if policy == "0":
+                run([cli, "--check", legacy])
+                check(run([cli, "--run-ref", legacy, 3])[0] == reference, legacy)
+                run([cli, legacy, "-o", root / "legacy"])
+            else:
+                _, err = run([cli, "--check", legacy], success=False, expected_exit=1)
+                check("unknown JIT policy" in err, err)
+
         kept = root / "retained.ll"
         kept.write_text(original.replace("[1 x ptr] [ptr @__llvos_program]",
                                          "[2 x ptr] [ptr @__llvos_program, ptr @keep]") +
