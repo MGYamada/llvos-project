@@ -227,6 +227,27 @@ define llo @boot() {
         check(diag["line"] == 2 and "lshr" in diag["message"], diag)
 
 
+def shift_errors(c):
+    path = c.root / "shifts.llo"
+    for label in ("", "entry:\n"):
+        for op in ("lshr", "shl", "ashr"):
+            for count, reason in [("%n", "register"), ("64", "outside")]:
+                bad = f"%b = {op} i64 110, {count}"
+                worker = ("define i64 @pick(i64 %x) {\n" + label +
+                          "%n = and i64 %x, 7\n%a = lshr i64 %x, 4\n" + bad +
+                          "\n%c = shl i64 %a, 1\n%d = or i64 %b, %c\nret i64 %d\n}\n")
+                for call in ["%j = spawn @pick(i64 %pid) on all",
+                             "%x = alloc i64 3 across all\n%j = launch @pick(i64 %index) write %x"]:
+                    text = worker + "define llo @boot() {\n" + call + "\nwait %j\nret void\n}\n"
+                    path.write_text(text)
+                    out, _ = run([c.compiler, "--check", path, "--json"], env=c.env, success=False)
+                    d, = json.loads(out)["diagnostics"]
+                    site = text[:text.index("%j =")].count("\n") + 1
+                    check(d["line"] == site or f"called on line {site}" in d["message"], d)
+                    check(bad in d["message"] and reason in d["message"] and "%b" in d["names"], d)
+                    check("literal" in d["suggestion"] and "0..63" in d["suggestion"], d)
+
+
 def dialects(c):
     text = """source_filename = "first
 define llo @boot() {
@@ -441,6 +462,7 @@ define i64 @f(i64 %x) {
         src = "define i64 @main(i64 %x) { ret i64 %x }\n" + boot.replace("@f", "@main")
         c.launch(c.build("entry", src), 2)
         unrelated_shift(c)
+        shift_errors(c)
         dialects(c)
         helpers(c)
         compare_widths(c, assembler, config.with_suffix(".llvm").read_text().splitlines()[1])

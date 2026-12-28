@@ -135,8 +135,10 @@ def parse (text : String) : IO (Except Diagnostic Source) := do
       if d.code matches .invalidArgument then
         let head := (lines.takeWhile (·.number ≤ n)).reverse.find? (·.words.head? == some "define")
         let fn := head.bind fun l => l.words.find? (·.startsWith "@")
-        if dialect.contains n || fn.any (fun name => ((calls boot).lookup name).isSome) then
-          return .error d
+        if let some name := fn then
+          if let some site := (calls boot).lookup name then
+            return .error { d with reason := s!"{name} (called on line {site}): {d.reason}" }
+        if dialect.contains n then return .error d
   let mut llvm := #[]
   let mut simple := #[]
   let mut layout := #[]

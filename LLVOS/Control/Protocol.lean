@@ -334,7 +334,7 @@ def located (src : SourceMap) (n : Nat) (site : Option SourceSite) (msg : String
     let file := if src.file.isEmpty then "" else src.file ++ ": "
     s!"{file}line {s.line}: {msg} ({s.name})"
   | none =>
-    msg ++ s!". To find the source line, run 'llvos --run-ref FILE {n}' with the same LLVOS_PLACEMENT."
+    msg ++ s!". To find the source line, run 'llvos --run-ref FILE.llo {n}' on the original .llo source with the same LLVOS_PLACEMENT."
 
 def checkReads (c : Code) (src : SourceMap) (i : Nat) {n : Nat}
     (owner : Nat → Fin n) (rank : Option Nat) : Except String Unit := do

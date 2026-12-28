@@ -416,7 +416,7 @@ join:
         check(f"{path}: line 8:" in err and "%peek" in err and "%v" in err
               and "rank 1 cannot read PID 0 in block 1" in err, err)
     _, log, _ = c.launch(image, 2, reject="cannot read PID 0")
-    check("llvos --run-ref FILE 2" in log and "LLVOS_PLACEMENT" in log, log)
+    check("llvos --run-ref FILE.llo 2" in log and "original .llo" in log and "LLVOS_PLACEMENT" in log, log)
     _, _, capture = c.launch(image, 2, LLVOS_PLACEMENT="1,0")
     # Renaming the source and shifting every line preserves the numeric image.
     renamed = c.root / "renamed.llo"

@@ -119,7 +119,13 @@ def phisOK (g : Graph) (idx : Index) (defs : Defs) : Bool :=
 def operands (g : Graph) (idx : Index) (defs : Defs) (boot : Bool) : Except String Unit := do
   for b in g, i in [:g.size] do
     for (_, e) in b.body, k in [1:b.body.size+1] do
-      unless legal boot e do throw s!"invalid cast, shift or external operation in block {i}"
+      unless legal boot e do
+        let reason := match e with
+          | .binary op bits _ (.reg _) => s!"{repr op} requires a literal shift count in 0..{bits-1}"
+          | .binary op bits _ (.lit n) => s!"{repr op} shift count {n} is outside 0..{bits-1}"
+          | .cast .. => "invalid cast"
+          | _ => "invalid external operation"
+        throw s!"{reason} in block {i}, instruction {k}"
       for (bits, v) in e.uses do use defs idx i k bits v
     for (bits, v) in b.exit.uses do use defs idx i (b.body.size+1) bits v
     match b.exit with

@@ -428,7 +428,7 @@ def forms : String → List String
   | "shard.sum" => ["%v = shard.sum i64 %region"]
   | "shard.fill" => ["shard.fill i64 %field to %region"]
   | "window.load" => ["%v = window.load TYPE %w"]
-  | "window.sum" => ["%v = window.sum i64 %w"]
+  | "window.sum" => ["%v = window.sum TYPE %w"]
   | "window.put" => ["window.put i64 LITERAL to %w"]
   | "window.add" => ["window.add i64 ARG to %w"]
   | "close" => ["close %w"]
@@ -471,8 +471,10 @@ def findWorker (p : Parser.Source) (fn : String) : Except Diagnostic (Nat × Wor
 
 def memoryType (op ty : String) : Except Diagnostic Unit := do
   unless ty == "i64" do
-    throw <| diagnostic .typeMismatch s!"{op} requires i64, got {ty}" []
-      (some "Use i64 for this operation. Read a single floating word with 'window.load'")
+    let hint := if op == "shard.sum" && ["f32", "f64"].contains ty then
+        s!"Borrow a read window %w on the region and use 'window.sum {ty} %w'"
+      else "Use i64 for this operation. Read a single floating word with 'window.load'"
+    throw <| diagnostic .typeMismatch s!"{op} requires i64, got {ty}" [] (some hint)
 
 def memoryWorker (p : Parser.Source) (c : Context) (fn ty dst : String) (index : Bool)
     (input : Option String := none) (center := false) : Except Diagnostic (Nat × ScalarType) := do
@@ -525,6 +527,9 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
     return .stencil job dst (← memoryWorker p c fn ty dst false (some src)).1
   | [v, "=", "launch", fn, "(", ty, x, ")", "write", dst] =>
     let (k, argTy) ← memoryWorker p c fn ty dst (x == "%index")
+    if (c.view x).toOption.isSome then
+      throw <| diagnostic .invalidArgument s!"{x} is a region, not a scalar input" [x]
+        (some s!"Use '{ty} neighbors {x}' for the neighbor sum or '{ty} neighbors {x}, {ty} {x}' with a two-argument worker for its own element")
     let arg ← if x == "%index" then pure none
       else if argTy.isFloat then some <$> Parser.typedLiteral argTy x
       else some <$> literalArg x "launch takes a literal or %index, or use neighbors %input for a stencil"
@@ -548,7 +553,8 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
     let actual := w.view.ty
     unless (← Parser.scalarType ty) == actual do
       throw <| diagnostic .typeMismatch s!"incompatible read of {actual} window {win}" [win]
-        (some s!"Use 'window.load {actual} {win}' for a single word")
+        (some (if w.view.count == 1 then s!"Use 'window.load {actual} {win}' for a single word"
+          else s!"Use 'window.sum {actual} {win}' to sum the read window"))
     if load && w.view.count != 1 then
       throw <| diagnostic .invalidRange "window.load requires one word" [win]
         (some "Borrow a range with 'from OFFSET count 1'")

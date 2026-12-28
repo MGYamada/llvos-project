@@ -120,7 +120,14 @@ private def fpOp? : String → Option FPOp
   | "fdiv" => some .div
   | _ => none
 
-private def calculation (env : Registers) (rhs : List String) :
+def shiftError (dst op ty x y : String) (bits : Nat) : Diagnostic :=
+  let range := s!"0..{bits-1}"
+  let problem := if y.startsWith "%" then s!"register {y} is not a literal shift count"
+    else s!"shift count {y} is outside {range}"
+  diagnostic .invalidArgument s!"{dst} = {op} {ty} {x}, {y} — {problem}" [dst, y]
+    (some s!"Use a literal shift count in {range}, below the {bits}-bit operand width")
+
+private def calculation (env : Registers) (dst : String) (rhs : List String) :
     Except Diagnostic (Calculation × ScalarType) := do
   if let op :: flag :: _ := rhs then
     if (fpOp? op).isSome && ["fast", "reassoc", "contract", "nnan", "ninf", "nsz", "arcp", "afn"].contains flag then
@@ -131,7 +138,12 @@ private def calculation (env : Registers) (rhs : List String) :
     let ty ← scalarType ty
     unless ty.isFloat do throw <| diagnostic .typeMismatch "fcmp olt needs f32 or f64 operands"
     return (.olt ty (← operand env ty x) (← operand env ty y), .i64)
+  | ["fcmp", pred, ty, x, ",", y] =>
+    let hint := if pred == "ogt" then s!"Swap the operands and use 'fcmp olt {ty} {y}, {x}'"
+      else "LLO workers support 'fcmp olt TYPE VALUE, VALUE'"
+    throw <| diagnostic .invalidArgument s!"unsupported fcmp predicate '{pred}'" [x, y] (some hint)
   | [op, ty, x, ",", y] =>
+    let name := ty
     let ty ← scalarType ty
     if let some fp := fpOp? op then
       unless ty.isFloat do
@@ -143,7 +155,7 @@ private def calculation (env : Registers) (rhs : List String) :
       throw <| diagnostic .typeMismatch s!"{op} requires i64, got {ty}" []
         (some "Use i64 operands or a floating operation such as 'fadd', 'fsub', 'fmul' or 'fdiv'")
     let step := Calculation.binary intOp (← operand env ty x) (← operand env ty y)
-    step.checkShift.mapError (diagnostic .invalidArgument ·)
+    step.checkShift.mapError fun _ => shiftError dst op name x y 64
     return (step, ty)
   | [op, src, x, "to", dst] =>
     let src ← scalarType src
@@ -187,7 +199,7 @@ private def worker (head : Line) (body : List Line) : Except Diagnostic (String 
     line.check (name '%' reg)
     if (env.lookup reg).isSome then
       throw <| (diagnostic .duplicateName s!"duplicate worker value {reg}" [reg]).onLine line.number
-    let (step, ty) ← line.check (calculation env rhs)
+    let (step, ty) ← line.check (calculation env reg rhs)
     code := code.push step
     env := (reg, code.size + second.isSome.toNat, ty) :: env
   let ["ret", ty, result] := ret.words |

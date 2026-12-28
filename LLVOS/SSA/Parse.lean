@@ -184,7 +184,13 @@ def worker (arg : String) (bs : Array Block) : Except Diagnostic Worker := do
         unless code.isEmpty do throw <| syntaxAt l "phi must precede all other instructions"
         phis := phis.push (← l.check (phi regs lbl dst ty xs))
       else
-        code := code.push (← lookup regs dst, ← l.check (expr regs rhs))
+        let e ← l.check (expr regs rhs)
+        if !legal false e then
+          if let .binary _ bits _ _ := e then
+            if let [op, ty, x, ",", y] := rhs then
+              let d := Parser.shiftError dst op ty x y bits
+              throw { d with reason := s!"in block {b.name}, {d.reason}" }
+        code := code.push (← lookup regs dst, e)
     g := g.push ⟨phis, code, ← b.term.check (terminator regs lbl b.term.words)⟩
   discard <| (validate g).mapError (diagnostic .invalidArgument ·)
   return { Worker.identity with graph? := some g }

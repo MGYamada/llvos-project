@@ -93,6 +93,27 @@ def floating(path):
                 "window.load f32")
 
 
+    # Check the proposed repairs, including the exact comparison operands.
+    window = "%w = borrow.window read %x on 0"
+    fixes = [
+        (source(region, window, "%s = window.sum i64 %w", "close %w", "release %x"),
+         "window.sum f32 %w", "window.sum i64 %w", "window.sum f32 %w"),
+        (source(region, "%s = shard.sum f32 %x", "release %x"), "window.sum f32 %w",
+         "%s = shard.sum f32 %x", window + "\n%s = window.sum f32 %w\nclose %w"),
+        (source(region, "%z = alloc f32 4 across all", "%j = launch @fp(f32 %x) write %z",
+                "wait %j", "release %x", "release %z"), "neighbors %x",
+         "@fp(f32 %x) write", "@fp(f32 neighbors %x) write"),
+        (source().replace("define f32", "define i64").replace("ret f32 %x",
+          "%b = fcmp ogt f32 %x, 0.0\nret i64 %b"), "fcmp olt f32 0.0, %x",
+         "fcmp ogt f32 %x, 0.0", "fcmp olt f32 0.0, %x"),
+    ]
+    for text, hint, old, new in fixes:
+        d, = reject(path, text)
+        check(hint in d.get("suggestion", ""), d)
+        path.write_text(text.replace(old, new))
+        report("accepted", path)
+
+
 def control_errors(path):
     branch = "br i1 %a, label %yes, label %done"
     arms = ["yes:", "br label %done", "done:"]
