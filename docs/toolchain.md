@@ -91,7 +91,9 @@ llvos-as examples/llvm-worker.llo -o - | llvos-opt -O2 - -o - | mpiexec -n 3 llv
 
 Use matching tool builds and compatible MPI 5.0 and system libraries on
 every host. Shared builds also require the LLVM shared library. Choose one
-mode for the whole job. The rank-zero host can differ from the submit host.
+mode for the whole job. Prefer `--llvos-per-rank` for local copies and
+`--llvos-broadcast` for a single copy. The rank-zero host can differ from
+the submit host.
 
 | Invocation | Who reads the input | When MPI starts |
 | --- | --- | --- |
@@ -107,11 +109,24 @@ host if the configured paths are unavailable. Loading a distributed
 `.bc` requires no external LLVM executable. A linked launcher needs
 neither input, front end nor Lean installation at runtime.
 
-A failed file lookup in automatic mode can leave other ranks waiting in
-MPI initialization. Use an explicit mode when file availability differs.
-In a coordinated refusal, the job returns 2 without printing any program
-results. The common startup protocol checks the mode, complete image,
-JIT policy and trace options before opening shared communicators.
+In automatic mode each process classifies the input independently. A
+missing file goes to ordinary `lli`, which reports the failed lookup.
+Peers that recognized a distributed program wait up to five seconds for
+MPI initialization and the first vote. A timeout prints a diagnostic and
+terminates the waiting process with a nonzero status. The MPI launcher
+determines the job status and may print its own cleanup messages on
+stdout. For slow startup set
+`LLVOS_MPI_START_TIMEOUT_SECONDS` to a positive integer on every rank,
+for example `LLVOS_MPI_START_TIMEOUT_SECONDS=30 mpiexec -n 3 llvos-lli job.bc`.
+The timer starts after input classification and stops before validation,
+JIT compilation and execution. Ordinary LLVM programs keep control of
+their own MPI startup.
+
+The explicit modes enter MPI before opening any files and do not use
+the automatic startup timer. In a coordinated refusal, the job returns 2
+without printing any program results. The common startup protocol checks
+the mode, complete image, JIT policy and trace options before opening
+shared communicators.
 Broadcast uses 16 KiB chunks and an extra agreement before applying the
 rank-local launch settings. Each receiver validates the image and derives
 its shared-memory requirement. After specialization, all ranks vote on

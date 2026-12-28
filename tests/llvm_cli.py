@@ -47,6 +47,7 @@ def main(tools, stock):
                       command.encode() in out and b"LLVM 23.1.7" in out, (command, flag, out, err))
                 if flag == "--help" and name == "lli":
                     check(b"--llvos-broadcast" in out and b"--llvos-per-rank" in out, out)
+                    check(b"LLVOS_MPI_START_TIMEOUT_SECONDS" in out and b"every rank" in out, out)
         src = root / 'input "quoted".llo'
         for case in [*MODULES, *INVALID]:
             src.write_text(case)

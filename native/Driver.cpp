@@ -35,8 +35,11 @@ bool information(const Args &args, const std::string &command, const std::string
     else
         std::puts("Usage: llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE\n"
                   "Run LLVM IR or a distributed program. Use mpiexec for multiple ranks.\n"
+                  "For distributed jobs choose the same input mode on every rank.\n"
                   "  --llvos-broadcast  Only rank zero reads FILE or stdin (-).\n"
-                  "  --llvos-per-rank   Each rank opens its copy of FILE after MPI starts.");
+                  "  --llvos-per-rank   Each rank opens its copy of FILE after MPI starts.\n"
+                  "Automatic mode requires the same readable input on every rank.\n"
+                  "LLVOS_MPI_START_TIMEOUT_SECONDS limits automatic MPI startup (default 5).");
     std::printf("For all ordinary LLVM options see %s --help in the configured LLVM installation.\n",
                 tool.c_str());
     return true;

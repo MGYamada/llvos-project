@@ -162,7 +162,7 @@ checked program. The last uses an executable built directly from that file.
 saved_path=$PATH
 export PATH="$PWD/build/native/bin:$PATH"
 work=$(mktemp -d)
-mpiexec -n 3 llvos-lli examples/llvm-worker.llo
+mpiexec -n 3 llvos-lli --llvos-per-rank examples/llvm-worker.llo
 llvos-as examples/llvm-worker.llo -o "$work/worker.bc"
 llvos-dis "$work/worker.bc" -o "$work/worker.ll"
 llvos-opt -O2 "$work/worker.bc" -o "$work/optimized.bc"
