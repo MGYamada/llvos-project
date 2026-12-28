@@ -199,8 +199,8 @@ define llo @boot() {
     sources = {p: p.read_text() for p in capture.glob("rank-0.llv*")}
     for version in (6, 5, 4, 3):
         for trace, text in sources.items():
-            check('"version":8}' in text, text)
-            trace.write_text(text.replace('"version":8}', '"version":%d}' % version))
+            check('"version":9}' in text, text)
+            trace.write_text(text.replace('"version":9}', '"version":%d}' % version))
         _, err = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"],
                      env=c.env, success=version == 6)
         if version < 6:

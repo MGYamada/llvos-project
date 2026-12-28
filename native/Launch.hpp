@@ -7,7 +7,7 @@ namespace llvos {
 
 struct Launch {
     std::function<Program()> load;
-    // Embedded ABI 8 programs are checked during specialization. File
+    // Embedded ABI 9 programs are checked during specialization. File
     // programs must also pass admission before host discovery.
     void (*check)(Program &) = nullptr;
     bool broadcast = false;

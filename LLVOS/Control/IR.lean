@@ -42,6 +42,9 @@ inductive Action where
   /-- One scalar input to a launch or spawn, evaluated at this site. The
       template carries literal zero so the normal resource checker applies. -/
   | apply (op : Op) (arg : SSA.Value)
+  /-- The checked loan covers the whole slice. Only the concrete read
+      interval is projected on a particular visit to this instruction. -/
+  | readRange (site : Nat) (window : Window) (offset : SSA.Value) (count line : Nat)
   | scratch (op : Local.Op)
   | observe (field : Nat)
   | calc
@@ -52,11 +55,12 @@ inductive Action where
 
 def Action.op? : Action → Option Op
   | .resource op | .apply op _ => some op
+  | .readRange id w .. => some (.memory (.borrow id w))
   | _ => none
 
 def Action.scalar : Action → Bool
   | .scratch op => (op matches .load ..)
-  | .observe .. | .resource .. | .apply .. => false
+  | .observe .. | .resource .. | .apply .. | .readRange .. => false
   | _ => true
 
 def setArgument (op : Op) (value : UInt64) : Option Op :=
@@ -98,8 +102,10 @@ def Code.usesShared (c : Code) : Bool :=
     | .resource (.memory (.alloc v)) => v.shared
     | _ => false
 
-def Code.encode (c : Code) : String :=
-  (Json.mkObj [("control", toJson c), ("version", toJson CheckedProgram.imageVersion)]).compress
+def Code.encodeAt (c : Code) (version : Nat) : String :=
+  (Json.mkObj [("control", toJson c), ("version", toJson version)]).compress
+
+def Code.encode (c : Code) : String := c.encodeAt CheckedProgram.imageVersion
 
 def Code.configure (c : Code) (placement limit disabled : Option String) : Except String Code := do
   let policy ← Launch.parse placement limit disabled

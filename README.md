@@ -12,8 +12,8 @@ bitcode, direct ORC execution and rank-zero input distribution. Try the
 [runtime control](docs/control.md), [rank protocols](docs/control.md#rank-protocols)
 and [floating-point stencils](examples/jacobi-converge.llo).
 **Rebuild the compiler and runtime together and relink distributed
-programs.** The checked image and native adapter remain at ABI 8 from
-[v0.1.2](docs/v0.1.2-release-notes.md). Use the exact Git revision when
+programs.** The development build writes ABI 9 images and rechecks
+ABI 8 bitcode on input. Use the exact Git revision when
 comparing test results.
 
 Plain LLVM IR can use either `.ll` or `.llo`. LLVOS checks it with LLVM
@@ -221,7 +221,7 @@ llvos --check-window-trace examples/memory.llo 3 "$trace"
 For [exchange and reduction](docs/protocol-traces.md), capture two
 overlapping exchanges that share tag 0 and wait in reverse order. Lean
 checks all 14 deliveries and both sums, including intermediate values.
-Rebuild existing distributed executables for image and adapter ABI 8.
+Rebuild existing distributed executables for image and adapter ABI 9.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol

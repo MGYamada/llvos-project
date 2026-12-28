@@ -77,6 +77,8 @@ private def expression (regs choices : Names) (rhs : List String) : Except Diagn
 
 private def operation (l : Line) (regs : Names) : Step :=
   match l.words with
+  | _ :: "=" :: "borrow.window" :: "read" :: _ :: "from" :: start :: "count" :: _ :: _ =>
+    .resource l (regs[start]?.map SSA.Value.reg)
   | [dst, "=", mode, fn, "(", "i64", arg, ")", kind, place] =>
     if let some reg := regs[arg]? then
       -- Built-in spawn arguments such as %rank retain their per-PID semantics.

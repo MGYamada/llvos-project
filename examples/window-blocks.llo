@@ -1,0 +1,29 @@
+; Sum 256 blocks of 256 elements with one read instruction.
+system @cells = ring 5
+
+define f64 @sample(i64 %i) {
+  %x = uitofp i64 %i to f64
+  ret f64 %x
+}
+
+define llo @boot() {
+entry:
+  %f = alloc f64 65536 across all
+  %t = launch @sample(i64 %index) write %f
+  wait %t
+  br label %read
+read:
+  %k = phi i64 [ 0, %entry ], [ %next, %read ]
+  %first = mul i64 %k, 256
+  %w = borrow.window read %f from %first count 256 on 0
+  %s = window.sum f64 %w
+  close %w
+  print f64 %s
+  release %s
+  %next = add i64 %k, 1
+  %more = icmp ult i64 %next, 256
+  br i1 %more, label %read, label %done
+done:
+  release %f
+  ret void
+}

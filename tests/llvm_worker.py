@@ -431,7 +431,7 @@ def main(launcher, config, assembler):
             check(rows(output) == wanted, output)
             if n == 1:
                 for trace in capture.glob("rank-0.llv*"):
-                    trace.write_text(trace.read_text().replace('"version":8}', '"version":7}'))
+                    trace.write_text(trace.read_text().replace('"version":9}', '"version":7}'))
                 _, err = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"],
                              env=c.env, success=False)
                 check("different program image" in err, err)

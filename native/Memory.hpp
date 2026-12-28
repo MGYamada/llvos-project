@@ -65,6 +65,8 @@ class Memory {
 public:
     explicit Memory(Runtime &runtime)
         : rt(runtime), world(runtime.world), trace(world.windowTrace), life(world.lifetimeTrace) {}
+    void discard();
+    static void clipRead(std::vector<Word> &words, const Control::ReadRange &range);
     void execute(Word index, const Word *data, Word length, EdgeWorker worker, RangeWorker range);
     bool empty() const { return arenas.empty() && windows.empty() && tasks.empty() && stencilReads.empty(); }
     size_t taskCount() const { return tasks.size(); }

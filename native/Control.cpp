@@ -1,4 +1,4 @@
-#include "Runtime.hpp"
+#include "Memory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -58,6 +58,10 @@ void Control::translate(std::vector<Word> &d) {
     case 12: bind(1); use(2); use(3); break;     // stencil
     case 2: case 5: case 7: case 8: use(1); break;
     case 3:
+        if (readRange) {
+            Memory::clipRead(d, *readRange);
+            readRange.reset();
+        }
         bind(1); use(2);
         if (d.at(4) == 2) use(5);                // accumulation group
         break;

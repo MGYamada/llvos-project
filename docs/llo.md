@@ -444,6 +444,16 @@ A borrow can narrow the interval with `from OFFSET count LENGTH` before
 `on PID`. The offset is relative to the given slice. A conflicting
 intersection anywhere rejects the entire borrow.
 
+A read offset can also be a uniform `i64` register. In
+[window-blocks.llo](../examples/window-blocks.llo) one loop reads 256
+successive blocks. The positive count stays literal. A dynamic read holds
+a read loan on the entire named slice until `close`. Use `split` first to
+keep a disjoint part available for writing. Before each transfer all ranks
+check the offset for agreement and require `offset ≤ slice length − count`
+using unsigned arithmetic. Failure ends the job with status 2 and reports
+the source line, visit number, offset, count and slice length. Earlier
+output may already be visible. Write and add offsets must be literals.
+
 The [ownership theorem](ownership.md) covers every instruction boundary,
 including adjacent changes to the partition. For example, split `[0,8)`
 at 3 and then split `[3,8)` at relative offset 2. While a task holds

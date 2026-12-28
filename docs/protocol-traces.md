@@ -8,19 +8,21 @@ rank that owns PID zero?
 ## Capture and check
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and rebuild the program with adapter ABI 8. Use a fresh private directory
+and rebuild the program with adapter ABI 9. Use a fresh private directory
 visible to all ranks. Files contain the checked image and application values.
-For offline integer replay, the checker accepts complete version 7, 6 and 5 images
+For offline integer replay, the checker accepts complete version 8, 7, 6 and 5 images
 and programs expressible in version 4 or, for Flat and ring layouts,
 version 3. Every rank and trace kind in one run must agree on the image
 revision, run ID and placement. Any floating worker signature or operation
 requires at least version 6, including an identity worker with an empty body.
 Floating regions and `reduce.add … on all` require at least version 7.
 [Control events](control.md#inspection-and-replay) and imported SSA workers
-require version 8. For a
-replicated sum, the trace records the ordinary root, a `broadcast` on
-every rank and one `published` value per local PID. Replay checks every
-copy against the observed root, along with the rank and scalar type.
+require at least version 8. Replication records a `broadcast` on every
+rank and one `published` value per local PID. For a reduction the root
+is PID zero. For `window.sum … on all` the root is the borrowing PID,
+and the result is recorded in the Window stream. Combined replay checks
+the concrete read and every published copy. Dynamic read offsets and
+replicated window sums require version 9.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol

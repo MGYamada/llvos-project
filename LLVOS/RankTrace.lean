@@ -56,6 +56,8 @@ private def integerWorker (worker : Worker) : Bool :=
 
 private def images (p : CheckedProgram) (legacyWindow : Bool) : List (Nat × String) :=
   let newest := [(CheckedProgram.imageVersion, p.encode)]
+  if p.program.needsV9 then newest else
+  let newest := newest ++ [(8, p.imageV8)]
   if p.program.workers.any (·.graph?.isSome) then newest else
   let newest := newest ++ [(7, p.imageV7)]
   let recent := p.program.ops.any fun op => match op with

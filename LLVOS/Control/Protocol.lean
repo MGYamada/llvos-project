@@ -154,6 +154,9 @@ def splits (c : Code) (results : Results) : Except String (List Region) := do
   let (marked, regions) ← rankDependence c results
   for b in c.blocks, i in [:c.blocks.size] do
     for a in b.actions do
+      if let .readRange _ _ arg .. := a then
+        if bit marked arg then
+          throw s!"rank-dependent window offset in block {i} requires a uniform i64 register"
       if let .apply _ arg := a then
         if bit marked arg then
           throw s!"rank-dependent worker input in block {i} requires a field or an agreed value"

@@ -8,7 +8,7 @@ point determines how a module runs.
 | Ordinary LLVM text, including a library | LLVM 23.1.7 assembler and verifier | Link the module's own `@main` for the host |
 | LLO with `define llo @boot()` | Lean process, ownership and protocol checks | Lean reference or a distributed MPI executable |
 | Both LLVM definitions and an LLO entry | LLVM checks the ordinary portion. Lean also checks imported workers and `@boot`. | The distributed entry runs, even with a function named `@main` |
-| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical ABI 8 image and derives the shared-memory requirements. | Reference execution, MPI with `llvos-lli` or a linked launcher |
+| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical ABI 8 or 9 image and derives the shared-memory requirements. | Reference execution, MPI with `llvos-lli` or a linked launcher |
 
 For the native build, the same input selection applies to `--check`,
 `--run-ref`, rank IR inspection, replay and executable generation. A
@@ -336,7 +336,7 @@ checks the observed route, data protocol, windows and lifetimes against
 that path. Use `--check-lifetime-trace FILE SIZE DIRECTORY --rejected`
 for a failed preparation vote.
 
-The numeric image and native adapter use ABI 8. The trace envelope remains
+The numeric image and native adapter use ABI 9. The trace envelope remains
 version 1. After checking the graph and rank protocol, the compiler
 [lowers a single return block](../LLVOS/Control/Lower.lean) to the
 straight-line image when all actions have a direct representation.
@@ -351,9 +351,15 @@ the image format. Every rank and stream must still match the complete
 image rebuilt from source with the same launch policy, including all
 expected control events for graph captures.
 
-Relink distributed programs for this ABI. Earlier image
-versions are accepted only for offline replay of the instructions they
-could encode. The [ABI 7 capture](../tests/fixtures/abi7/),
+A [dynamic read](../examples/window-blocks.llo) keeps the graph. At each
+visit, `flow-window` records the site, visit number, relative offset,
+absolute first element and count. Replay computes these from the scalar
+path and checks transfers against the concrete fragments. A bounds failure
+happens after admission and cannot be replayed as a rejected launch.
+
+Relink distributed programs for this ABI. The reader rechecks ABI 8
+bitcode before execution. Versions before 8 are accepted only for offline
+replay of the instructions they could encode. The [ABI 7 capture](../tests/fixtures/abi7/),
 [v0.1.1 floating example](../tests/fixtures/v0.1.1/) and
 [v0.1.0 integer example](../tests/fixtures/v0.1.0/) exercise that boundary.
 See [diagnostics](diagnostics.md#llvm-and-control-flow) for failure stages.

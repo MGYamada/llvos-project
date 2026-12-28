@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <string>
@@ -163,6 +164,12 @@ struct Control {
     Word next = 0;
     Word replica = 0;
     Word argumentSite = UINT64_MAX, argument = 0;
+    struct ReadRange {
+        Word slot, offset, count, shortLimit;
+    };
+    std::optional<ReadRange> readRange;
+    std::map<Word, Word> visits;
+    bool rejected = false;
     std::vector<Word> sites;
     std::map<Word, Word> rounds;
     struct Buffer {

@@ -130,6 +130,8 @@ structure Context where
   world : World := .cold
   next : Nat := 0
   types : Std.TreeMap Nat ScalarType := {}
+  /-- Actual word counts for control-flow reads with conservative loans. -/
+  readCounts : Std.TreeMap Nat Nat := {}
 
 /-- A ticket and its result share one site even when waits occur out of
     issue order. Only floating sites need entries. -/
@@ -351,14 +353,20 @@ structure Selection (parent : Slice) where
   window : Window
   within : Within window.view parent
 
+def subrange? (v : Slice) (offset count : Nat) : Option { x : Slice // Within x v } :=
+  if h : 0 < count ∧ count ≤ v.count ∧ offset ≤ v.count - count then
+    some ⟨{ v with first := v.first + offset, count }, by
+      refine ⟨rfl, rfl, rfl, Nat.le_add_right _ _, ?_, h.1⟩
+      change v.first + offset + count ≤ v.first + v.count
+      omega⟩
+  else none
+
 def selectRange (v : Slice) (args : List String) :
     Except Diagnostic ({ x : Slice // Within x v } × List String) := do
   if let "from" :: start :: "count" :: length :: rest := args then
     let i ← Parser.number start (2^60-1)
     let n ← Parser.number length (2^60-1)
-    if h : 0 < n ∧ i + n ≤ v.count then
-      return (⟨{ v with first := v.first + i, count := n },
-        by simp [Within, Slice.stop, h.1, h.2, Nat.add_assoc]⟩, rest)
+    if let some selected := subrange? v i n then return (selected, rest)
     throw <| diagnostic .invalidRange "window outside borrowed range"
   if h : 0 < v.count then
     return (⟨v, by simp [Within, h]⟩, args)
@@ -551,11 +559,12 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
     let (id, w) ← c.window win .read
     let load := words[2]? == some "window.load"
     let actual := w.view.ty
+    let count := c.readCounts.getD id w.view.count
     unless (← Parser.scalarType ty) == actual do
       throw <| diagnostic .typeMismatch s!"incompatible read of {actual} window {win}" [win]
-        (some (if w.view.count == 1 then s!"Use 'window.load {actual} {win}' for a single word"
+        (some (if count == 1 then s!"Use 'window.load {actual} {win}' for a single word"
           else s!"Use 'window.sum {actual} {win}' to sum the read window"))
-    if load && w.view.count != 1 then
+    if load && count != 1 then
       throw <| diagnostic .invalidRange "window.load requires one word" [win]
         (some "Borrow a range with 'from OFFSET count 1'")
     return .sum v id w.user actual

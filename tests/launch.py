@@ -186,7 +186,7 @@ define llo @boot() {
     for version in (4, 5, 6, 7, 8):
         for path in forced.glob("*.llv*"):
             lines = path.read_text().splitlines()
-            lines[2] = header.replace('"version":8}', '"version":%d}' % version)
+            lines[2] = header.replace('"version":9}', '"version":%d}' % version)
             path.write_text("\n".join(lines) + "\n")
         run(replay, env=c.env, success=version == 4)
 

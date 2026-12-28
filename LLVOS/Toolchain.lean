@@ -15,7 +15,7 @@ def Input.ofImage (image : String) : Except String Input := do
     if p.code.launch?.isSome then throw "launch options in stored control image"
     return .control p
   let p ← CheckedProgram.decode image
-  unless p.encode == image do throw "noncanonical LLVOS image"
+  unless p.encode == image || p.imageV8 == image do throw "noncanonical LLVOS image"
   if p.program.launch?.isSome then throw "launch options in stored program image"
   return .llo p
 

@@ -585,6 +585,7 @@ static void memoryOp(Runtime *rt, Word step, const Word *args, Word size, EdgeWo
             resolved.assign(args, args + size);
             rt->flow.translate(resolved);
             args = resolved.data();
+            size = resolved.size();
         }
         if (args && size >= 2) rt->world.protocolTrace.event("memory", step, args[1], args[0]);
         rt->memory->execute(step, args, size, worker, range);
@@ -639,6 +640,29 @@ static Word control(Runtime *rt, Word op, Word id, Word value, const Word *data,
             f.argument = value;
             trace.event("flow-argument", rt->pc, id, value);
             break;
+        case 12: {
+            require(!f.readRange && data && count == 5 && id < f.sites.size(),
+                    "invalid dynamic read site");
+            const Word first = data[0], length = data[1], words = data[2], line = data[3];
+            const Word visit = ++f.visits[id];
+            // Check both extrema in one collective before entering a
+            // route-specific operation. No offset addition until it fits.
+            const Word pair[] = {value, ~value};
+            Word limits[2];
+            mpi(MPI_Allreduce(pair, limits, 2, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD));
+            if (limits[0] != ~limits[1] || !words || words > length || value > length - words) {
+                f.rejected = true;
+                if (!rt->world.rank)
+                    std::fprintf(stderr, "LLVOS line %" PRIu64 ": read window iteration %" PRIu64
+                                 ", offset %" PRIu64 " count %" PRIu64 " %s slice of length %" PRIu64 "\n",
+                                 line, visit, value, words, limits[0] != ~limits[1] ?
+                                 "differs across ranks for" : "outside", length);
+                return 1;
+            }
+            f.readRange = Control::ReadRange{id, value, words, data[4]};
+            trace.event("flow-window", rt->pc, id, visit, value, first + value, words);
+            break;
+        }
         case 8: case 9: case 10: case 11:
             return f.scratch(rt->world, rt->pc, op, id, count, value);
         default: throw std::runtime_error("invalid control operation");
@@ -649,7 +673,14 @@ static Word control(Runtime *rt, Word op, Word id, Word value, const Word *data,
 
 void Runtime::execute(Entry entry) {
     entry(this, spawn, wait, exchange, reduce, show, release, memoryOp, fieldAdd, broadcast, control);
-    require(flow.argumentSite == UINT64_MAX, "argument never consumed");
+    if (flow.rejected) {
+        for (auto &[site, group] : pending) progress(pc, site, group, true);
+        pool.join();
+        pending.clear();
+        memory->discard();
+        return;
+    }
+    require(!flow.readRange && flow.argumentSite == UINT64_MAX, "argument never consumed");
     require(flow.buffers.empty(), "rank-private allocation still live");
     const auto &life = world.lifetimeTrace;
     life.event("drain", 0, 0, pending.size(), memory->taskCount(), memory->windowCount(),

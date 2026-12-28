@@ -172,12 +172,14 @@ The fields are ASCII and the length counts the exact bytes after the
 last header delimiter.
 
 ```text
-LLVOS|1|P|0|<byte count>|<canonical ABI 8 JSON>
+LLVOS|1|P|0|<byte count>|<canonical ABI 9 JSON>
 ```
 
 Version 1 stores a straight-line program (`P`) or control graph (`C`)
 and the default (`0`) or O2 (`2`) JIT policy. The [Lean reader](../LLVOS/Toolchain.lean)
-decodes, checks and compares the canonical encoding. No placement, launch
+decodes, checks and compares the canonical encoding. ABI 8 images remain
+readable and are upgraded for execution. A dynamic read stores its offset
+register, count and source line in the graph. No placement, launch
 limits, host map or runtime MPI world size is saved. Source-level logical
 layouts are part of the program. The stored image preserves distributed
 semantics, including imported worker bodies. It does not reconstruct
@@ -187,7 +189,7 @@ comments, original LLVM formatting, or provide a host `@main` for stock
 Stock `llvm-dis`, `llvm-as` and `opt -O2` preserve the program and
 existing policy. The LLVOS optimizer changes the policy independently
 of the JSON. Keeping this information separate preserves the identity
-used by ABI 8 trace replay. At launch, the selected JIT pipeline runs
+used by trace replay. At launch, the selected JIT pipeline runs
 on generated compute functions after the worker checks and rank
 specialization. The O2 path uses LLVM's function simplification and
 vectorization passes with the native target. It leaves the MPI entry

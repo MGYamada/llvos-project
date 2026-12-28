@@ -88,6 +88,11 @@ private def transfer (syn : Syntax) (idx : SSA.Index) (pred dest : Nat)
       if id != old then
         if (names.lookup src).isNone then throw <| mismatch label name
         moves := moves.push (old, id)
+      if let .window _ w := b then
+        let count := ctx.readCounts.getD old w.view.count
+        if let some target := expected then
+          unless target.readCounts.getD id w.view.count == count do throw <| mismatch label name
+        result := { result with readCounts := result.readCounts.insert id count }
       let ty := ctx.typeOf old
       if let some target := expected then
         if ty != target.typeOf id then throw <| mismatch label name
@@ -140,6 +145,23 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
       let (id, _) ← (state.context.typedField field .i64).mapError (·.onLine n)
       actions := actions.push (.read id pid)
     | .resource l arg =>
+      if let dst :: "=" :: "borrow.window" :: "read" :: src :: "from" :: offset :: "count" :: len :: rest := l.words then
+        if offset.startsWith "%" then
+          let some reg := arg | throw <| (diagnostic .invalidReference
+            s!"expected a uniform i64 register for window offset {offset}" [offset]).onLine n
+          let count ← l.check (Parser.number len (2^60-1))
+          let v ← l.check (state.context.view src)
+          unless 0 < count && count ≤ v.count do
+            throw <| (diagnostic .invalidRange s!"window count {count} outside slice of length {v.count}" [src]).onLine n
+          -- Reserve the entire slice until close, even across a back edge.
+          state ← Verify.step source state {l with words := [dst, "=", "borrow.window", "read", src] ++ rest}
+          let some (.memory (.borrow id w)) := state.code[emitted]? |
+            throw <| SSA.Text.syntaxAt l "missing read window"
+          let ctx := state.context
+          state := { state with context := { ctx with readCounts := ctx.readCounts.insert id count } }
+          actions := actions.push (.readRange id w reg count n)
+          emitted := emitted + 1
+          continue
       state ← Verify.step source state l
       if let ["wait", job] := l.words then
         for part in ["", "center "] do
@@ -202,7 +224,7 @@ private def locate (syn : Syntax) (idx : SSA.Index) (code : Code) (msg : String)
   let some index := decimalNat? (rest.takeWhile Char.isDigit).toString | return d.single
   let some b := syn.locations[index]? | return d.single
   let mut line := b.term.number
-  if msg.startsWith "rank-dependent worker input" then
+  if msg.startsWith "rank-dependent worker input" || msg.startsWith "rank-dependent window offset" then
     -- Only on rejection, recover the first marked argument from the same
     -- analysis as Protocol.splits. Earlier launches may be uniform.
     if let .ok (marked, _) := Protocol.rankDependence code (Protocol.decisionResults code) then
@@ -217,8 +239,9 @@ private def locate (syn : Syntax) (idx : SSA.Index) (code : Code) (msg : String)
       line := site.number
   return {d with reason := s!"{msg} ({b.name})", line := some line}.single
 
-/-- Preserve source locations without putting user strings, filenames
-    or line numbers in the numeric program image. Only run on rejection. -/
+/-- Preserve source locations without putting user strings or filenames
+    in the numeric program image. Dynamic bounds diagnostics also retain
+    the borrow line at runtime. Only run this search on rejection. -/
 private def invalidSSA (syn : Syntax) (source : Parser.Source) (msg : String) : Diagnostics := Id.run do
   let d := diagnostic .typeMismatch msg
   if SSA.connected syn.graph then

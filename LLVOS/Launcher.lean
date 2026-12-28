@@ -4,7 +4,7 @@ public import LLVOS.Control.Specialize
 
 public section
 
-/-! The ABI 8 launcher accepts only canonical numeric images. Recheck
+/-! The ABI 9 launcher accepts only canonical numeric images. Recheck
     both the control-flow graph and the rank protocol before JIT entry. -/
 
 namespace LLVOS.Launcher

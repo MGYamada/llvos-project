@@ -434,6 +434,13 @@ theorem CheckedProgram.recheck (p : CheckedProgram) : p.program.check = .ok p :=
     unfold Program.check
     split <;> simp_all
 
+def Program.needsV9 (p : Program) : Bool := Id.run do
+  let mut windowResult := false
+  for op in p.ops do
+    if windowResult && (op matches .broadcast ..) then return true
+    windowResult := op matches .memory (.sum ..)
+  return false
+
 namespace CheckedProgram
 
 open Lean
@@ -447,12 +454,15 @@ def configure (p : CheckedProgram) (placement hostLimit disabled : Option String
   ({ p.program with launch? := some policy } : Program).check
 
 /-- Bump on changes to the embedded program or native adapter ABI. -/
-def imageVersion : Nat := 8
+def imageVersion : Nat := 9
 
 private def encodeAt (p : CheckedProgram) (version : Nat) : String :=
   (Json.mkObj [("version", toJson version), ("program", toJson p.program)]).compress
 
 def encode (p : CheckedProgram) : String := p.encodeAt imageVersion
+
+/-- Rechecked on input and upgraded before specialization. -/
+def imageV8 (p : CheckedProgram) : String := p.encodeAt 8
 
 /-- Before worker and orchestration control flow. Offline replay only. -/
 def imageV7 (p : CheckedProgram) : String := p.encodeAt 7
@@ -479,8 +489,9 @@ def windowImageV2 (p : CheckedProgram) : String :=
 def decode (text : String) : Except String CheckedProgram := do
   let json ← Json.parse text
   let version ← (json.getObjValAs? Nat "version").mapError fun _ => "missing or invalid LLVOS image version"
-  unless version == imageVersion do throw s!"unsupported LLVOS image version {version}"
+  unless version == imageVersion || version == 8 do throw s!"unsupported LLVOS image version {version}"
   let p ← json.getObjValAs? Program "program"
+  if version == 8 && p.needsV9 then throw "program requires LLVOS image version 9"
   p.check
 
 end CheckedProgram

@@ -192,6 +192,34 @@ void Memory::await(Word id) {
     life.event("task-done", step, id, count, total);
 }
 
+// Rows are in logical order but offsets are relative to packed local
+// arenas. Intersect before exposing an RMA window or starting any transfer.
+void Memory::clipRead(std::vector<Word> &d, const Control::ReadRange &range) {
+    require(d.size() >= 9 && d[1] == range.slot && d[4] == read && d[6] == 1 &&
+            d.size() == 9 + 4 * d[7], "invalid dynamic read descriptor");
+    Word skip = range.offset, left = range.count;
+    size_t next = 9;
+    for (size_t i = 9; i < d.size() && left; i += 4) {
+        const Word length = d[i+2];
+        if (skip >= length) {
+            skip -= length;
+            continue;
+        }
+        const Word take = std::min(left, length - skip);
+        const Word backend = d[i+3];
+        d[next++] = d[i];
+        d[next++] = d[i+1] + skip;
+        d[next++] = take;
+        // Re-evaluate the automatic short-message rule on the clipped row.
+        d[next++] = backend == rma && take <= range.shortLimit ? messages : backend;
+        left -= take;
+        skip = 0;
+    }
+    require(!left, "incomplete dynamic window coverage");
+    d[7] = (next - 9) / 4;
+    d.resize(next);
+}
+
 void Memory::borrow(Word id, const Word *d) {
     auto [it, ok] = windows.try_emplace(id);
     require(ok, "duplicate window");
@@ -497,6 +525,20 @@ void Memory::release(Word id) {
         mpi(MPI_Barrier(world.shared));
         life.event("host-release", step, id);
     }
+}
+
+// All ranks left the JIT at the same failed bound. Jobs have finished.
+// Release collective resources in generation order, without committing
+// any incomplete additive epoch or issuing a transfer for the failed read.
+void Memory::discard() {
+    tasks.clear();
+    stencilReads.clear();
+    for (auto &item : windows) {
+        auto &w = item.second;
+        if (w.rma != MPI_WIN_NULL) mpi(MPI_Win_free(&w.rma));
+    }
+    windows.clear();
+    while (!arenas.empty()) release(arenas.begin()->first);
 }
 
 // Descriptor layouts are emitted in LLVOS/Storage.lean. No raw user IR or
