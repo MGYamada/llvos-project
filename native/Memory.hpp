@@ -51,7 +51,8 @@ class Memory {
 
     void allocate(Word id, bool shared, Word count);
     void launch(Word id, const Word *data, RangeWorker range, Word cost);
-    void stencil(Word id, const Word *data, EdgeWorker worker, RangeWorker range, Word cost, Word type, bool paired);
+    void stencil(Word id, const Word *data, EdgeWorker worker, RangeWorker range,
+                 Word cost, Word reads, bool halo, Word uniform);
     void await(Word id);
     void borrow(Word id, const Word *data);
     Word transfer(Window &window, Word value, Word type = 0);
@@ -65,6 +66,8 @@ class Memory {
 public:
     explicit Memory(Runtime &runtime)
         : rt(runtime), world(runtime.world), trace(world.windowTrace), life(world.lifetimeTrace) {}
+    void discard();
+    static void clipRead(std::vector<Word> &words, const Control::ReadRange &range);
     void execute(Word index, const Word *data, Word length, EdgeWorker worker, RangeWorker range);
     bool empty() const { return arenas.empty() && windows.empty() && tasks.empty() && stencilReads.empty(); }
     size_t taskCount() const { return tasks.size(); }

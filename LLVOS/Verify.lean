@@ -130,6 +130,8 @@ structure Context where
   world : World := .cold
   next : Nat := 0
   types : Std.TreeMap Nat ScalarType := {}
+  /-- Actual word counts for control-flow reads with conservative loans. -/
+  readCounts : Std.TreeMap Nat Nat := {}
 
 /-- A ticket and its result share one site even when waits occur out of
     issue order. Only floating sites need entries. -/
@@ -351,14 +353,20 @@ structure Selection (parent : Slice) where
   window : Window
   within : Within window.view parent
 
+def subrange? (v : Slice) (offset count : Nat) : Option { x : Slice // Within x v } :=
+  if h : 0 < count ∧ count ≤ v.count ∧ offset ≤ v.count - count then
+    some ⟨{ v with first := v.first + offset, count }, by
+      refine ⟨rfl, rfl, rfl, Nat.le_add_right _ _, ?_, h.1⟩
+      change v.first + offset + count ≤ v.first + v.count
+      omega⟩
+  else none
+
 def selectRange (v : Slice) (args : List String) :
     Except Diagnostic ({ x : Slice // Within x v } × List String) := do
   if let "from" :: start :: "count" :: length :: rest := args then
     let i ← Parser.number start (2^60-1)
     let n ← Parser.number length (2^60-1)
-    if h : 0 < n ∧ i + n ≤ v.count then
-      return (⟨{ v with first := v.first + i, count := n },
-        by simp [Within, Slice.stop, h.1, h.2, Nat.add_assoc]⟩, rest)
+    if let some selected := subrange? v i n then return (selected, rest)
     throw <| diagnostic .invalidRange "window outside borrowed range"
   if h : 0 < v.count then
     return (⟨v, by simp [Within, h]⟩, args)
@@ -396,7 +404,7 @@ inductive Instruction where
   | merge (dst left right : String)
   | alloc (dst : String) (n : Nat) (shared : Bool) (element : Option ScalarType)
   | startRead (job src : String)
-  | stencil (job dst : String) (worker : Nat)
+  | stencil (job dst : String) (worker : Stencil)
   | finishRead (job : String)
   | launch (job src : String) (worker : Nat) (value : Option UInt64)
   | borrow (dst src access : String) (args : List String)
@@ -428,7 +436,7 @@ def forms : String → List String
   | "shard.sum" => ["%v = shard.sum i64 %region"]
   | "shard.fill" => ["shard.fill i64 %field to %region"]
   | "window.load" => ["%v = window.load TYPE %w"]
-  | "window.sum" => ["%v = window.sum i64 %w"]
+  | "window.sum" => ["%v = window.sum TYPE %w"]
   | "window.put" => ["window.put i64 LITERAL to %w"]
   | "window.add" => ["window.add i64 ARG to %w"]
   | "close" => ["close %w"]
@@ -471,13 +479,15 @@ def findWorker (p : Parser.Source) (fn : String) : Except Diagnostic (Nat × Wor
 
 def memoryType (op ty : String) : Except Diagnostic Unit := do
   unless ty == "i64" do
-    throw <| diagnostic .typeMismatch s!"{op} requires i64, got {ty}" []
-      (some "Use i64 for this operation. Read a single floating word with 'window.load'")
+    let hint := if op == "shard.sum" && ["f32", "f64"].contains ty then
+        s!"Borrow a read window %w on the region and use 'window.sum {ty} %w'"
+      else "Use i64 for this operation. Read a single floating word with 'window.load'"
+    throw <| diagnostic .typeMismatch s!"{op} requires i64, got {ty}" [] (some hint)
 
 def memoryWorker (p : Parser.Source) (c : Context) (fn ty dst : String) (index : Bool)
-    (input : Option String := none) (center := false) : Except Diagnostic (Nat × ScalarType) := do
+    (input : Option String := none) : Except Diagnostic (Nat × ScalarType) := do
   let (k, w) ← findWorker p fn
-  unless w.center == center do throw <| diagnostic .typeMismatch s!"wrong number of launch arguments for {fn}"
+  unless w.extra.isEmpty do throw <| diagnostic .typeMismatch s!"wrong number of launch arguments for {fn}"
   let arg ← Parser.scalarType ty
   let out ← c.view dst
   let expected := out.ty
@@ -500,6 +510,45 @@ def integerRegion (c : Context) (src : String) : Except Diagnostic Unit := do
     throw <| diagnostic .typeMismatch s!"expected an i64 region, got {region.ty}" [src]
       (some s!"Use 'window.load {region.ty} %w' on a one-word read window or allocate i64 storage")
 
+def bulk (p : Parser.Source) (c : Context) (b : Parser.Bulk) : Except Diagnostic Instruction := do
+  let (k, w) ← findWorker p b.fn
+  let dst ← c.view b.dst
+  unless w.params.size == b.args.size do
+    throw <| diagnostic .typeMismatch s!"{b.fn} expects {w.params.size} launch arguments, got {b.args.size}" [b.fn]
+  Parser.requireType w.output dst.ty b.dst [b.dst]
+  let mut args := #[]
+  let mut halo := none
+  for a in b.args, ty in w.params do
+    let t ← Parser.scalarType a.ty
+    Parser.requireType ty t b.fn [b.fn]
+    let arg ← match a.kind with
+      | .index => pure a.kind
+      | .literal _ => pure <| Element.literal (← Parser.typedLiteral t a.value)
+      | .uniform _ => do
+        unless t == .i64 do throw <| diagnostic .typeMismatch "uniform bulk arguments require i64"
+        pure a.kind
+      | .output => do
+        Parser.requireType t dst.ty b.dst [b.dst]
+        pure a.kind
+      | .neighbors | .left | .right | .element => do
+        let src ← c.view a.value
+        Parser.requireType t src.ty a.value [a.value]
+        unless dst.total == src.total do
+          throw <| diagnostic .invalidRange "bulk inputs and output need equal lengths" [a.value, b.dst]
+        if a.kind.halo then
+          Parser.requireType t dst.ty b.dst [b.dst]
+          if let some old := halo then
+            if old != a.value then
+              throw <| diagnostic .invalidArgument "left, right and neighbors must share one input region" [old, a.value]
+          halo := some a.value
+        pure a.kind
+    args := args.push arg
+  unless Stencil.readCount args > 0 do
+    throw <| diagnostic .invalidArgument "a bulk launch needs an input region distinct from its output" [b.dst]
+  -- Preserve the encoding of the original two-read launch.
+  let saved := if w.legacyPair && args == #[.neighbors, .element] then #[] else args
+  return .stencil b.job b.dst ⟨k, saved⟩
+
 def resolve (p : Parser.Source) (c : Context) (words : List String) :
     Except Diagnostic Instruction := do
   match words with
@@ -512,23 +561,23 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
       (if element.isFloat then some element else none)
   | ["stencil input", job, src] => return .startRead job src
   | ["stencil return", job] => return .finishRead job
-  | [job, "=", "launch", fn, "(", ty, "neighbors", src, ",", other, center, ")", "write", dst] =>
-    let (k, arg) ← memoryWorker p c fn ty dst false (some src) true
-    let v ← c.view center
-    unless other == ty && v.ty == arg && v.total == (← c.view src).total do
-      throw <| diagnostic .typeMismatch "stencil inputs need the same type and length" [src, center]
-    return .stencil job dst k
   | [job, "=", "launch", fn, "(", ty, "neighbors", src, ")", "write", dst] =>
     let v ← c.view src
     unless v.ty.isFloat || 2 ≤ v.count do
       throw <| diagnostic .invalidRange "neighbors requires at least two words" [src]
-    return .stencil job dst (← memoryWorker p c fn ty dst false (some src)).1
+    return .stencil job dst ⟨(← memoryWorker p c fn ty dst false (some src)).1, #[]⟩
   | [v, "=", "launch", fn, "(", ty, x, ")", "write", dst] =>
     let (k, argTy) ← memoryWorker p c fn ty dst (x == "%index")
+    if (c.view x).toOption.isSome then
+      throw <| diagnostic .invalidArgument s!"{x} is a region, not a scalar input" [x]
+        (some s!"Use '{ty} neighbors {x}' for the neighbor sum or '{ty} neighbors {x}, {ty} {x}' with a two-argument worker for its own element")
     let arg ← if x == "%index" then pure none
       else if argTy.isFloat then some <$> Parser.typedLiteral argTy x
       else some <$> literalArg x "launch takes a literal or %index, or use neighbors %input for a stencil"
     return .launch v dst k arg
+  | _ :: "=" :: "launch" :: _ =>
+    let some b := Parser.bulk? words | throw (malformed words)
+    bulk p c b
   | v :: "=" :: "borrow.window" :: access :: src :: rest =>
     return .borrow v src access rest
   | [v, "=", "shard.sum", ty, src] =>
@@ -546,10 +595,12 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
     let (id, w) ← c.window win .read
     let load := words[2]? == some "window.load"
     let actual := w.view.ty
+    let count := c.readCounts.getD id w.view.count
     unless (← Parser.scalarType ty) == actual do
       throw <| diagnostic .typeMismatch s!"incompatible read of {actual} window {win}" [win]
-        (some s!"Use 'window.load {actual} {win}' for a single word")
-    if load && w.view.count != 1 then
+        (some (if count == 1 then s!"Use 'window.load {actual} {win}' for a single word"
+          else s!"Use 'window.sum {actual} {win}' to sum the read window"))
+    if load && count != 1 then
       throw <| diagnostic .invalidRange "window.load requires one word" [win]
         (some "Borrow a range with 'from OFFSET count 1'")
     return .sum v id w.user actual
@@ -566,7 +617,7 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
   | ["close", win] => return .close win
   | [v, "=", "spawn", fn, "(", ty, x, ")", "on", place] =>
     let (worker, w) ← findWorker p fn
-    if w.center then throw <| diagnostic .typeMismatch s!"{fn} needs a two-input stencil launch"
+    unless w.extra.isEmpty do throw <| diagnostic .typeMismatch s!"{fn} needs a multi-input bulk launch"
     let ty ← Parser.scalarType ty
     Parser.requireType w.input ty s!"argument of {fn}" [fn]
     let t ← target p.system place
@@ -621,7 +672,7 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
 /-- Reserved, unspellable key for the read half of a stencil. -/
 def inputKey (job : String) := "input " ++ job
 
-def visibleJob (job : String) := (job.dropPrefix "center ").toString
+def visibleJob (job : String) := (job.splitOn " ").getLast?.getD job
 
 /-- Apply precisely one checked source step, including erased operations. -/
 def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic (Context × Option Op)

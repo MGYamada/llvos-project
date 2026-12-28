@@ -39,9 +39,10 @@ private def aliases (ctx : Context) (pred : Nat) (transfers : Array Transfer) :
     if (names.lookup src).isSome then
       throw <| (diagnostic .resourceState s!"duplicate linear phi input {src}" [src]).onLine p.line
     names := (src, p.dst) :: names
-    for part in ["", "center "] do
-      if let some (.inputRead ..) := ctx.env.lookup (Verify.inputKey (part ++ src)) then
-        names := (Verify.inputKey (part ++ src), Verify.inputKey (part ++ p.dst)) :: names
+    for i in [:ctx.next] do
+      let key := Verify.inputKey (Parser.inputName src i)
+      unless ctx.env.lookup key matches some (.inputRead ..) do break
+      names := (key, Verify.inputKey (Parser.inputName p.dst i)) :: names
   return names
 
 private def relocate (b : Binding) (id : Nat) (renameKey : String → String) : Binding :=
@@ -88,6 +89,11 @@ private def transfer (syn : Syntax) (idx : SSA.Index) (pred dest : Nat)
       if id != old then
         if (names.lookup src).isNone then throw <| mismatch label name
         moves := moves.push (old, id)
+      if let .window _ w := b then
+        let count := ctx.readCounts.getD old w.view.count
+        if let some target := expected then
+          unless target.readCounts.getD id w.view.count == count do throw <| mismatch label name
+        result := { result with readCounts := result.readCounts.insert id count }
       let ty := ctx.typeOf old
       if let some target := expected then
         if ty != target.typeOf id then throw <| mismatch label name
@@ -140,12 +146,31 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
       let (id, _) ← (state.context.typedField field .i64).mapError (·.onLine n)
       actions := actions.push (.read id pid)
     | .resource l arg =>
+      if let dst :: "=" :: "borrow.window" :: "read" :: src :: "from" :: offset :: "count" :: len :: rest := l.words then
+        if offset.startsWith "%" then
+          unless rest.head? == some "on" do
+            throw <| SSA.Text.syntaxAt l "expected 'on PID' after window count"
+          let some reg := arg | throw <| (diagnostic .invalidReference
+            s!"expected a uniform i64 register for window offset {offset}" [offset]).onLine n
+          let count ← l.check (Parser.number len (2^60-1))
+          let v ← l.check (state.context.view src)
+          unless 0 < count && count ≤ v.count do
+            throw <| (diagnostic .invalidRange s!"window count {count} outside slice of length {v.count}" [src]).onLine n
+          -- Reserve the entire slice until close, even across a back edge.
+          state ← Verify.step source state {l with words := [dst, "=", "borrow.window", "read", src] ++ rest}
+          let some (.memory (.borrow id w)) := state.code[emitted]? |
+            throw <| SSA.Text.syntaxAt l "missing read window"
+          let ctx := state.context
+          state := { state with context := { ctx with readCounts := ctx.readCounts.insert id count } }
+          actions := actions.push (.readRange id w reg count n)
+          emitted := emitted + 1
+          continue
       state ← Verify.step source state l
       if let ["wait", job] := l.words then
-        for part in ["", "center "] do
-          let key := part ++ job
-          if let some (.inputRead ..) := state.context.env.lookup (Verify.inputKey key) then
-            state ← Verify.step source state ⟨n, ["stencil return", key]⟩
+        for i in [:state.context.next] do
+          let key := Parser.inputName job i
+          unless state.context.env.lookup (Verify.inputKey key) matches some (.inputRead ..) do break
+          state ← Verify.step source state ⟨n, ["stencil return", key]⟩
       for h : k in [emitted:state.code.size] do
         if let .print id := state.code[k] then actions := actions.push (.observe id)
         else if let some x := arg then actions := actions.push (.apply state.code[k] x)
@@ -182,6 +207,11 @@ private def privateError? (syn : Syntax) (idx : SSA.Index) : Option Diagnostic :
       else entries := entries.set! j (some owners)
   return none
 
+private def Step.definesRegister : Step → Bool
+  | .read .. => true
+  | .scalar a => a.scalar
+  | _ => false
+
 private def locate (syn : Syntax) (idx : SSA.Index) (code : Code) (msg : String) : Diagnostics := Id.run do
   let d := diagnostic .resourceState msg
   if msg.contains "private" || msg.contains "inconsistent resource invariant" then
@@ -202,7 +232,22 @@ private def locate (syn : Syntax) (idx : SSA.Index) (code : Code) (msg : String)
   let some index := decimalNat? (rest.takeWhile Char.isDigit).toString | return d.single
   let some b := syn.locations[index]? | return d.single
   let mut line := b.term.number
-  if msg.startsWith "rank-dependent worker input" then
+  -- The scalar graph cannot see operands of resource instructions.
+  -- Replay their use positions only when the numeric checker rejects one.
+  if msg.contains "type or dominance" then
+    if let .ok defs := SSA.infer syn.graph 3 then
+      let mut pos := 1
+      for (n, step) in syn.steps[index]! do
+        if let .resource l (some (.reg id)) := step then
+          unless SSA.available defs idx index pos (.int 64) (.reg id) do
+            let words := (b.body.find? (·.number == n)).map (·.words) |>.getD l.words
+            let name := (words.find? fun x => syn.registers[x]? == some id).getD ""
+            let role := if l.words.contains "borrow.window" then "window offset" else "worker input"
+            return ((diagnostic .typeMismatch
+              s!"{role} {name} requires a dominating i64 register (type or dominance)" [name]
+              (some s!"Define {name} as an i64 before this instruction on every incoming path")).onLine n).single
+        if step.definesRegister then pos := pos + 1
+  if msg.startsWith "rank-dependent worker input" || msg.startsWith "rank-dependent window offset" then
     -- Only on rejection, recover the first marked argument from the same
     -- analysis as Protocol.splits. Earlier launches may be uniform.
     if let .ok (marked, _) := Protocol.rankDependence code (Protocol.decisionResults code) then
@@ -217,8 +262,9 @@ private def locate (syn : Syntax) (idx : SSA.Index) (code : Code) (msg : String)
       line := site.number
   return {d with reason := s!"{msg} ({b.name})", line := some line}.single
 
-/-- Preserve source locations without putting user strings, filenames
-    or line numbers in the numeric program image. Only run on rejection. -/
+/-- Preserve source locations without putting user strings or filenames
+    in the numeric program image. Dynamic bounds diagnostics also retain
+    the borrow line at runtime. Only run this search on rejection. -/
 private def invalidSSA (syn : Syntax) (source : Parser.Source) (msg : String) : Diagnostics := Id.run do
   let d := diagnostic .typeMismatch msg
   if SSA.connected syn.graph then
@@ -237,11 +283,7 @@ private def invalidSSA (syn : Syntax) (source : Parser.Source) (msg : String) : 
         return {d with reason := s!"{msg} at {loc.name}", line := some line.number}.single
     let mut k := 0
     for (line, step) in syn.steps[i]! do
-      let scalar := match step with
-        | .read .. => true
-        | .scalar a => a.scalar
-        | _ => false
-      if !scalar then continue
+      if !step.definesRegister then continue
       let (_, e) := b.body[k]!
       k := k+1
       unless SSA.legal true e && e.uses.all (fun x => SSA.available defs idx i k x.1 x.2) do
@@ -249,10 +291,10 @@ private def invalidSSA (syn : Syntax) (source : Parser.Source) (msg : String) : 
     unless b.exit.uses.all (fun x => SSA.available defs idx i (k+1) x.1 x.2) do
       if let .branch (.reg id) .. := b.exit then
         if let some defn := defs[id]?.join then
-          if defn.bits != 1 then
+          if defn.ty != .int 1 then
             let name := loc.term.words[2]!
-            return ((diagnostic .typeMismatch s!"branch condition {name} is an i{defn.bits} register, expected i1" [name]
-              (some s!"Compare it first with '%cond = icmp ne i{defn.bits} {name}, 0', then use 'br i1 %cond'")).onLine loc.term.number).single
+            return ((diagnostic .typeMismatch s!"branch condition {name} is an {defn.ty} register, expected i1" [name]
+              (some s!"Compare it first with '%cond = icmp ne {defn.ty} {name}, 0', then use 'br i1 %cond'")).onLine loc.term.number).single
       return (d.onLine loc.term.number).single
   return d.single
 

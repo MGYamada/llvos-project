@@ -61,9 +61,9 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   [placement and resource admission](../tests/launch.py),
   [stack use](../tests/shards.py), [stdout failures](../tests/stdout.py),
   [ordered Cartesian exchange](../tests/grid.py), [pointwise sums](../tests/field_add.py),
-  [floating-point arithmetic, exchange and ordered reduction](../tests/floating.py),
+  [floating-point loops, square roots, exchange and ordered reduction](../tests/floating.py),
   [Life](../tests/life.py), [shard operations](../tests/shard_ops.py) and
-  [Jacobi halos](../tests/stencil.py). The [same check](../scripts/check_ctest.py)
+  [Jacobi halos, separate neighbors and in-place leapfrog](../tests/stencil.py). The [same check](../scripts/check_ctest.py)
   reads host and guest CTest XML and rejects missing, duplicate, failed
   or skipped tests. The native suite replays the [v0.1.0 capture](../tests/fixtures/v0.1.0/)
   with all three trace families. The floating-point suite replays the

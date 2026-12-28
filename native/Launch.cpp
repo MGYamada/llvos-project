@@ -108,7 +108,7 @@ static bool unanimous(bool local) {
 // LLVM modules. A mismatching rank still participates in every broadcast.
 static bool exchangeImage(const World &world, Program &program, bool broadcast, bool windows,
                           bool protocol, bool lifetime, bool hosts) {
-    constexpr Word adapterVersion = 8;
+    constexpr Word adapterVersion = 9;
     constexpr Word optimize = 32, distribute = 64;
     auto &image = program.image;
     // Receivers derive shared-memory requirements from the verified image
@@ -317,6 +317,7 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner, cons
     {
         Runtime runtime(world);
         runtime.execute(entry);
+        if (runtime.flow.rejected) return 2;
     }
     const auto finished = Clock::now();
     const char *timing = std::getenv("LLVOS_TIMING");

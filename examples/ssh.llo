@@ -1,0 +1,41 @@
+; One SSH hopping step. Neighboring bonds alternate between 0.5 and 1.
+system @sites = ring 7
+
+define f64 @seed(f64 %i) {
+  %v = fadd f64 %i, 1.0
+  ret f64 %v
+}
+define f64 @bond(i64 %i) {
+  %odd = and i64 %i, 1
+  %parity = uitofp i64 %odd to f64
+  %half = fmul f64 %parity, 0.5
+  %strength = fsub f64 1.0, %half
+  ret f64 %strength
+}
+define f64 @hop(f64 %l, f64 %r, f64 %a) {
+  %b = fsub f64 1.5, %a
+  %u = fmul f64 %a, %l
+  %v = fmul f64 %b, %r
+  %y = fadd f64 %u, %v
+  ret f64 %y
+}
+
+define llo @boot() {
+  %x = alloc f64 23 across all
+  %a = alloc f64 23 across all
+  %y = alloc f64 23 across all
+  %s = launch @seed(f64 %index) write %x
+  %t = launch @bond(i64 %index) write %a
+  wait %s
+  wait %t
+  %j = launch @hop(f64 left %x, f64 right %x, f64 %a) write %y
+  wait %j
+  %w = borrow.window read %y on 0
+  %sum = window.sum f64 %w
+  close %w
+  print f64 %sum
+  release %x
+  release %a
+  release %y
+  ret void
+}

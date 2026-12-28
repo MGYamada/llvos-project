@@ -154,6 +154,9 @@ def splits (c : Code) (results : Results) : Except String (List Region) := do
   let (marked, regions) ← rankDependence c results
   for b in c.blocks, i in [:c.blocks.size] do
     for a in b.actions do
+      if let .readRange _ _ arg .. := a then
+        if bit marked arg then
+          throw s!"rank-dependent window offset in block {i} requires a uniform i64 register"
       if let .apply _ arg := a then
         if bit marked arg then
           throw s!"rank-dependent worker input in block {i} requires a field or an agreed value"
@@ -334,7 +337,7 @@ def located (src : SourceMap) (n : Nat) (site : Option SourceSite) (msg : String
     let file := if src.file.isEmpty then "" else src.file ++ ": "
     s!"{file}line {s.line}: {msg} ({s.name})"
   | none =>
-    msg ++ s!". To find the source line, run 'llvos --run-ref FILE {n}' with the same LLVOS_PLACEMENT."
+    msg ++ s!". To find the source line, run 'llvos --run-ref FILE.llo {n}' on the original .llo source with the same LLVOS_PLACEMENT."
 
 def checkReads (c : Code) (src : SourceMap) (i : Nat) {n : Nat}
     (owner : Nat → Fin n) (rank : Option Nat) : Except String Unit := do

@@ -100,10 +100,10 @@ int main(int argc, char **argv) {
             throw std::runtime_error("unknown tool");
         const auto opts = options(args, tool);
         if (opts.passthrough && !opts.broadcast && !opts.perRank) stock(std::move(args), tool);
-        const std::string file = opts.input ? args[opts.input] : "-";
+        const auto file = opts.inputFile(args);
         // Explicit modes can enter MPI before any process touches the input.
         if (opts.broadcast || opts.perRank) launch(opts, file);
-        if (file == "-" ? isatty(STDIN_FILENO) : !candidate(file))
+        if (!opts.ambiguous && (file == "-" ? isatty(STDIN_FILENO) : !candidate(file)))
             stock(std::move(args), tool);
         // Only an ambiguous file or a pipe needs the linked LLVM and
         // Lean readers. Preserve argv[0], program arguments and stdin.

@@ -92,7 +92,7 @@ def checkScalar (c : Code) (idx : SSA.Index) (defs : SSA.Defs) (types : Array Sc
     (i k : Nat) (env : Check.Env) (last : Option Op) (a : Action) : Except String Unit := do
   let some (_, expr) := c.scalar[i]!.body[k]? | throw "extra scalar action"
   match a, expr with
-  | .resource .., _ | .observe .., _ | .apply .., _ => throw "expected a scalar action"
+  | .resource .., _ | .observe .., _ | .apply .., _ | .readRange .., _ => throw "expected a scalar action"
   | .calc, .external .. => throw "missing external effect"
   | .calc, _ => pure ()
   | .scratch (.load ..), .external 64 => pure ()
@@ -106,7 +106,7 @@ def checkScalar (c : Code) (idx : SSA.Index) (defs : SSA.Defs) (types : Array Sc
       unless site == dst do throw "wrong replicated control value"
   | .decide id x, .external 1 =>
     unless id < c.choices.size do throw "unknown decision"
-    SSA.use defs idx i (k+1) 1 x
+    SSA.use defs idx i (k+1) (.int 1) x
   | .receive id, .external 1 =>
     unless id < c.choices.size do throw "unknown receive right"
   | _, _ => throw "control effect type mismatch"
@@ -124,7 +124,7 @@ def checkBlock (c : Code) (p : Program) (idx : SSA.Index) (defs : SSA.Defs)
   for a in b.actions do
     if let .scratch op := a then
       buffers ← Local.check buffers op
-      if let .store _ _ value := op then SSA.use defs idx i (k+1) 64 value
+      if let .store _ _ value := op then SSA.use defs idx i (k+1) (.int 64) value
       last := none
       if !a.scalar then continue
     if let .observe site := a then
@@ -132,13 +132,20 @@ def checkBlock (c : Code) (p : Program) (idx : SSA.Index) (defs : SSA.Defs)
       last := none
       continue
     if let some op := a.op? then
+      if let .readRange _ w offset count line := a then
+        unless w.right == .read && 0 < count && count ≤ w.view.count && 0 < line && line < 2^64 do
+          throw "invalid dynamic read window"
+        unless offset matches .reg .. do throw "expected an offset register"
+        (SSA.use defs idx i (k+1) (.int 64) offset).mapError fun why => s!"line {line}: window offset requires a dominating i64 register ({why})"
       if let .apply _ arg := a then
-        SSA.use defs idx i (k+1) 64 arg
+        SSA.use defs idx i (k+1) (.int 64) arg
         let some _ := setArgument op 0 | throw "invalid dynamic argument template"
         let worker := match op with
           | .spawn _ w .. | .memory (.launch _ _ w _) => some w
           | _ => none
-        unless worker.bind (fun w => p.workers[w]?.map (·.input)) == some .i64 do
+        -- Stencil parameter types are checked individually by siteTypes.
+        unless (op matches .memory (.stencil ..)) ||
+            worker.bind (fun w => p.workers[w]?.map (·.input)) == some .i64 do
           throw "dynamic argument requires an i64 worker"
       if op matches .print .. then throw "a print must be a rank-local observation"
       env ← Check.step p env op
@@ -292,12 +299,18 @@ def Code.check (c : Code) : Except String Checked :=
 
 def Checked.program (p : Checked) := p.code.static p.analysis.cfg
 
+def Checked.needsV9 (p : Checked) : Bool :=
+  p.program.needsV9 || p.code.blocks.any fun b => b.actions.any (· matches .readRange ..)
+
 def Checked.decodeGraph (s : String) : Except String Checked := do
   let json ← Lean.Json.parse s
-  unless (← json.getObjValAs? Nat "version") == CheckedProgram.imageVersion do
+  let version ← json.getObjValAs? Nat "version"
+  unless version == CheckedProgram.imageVersion || version == 8 do
     throw "unsupported LLVOS control image version"
   let c ← json.getObjValAs? Code "control"
-  unless c.encode == s do throw "noncanonical control image"
-  c.check
+  unless c.encodeAt version == s do throw "noncanonical control image"
+  let p ← c.check
+  if version == 8 && p.needsV9 then throw "control program requires LLVOS image version 9"
+  return p
 
 end LLVOS.Control

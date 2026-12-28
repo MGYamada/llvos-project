@@ -33,7 +33,9 @@ def Mode.recordedGraph (mode : Mode) (directory : System.FilePath) : IO Bool := 
 
 private def family (p : Checked) (n : Nat) (dir : System.FilePath)
     (kind : RankTrace.Kind) (veto := false) : IO (Family n) :=
-  RankTrace.readImages [(CheckedProgram.imageVersion, p.code.encode)] n kind dir veto
+  let current := [(CheckedProgram.imageVersion, p.code.encode)]
+  let images := if p.needsV9 then current else current ++ [(8, p.code.encodeAt 8)]
+  RankTrace.readImages images n kind dir veto
 
 private def same (x y : Family n) : IO Unit := do
   unless x.id == y.id do throw (IO.userError "traces belong to different runs")

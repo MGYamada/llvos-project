@@ -87,9 +87,14 @@ interactive terminals follow the stock tool path in automatic mode.
 llvos-as examples/llvm-worker.llo -o - | llvos-opt -O2 -o - | mpiexec -n 3 llvos-lli --llvos-broadcast -
 ```
 
+MPICH 5.0.3 on Linux has been observed to drop piped or redirected input
+above about 64 KiB before LLVOS starts. For larger programs, write the
+bitcode to a file on rank zero's host and use
+`mpiexec -n 3 llvos-lli --llvos-broadcast job.bc`.
+
 ## Choosing optimizer passes
 
-For `llvos-opt`, a file, an explicit `-` and an omitted input name use
+For `llvos-opt`, a file, `-`, `/dev/stdin`, `/dev/fd/0` and an omitted input name use
 the same checks on distributed source, bitcode and disassembled IR.
 In a pipeline you can write either `llvos-opt -O2 - -o -` or
 `llvos-opt -O2 -o -`. The compatibility alias `opt` uses the same rules.
@@ -105,7 +110,8 @@ The `-p` spelling and a separate pipeline argument also work, for example
 on stdout and describes the distributed choices on stderr. The alias
 `opt --print-passes` preserves LLVM's output on both streams.
 
-For stdin, LLVOS asks the configured `opt` to check unfamiliar options
+LLVOS asks the configured `opt` to distinguish separate option values
+from input filenames and, for stdin, to check unfamiliar options
 before reading the stream. An invalid value such as `--time-passes=bad`
 gets LLVM's diagnostic even while the writer keeps the pipe open. This
 extra check skips commands that load plugins, which can define options
@@ -166,12 +172,14 @@ The fields are ASCII and the length counts the exact bytes after the
 last header delimiter.
 
 ```text
-LLVOS|1|P|0|<byte count>|<canonical ABI 8 JSON>
+LLVOS|1|P|0|<byte count>|<canonical ABI 9 JSON>
 ```
 
 Version 1 stores a straight-line program (`P`) or control graph (`C`)
 and the default (`0`) or O2 (`2`) JIT policy. The [Lean reader](../LLVOS/Toolchain.lean)
-decodes, checks and compares the canonical encoding. No placement, launch
+decodes, checks and compares the canonical encoding. ABI 8 images remain
+readable and are upgraded for execution. A dynamic read stores its offset
+register, count and source line in the graph. No placement, launch
 limits, host map or runtime MPI world size is saved. Source-level logical
 layouts are part of the program. The stored image preserves distributed
 semantics, including imported worker bodies. It does not reconstruct
@@ -181,7 +189,7 @@ comments, original LLVM formatting, or provide a host `@main` for stock
 Stock `llvm-dis`, `llvm-as` and `opt -O2` preserve the program and
 existing policy. The LLVOS optimizer changes the policy independently
 of the JSON. Keeping this information separate preserves the identity
-used by ABI 8 trace replay. At launch, the selected JIT pipeline runs
+used by trace replay. At launch, the selected JIT pipeline runs
 on generated compute functions after the worker checks and rank
 specialization. The O2 path uses LLVM's function simplification and
 vectorization passes with the native target. It leaves the MPI entry

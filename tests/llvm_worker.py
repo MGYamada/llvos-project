@@ -227,7 +227,63 @@ define llo @boot() {
         check(diag["line"] == 2 and "lshr" in diag["message"], diag)
 
 
+def shift_errors(c):
+    path = c.root / "shifts.llo"
+    for label in ("", "entry:\n"):
+        for op in ("lshr", "shl", "ashr"):
+            for count, reason in [("%n", "register"), ("64", "outside")]:
+                bad = f"%b = {op} i64 110, {count}"
+                worker = ("define i64 @pick(i64 %x) {\n" + label +
+                          "%n = and i64 %x, 7\n%a = lshr i64 %x, 4\n" + bad +
+                          "\n%c = shl i64 %a, 1\n%d = or i64 %b, %c\nret i64 %d\n}\n")
+                for call in ["%j = spawn @pick(i64 %pid) on all",
+                             "%x = alloc i64 3 across all\n%j = launch @pick(i64 %index) write %x"]:
+                    text = worker + "define llo @boot() {\n" + call + "\nwait %j\nret void\n}\n"
+                    path.write_text(text)
+                    out, _ = run([c.compiler, "--check", path, "--json"], env=c.env, success=False)
+                    d, = json.loads(out)["diagnostics"]
+                    site = text[:text.index("%j =")].count("\n") + 1
+                    check(d["line"] == site or f"called on line {site}" in d["message"], d)
+                    check(bad in d["message"] and reason in d["message"] and "%b" in d["names"], d)
+                    check("literal" in d["suggestion"] and "0..63" in d["suggestion"], d)
+
+    # Inlining a helper that returns a constant must not silently
+    # turn a forbidden register count into a source literal.
+    path.write_text("""define i64 @count(f64 %x) {
+  ret i64 3
+}
+define i64 @pick(f64 %x) {
+  %n = call i64 @count(f64 %x)
+  %b = lshr i64 110, %n
+  ret i64 %b
+}
+define llo @boot() {
+  %j = spawn @pick(f64 1.0) on 0
+  wait %j
+  ret void
+}
+""")
+    out, _ = run([c.compiler, "--check", path, "--json"], env=c.env, success=False)
+    d, = json.loads(out)["diagnostics"]
+    check("%b = lshr i64 110, %n" in d["message"] and "register" in d["message"], d)
+
+
 def dialects(c):
+    # Both signature types are i64. The double comparison selects the
+    # LLVM worker parser even without an explicit block label.
+    literal = """define i64 @choose(i64 %x) {
+  %p = fcmp ogt double 1.0, 0.0
+  %r = select i1 %p, i64 %x, i64 0
+  ret i64 %r
+}
+define llo @boot() {
+  %j = spawn @choose(i64 5) on 0
+  wait %j
+  ret void
+}
+"""
+    out, _, _ = c.launch(c.build("llvm-fcmp", literal), 1)
+    check(rows(out) == {(0, 0): [(0, 5)]}, out)
     text = """source_filename = "first
 define llo @boot() {
 }"
@@ -410,7 +466,7 @@ def main(launcher, config, assembler):
             check(rows(output) == wanted, output)
             if n == 1:
                 for trace in capture.glob("rank-0.llv*"):
-                    trace.write_text(trace.read_text().replace('"version":8}', '"version":7}'))
+                    trace.write_text(trace.read_text().replace('"version":9}', '"version":7}'))
                 _, err = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"],
                              env=c.env, success=False)
                 check("different program image" in err, err)
@@ -441,6 +497,7 @@ define i64 @f(i64 %x) {
         src = "define i64 @main(i64 %x) { ret i64 %x }\n" + boot.replace("@f", "@main")
         c.launch(c.build("entry", src), 2)
         unrelated_shift(c)
+        shift_errors(c)
         dialects(c)
         helpers(c)
         compare_widths(c, assembler, config.with_suffix(".llvm").read_text().splitlines()[1])

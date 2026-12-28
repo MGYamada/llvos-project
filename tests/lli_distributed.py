@@ -121,6 +121,11 @@ def main(tools, stock, mpi):
             ref, _ = run([cli, "--run-ref", src, n], env=env)
             check(result.returncode == 0 and not result.stderr and
                   rows(result.stdout.decode()) == rows(ref), result)
+        for alias in ("/dev/stdin", "/dev/fd/0"):
+            with optimized.open("rb") as stream:
+                p = subprocess.run([lli, alias], stdin=stream, capture_output=True, env=env, timeout=30)
+            ref, _ = run([cli, "--run-ref", src, 1], env=env)
+            check(p.returncode == 0 and rows(p.stdout.decode()) == rows(ref), p)
         compare(src, 3, [lli, "--llvos-per-rank", bc])
         piped = root / "stdin-o2.bc"
         subprocess.run([opt, "-O2", "-o", piped], input=bc.read_bytes(), check=True, timeout=20)
@@ -176,6 +181,9 @@ def main(tools, stock, mpi):
 
         for name, n, settings in [("control", 3, {}), ("floating", 3, {}),
                                   ("jacobi-f64", 2, {}), ("shared", 3, {}),
+                                  ("sqrt-loop", 3, {}), ("leapfrog", 4, {}),
+                                  ("wave", 3, {}), ("ssh", 2, {}), ("window-blocks", 3, {}),
+                                  ("region-converge", 4, {"LLVOS_PLACEMENT": "1,1,3,0,3"}),
                                   ("decision", 4, {"LLVOS_PLACEMENT": "3,0,2,3,0"})]:
             source = examples / (name + ".llo")
             image = root / (name + ".bc")
@@ -212,6 +220,18 @@ def main(tools, stock, mpi):
         for flag in ([], ["--llvos-broadcast"]):
             refuse(["-n", 3, lli, *flag, ROOT / "tests/invalid/partial-cotangent.llo"], "close %second")
         refuse(["-n", 3, lli, "--llvos-broadcast", missing], "cannot open input")
+        # All ranks must leave the JIT together on a dynamic bounds error,
+        # including idle ranks that never own a piece of the read window.
+        first = root / "past-end.llo"
+        text_range = (examples / "window-blocks.llo").read_text().replace(
+            "65536", "256").replace("ring 5", "ring 2").replace("mul i64 %k, 256", "add i64 %k, 1")
+        first.write_text(text_range)
+        past = root / "past-end.bc"
+        run([opt, "-O2", first, "-o", past], env=env)
+        number = next(i for i, line in enumerate(text_range.splitlines(), 1) if " from %" in line)
+        for mode in (["--llvos-broadcast"], []):
+            refuse(["-n", 3, lli, *mode, past],
+                   f"line {number}: read window iteration 1, offset 1 count 256 outside slice of length 256")
         refuse(["-n", 1, lli, bc, ":", "-n", 1, "env", f"LLVOS_JIT_DUMP={missing}",
                 lli, bc], "rank 1 preparation failed: cannot write")
         unknown = root / "undefined.llo"
@@ -224,6 +244,21 @@ def main(tools, stock, mpi):
         malformed.write_text(text.read_text().replace("|P|2|", "|P|9|") + host.read_text())
         broken = root / "broken.bc"
         run([stock / "llvm-as", malformed, "-o", broken])
+        # Bound JSON nesting before the native main thread enters Lean.
+        deep = root / "deep.ll"
+        for start in ("[", "{"):
+            payload = "LLVOS|1|P|0|60000|" + start * 60000
+            deep.write_text(f'@__llvos_program = private constant [{len(payload)} x i8] c"{payload}", '
+                            'section "__DATA,__llvos"\n'
+                            '@llvm.used = appending global [1 x ptr] [ptr @__llvos_program], '
+                            'section "llvm.metadata"\n')
+            packed = root / "deep.bc"
+            run([stock / "llvm-as", deep, "-o", packed])
+            for file in (deep, packed):
+                for command in ([cli, "--check", file], [opt, "-O2", file, "-disable-output"]):
+                    _, err = run(command, success=False, expected_exit=1)
+                    check("image nested too deeply" in err, err)
+                refuse(["-n", 2, lli, "--llvos-broadcast", file], "image nested too deeply")
         for bad, reason in [(missing, "cannot open input"), (broken, "unknown JIT policy"),
                             (host, "expected distributed"), (large, "inconsistent global program")]:
             err = refuse(["-n", 1, lli, "--llvos-per-rank", bc, ":", "-n", 1, lli,

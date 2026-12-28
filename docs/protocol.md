@@ -136,14 +136,14 @@ flags, the image length and the global image in bounded chunks. Each rank compar
 bytes against its own image after applying the launch policy. A mismatch causes coordinated exit
 with status 2 before user code. Ranks still check readiness after local ORC
 preparation. All participants must speak the same startup protocol.
-Revision 7 adds a broadcast callback and compiled range workers to
-revision 6's typed scalar callbacks. The JIT splits long entry points into
+Revision 9 adds a collective bounds check for dynamic reads and passes
+local input pointers to compiled bulk workers. Rebuild the compiler and
+runtime together and relink distributed programs. The JIT splits long entry points into
 ordered functions of at most 512 projected steps. The same callback table
 and runtime state pass through every part. The optimization pipeline inlines
 the scalar worker into range loops and enables target-specific vectorization.
 JIT callbacks receive the scalar code where needed, with `0` for `i64`,
-`1` for `f32` and `2` for `f64`. The worker ABI still passes one 64-bit word
-each way. A floating result in a field has the same bits as the worker
+`1` for `f32` and `2` for `f64`. A scalar spawn worker receives and returns one 64-bit word. A floating result in a field has the same bits as the worker
 result. Each arithmetic instruction rounds separately.
 Each exchange carries the direction and one five-word row per local PID
 in the order PID, source PID, destination PID, receive rank, send rank.
@@ -153,11 +153,13 @@ When [process](protocol-traces.md), [Window](window-traces.md),
 ranks agree on a common run identifier before user code.
 
 With `reduce.add … on all`, the ordinary reduction publishes a temporary
-at PID 0. Its owner broadcasts the result with `MPI_Bcast` on World
+at PID 0. With `window.sum … on all`, the temporary belongs to the
+borrowing PID. Its owner broadcasts the result with `MPI_Bcast` on World
 using `MPI_UINT32_T` for `f32` and `MPI_UINT64_T` otherwise. The adapter
 copies the bits to each member of its local PID table and releases the
 temporary. [CheckedTrace.broadcast](../LLVOS/Protocol/VerifyTrace.lean)
-relates each observed publication to the observed root value.
+checks the logical root and relates each publication to the source bits.
+Combined replay checks the window result against the concrete read.
 
 The [adapter](../native/Runtime.cpp) uses World tag 0 and one unsigned
 element per shift message, `MPI_UINT32_T` for `f32` and `MPI_UINT64_T` for

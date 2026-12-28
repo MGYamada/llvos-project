@@ -150,6 +150,13 @@ private def lower (p : Checked) {n : Nat} (r : Fin n) (q : Projection) : String 
           body := body ++ callback 10 id (count := off) (dst := s!"v{reg}")
         | .free id => body := body ++ callback 11 id
         continue
+      if let .readRange id w offset count line := a then
+        let threshold := if w.route == .auto && p.program.policy.windows.messages then
+            Window.shortMessageBytes / 8 else 0
+        globals := globals ++ table s!"read{id}" #[w.view.first, w.view.count, count, line, threshold]
+        body := body ++ callback 12 id offset.llvm s!"@read{id}" 5 s!"status{id}" ++
+          s!"  %ok{id} = icmp eq i64 %status{id}, 0\n" ++
+          s!"  br i1 %ok{id}, label %read{id}, label %stop{id}\nstop{id}:\n  ret void\nread{id}:\n"
       if let .apply op arg := a then
         body := body ++ callback 7 (fresh op).get! arg.llvm
       if a.op?.isSome then

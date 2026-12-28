@@ -1,6 +1,7 @@
 """Data-dependent LLVM control, linear rights and independent MPI evidence."""
 
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -8,7 +9,7 @@ import tempfile
 from field_add import adjacency
 from launch import Campaign
 from native import ROOT, check, rows, run
-from stencil import checksum
+from stencil import bits, checksum, pair_sum
 
 
 def example(name):
@@ -46,6 +47,109 @@ def events(capture, rank, ext="llvproto"):
 
 def values(output):
     return [v for seq in rows(output).values() for _, v in seq]
+
+
+def block_windows(c):
+    source = example("window-blocks")
+    loop = c.build("blocks", source)
+    out, _, capture = c.launch(loop, 3)
+    flat = source.split("  br label %read")[0] + "".join(
+        f"""  %w{k} = borrow.window read %f from {k * 256} count 256 on 0
+  %s{k} = window.sum f64 %w{k}
+  close %w{k}
+  print f64 %s{k}
+  release %s{k}
+""" for k in range(256)) + source.split("done:\n")[1]
+    path = c.root / "unrolled.llo"
+    path.write_text(flat)
+    baseline, _ = run([c.compiler, "--run-ref", path, 3], env=c.env)
+    expected = bits([pair_sum([math.sqrt(i) for i in range(k, k+256)]) for k in range(0, 65536, 256)])
+    # Independently rounded checkpoints from the LLVM compatibility design.
+    check([expected[i] for i in (0, 1, 255)] ==
+          ["f0x40a544ec3a9a7344", "f0x40b37d82b2245ead", "f0x40eff7f6a828beba"], expected[:2])
+    check(values(out) == values(baseline) == expected, values(out)[:4])
+    for rank in range(3):
+        flow = [e.split()[3:] for e in events(capture, rank) if e.startswith("flow-window ")]
+        check(flow == [[str(k+1), str(k*256), str(k*256), "256"] for k in range(256)], flow[:4])
+    # Refuse both a lying offset register and a changed physical fragment.
+    for ext, before, after in [("llvproto", "flow-window 3 2 1 0 0 256", "flow-window 3 2 1 1 0 256"),
+                               ("llvtrace", "load 4 2 0 0 256", "load 4 2 0 1 256")]:
+        path = capture / ("rank-0." + ext)
+        raw = path.read_text()
+        check(before in raw, before)
+        path.write_text(raw.replace(before, after, 1))
+        run([c.compiler, "--check-traces", loop[0], 3, capture, "--lifetime"], env=c.env, success=False)
+        path.write_text(raw)
+
+    # Split at a non-shard boundary. The actual interval [254,324)
+    # crosses two owners. The first two words qualify for messages.
+    view = """system @s = ring 3
+define llo @boot() {
+entry:
+  %a = alloc i64 768 across all
+  %t = launch @identity(i64 %index) write %a
+  wait %t
+  %lo, %hi = split %a at 10
+  %off = add i64 240, 4
+  %w = borrow.window read %hi from %off count 70 on 2
+  %other = launch @fill(i64 3) write %lo
+  %x = window.sum i64 %w on all
+  close %w
+  wait %other
+  print i64 %x
+  %b = merge %lo, %hi
+  release %b
+  ret void
+}
+"""
+    image = c.build("across", view)
+    for opts, routes in [({}, ["messages", "rma"]), ({"LLVOS_WINDOW_DISABLE": "messages"}, ["rma"])]:
+        out, log, trace = c.launch(image, 4, LLVOS_PLACEMENT="3,0,1", **opts)
+        check(values(out) == [sum(range(254, 324))]*3, out)
+        check(all("route=" + r in log for r in routes), log)
+        check(any(e.endswith(" 1 244 254 70") for e in events(trace, 2)), events(trace, 2))
+    for route in ("shared", "messages", "rma"):
+        forced = view.replace("on 2", "on 2 via " + route)
+        if route == "shared":
+            forced = forced.replace("alloc i64", "alloc.shared i64")
+        out, log, _ = c.launch(c.build("force-" + route, forced), 3)
+        check(values(out) == [sum(range(254, 324))]*3 and "route=" + route in log, log)
+
+    one = view.replace("240, 4", "757, 0").replace("count 70", "count 1").replace(
+        "window.sum i64 %w on all", "window.load i64 %w")
+    out, _, _ = c.launch(c.build("last", one), 4)
+    check(values(out) == [767], out)
+    bad(c, view.replace("write %lo", "write %hi"), "conflicts")
+    bad(c, view.replace("240, 4", "%rank, 4"), "rank-dependent window offset")
+    bad(c, view.replace("%off count", "%missing count"), "uniform i64")
+    line = next(i for i, s in enumerate(view.splitlines(), 1) if " from %" in s)
+    wrong_type = bad(c, view.replace("add i64 240, 4", "add i32 240, 4"), "i64")
+    check(wrong_type["line"] == line and wrong_type["names"] == ["%off"], wrong_type)
+    duplicate = bad(c, view.replace("count 70", "count 70 from 1 count 80"), "on PID")
+    check(duplicate["line"] == line, duplicate)
+    bad(c, view.replace("count 70", "count 759"), "outside slice")
+    bad(c, view.replace("count 70", "count %off"))
+    bad(c, one.replace("count 1", "count 2"), "requires one word")
+
+    # A job that made it past admission can fail on a later iteration.
+    # Keep an RMA window and a ticket live when the coordinated stop fires.
+    late = source.replace("65536", "511").replace("%next, 256", "%next, 2").replace(
+        "  br label %read", """  %live = borrow.window read %f on 1 via rma
+  %pending = spawn @identity(i64 1) on all
+  br label %read""").replace("  release %f", "  close %live\n  wait %pending\n  release %f")
+    for name, text, it, offset, count, length in [
+            ("late", late, 2, 256, 256, 511),
+            ("overflow", one.replace("757, 0", "0, -1"), 1, 2**64-1, 1, 758)]:
+        path, exe = c.build(name, text)
+        line = next(i for i, s in enumerate(text.splitlines(), 1) if " from %" in s)
+        reason = (f"line {line}: read window iteration {it}, offset {offset} "
+                  f"count {count} outside slice of length {length}")
+        _, err = run([c.compiler, "--run-ref", path, 4], env=c.env, success=False)
+        check(reason in err, err)
+        _, err = run([c.launcher, "-np", 4, exe], env=c.settings(), success=False, expected_exit=2)
+        check(err.count(reason) == 1, err)
+        c.count += 1
+    print("Looped reads, slice-relative bounds, collective stop and range replay passed", flush=True)
 
 
 def entry_blocks(c):
@@ -416,7 +520,7 @@ join:
         check(f"{path}: line 8:" in err and "%peek" in err and "%v" in err
               and "rank 1 cannot read PID 0 in block 1" in err, err)
     _, log, _ = c.launch(image, 2, reject="cannot read PID 0")
-    check("llvos --run-ref FILE 2" in log and "LLVOS_PLACEMENT" in log, log)
+    check("llvos --run-ref FILE.llo 2" in log and "original .llo" in log and "LLVOS_PLACEMENT" in log, log)
     _, _, capture = c.launch(image, 2, LLVOS_PLACEMENT="1,0")
     # Renaming the source and shifting every line preserves the numeric image.
     renamed = c.root / "renamed.llo"
@@ -659,6 +763,7 @@ def main(launcher, config, assembler, probe):
     with tempfile.TemporaryDirectory(prefix="llvos control ") as d:
         c = Campaign(Path(d), launcher, config)
         entry_blocks(c)
+        block_windows(c)
         launch_locations(c)
         region_swap(c)
         loans(c, assembler)

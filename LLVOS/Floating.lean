@@ -20,6 +20,11 @@ instance : ToString ScalarType where
     | .f32 => "f32"
     | .f64 => "f64"
 
+def ScalarType.llvm : ScalarType → String
+  | .i64 => "i64"
+  | .f32 => "float"
+  | .f64 => "double"
+
 def ScalarType.isFloat (t : ScalarType) : Bool := t != .i64
 
 /-- Runtime tag, independent of the size of the wire representation. -/
@@ -63,6 +68,12 @@ def encode32 (x : Float32) : UInt64 :=
 
 def encode64 (x : Float) : UInt64 :=
   if x.isNaN then 0x7ff8000000000000 else x.toBits
+
+def sqrtWord (ty : ScalarType) (x : UInt64) : UInt64 :=
+  match ty with
+  | .f32 => encode32 (Float32.ofBits x.toUInt32).sqrt
+  | .f64 => encode64 (Float.ofBits x).sqrt
+  | .i64 => panic! "integer type on floating-point square root"
 
 def FPOp.eval (op : FPOp) (ty : ScalarType) (x y : UInt64) : UInt64 :=
   match ty with

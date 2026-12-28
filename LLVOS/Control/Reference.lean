@@ -4,6 +4,7 @@ public import LLVOS.Control.Protocol
 public import LLVOS.Control.Rights
 public import LLVOS.Reference
 public import LLVOS.Trace
+public import LLVOS.Verify
 
 public section
 
@@ -30,6 +31,7 @@ structure Cursor where
   position : Nat := 0
   regs : Array UInt64
   nextLocal : Nat := 0
+  visits : Std.HashMap Nat Nat := {}
   buffers : Std.HashMap Nat (Nat × Std.HashMap Nat UInt64) := {}
   trace : Array RankTrace.Event := #[]
   status : Stop := .running
@@ -88,6 +90,15 @@ private def advance (c : Code) (s : Cursor) (step : Nat) (sites : Array Nat)
       continue
     if let .resource op := action then
       s := { s with status := .data op }
+      break
+    if let .readRange id w arg count line := action then
+      let offset := (arg.read s.regs).toNat
+      let visit := s.visits[id]?.getD 0 + 1
+      let some view := Verify.subrange? w.view offset count |
+        throw s!"line {line}: read window iteration {visit}, offset {offset} count {count} outside slice of length {w.view.count}"
+      let op := Op.memory (.borrow id { w with view := view.val })
+      let s' := s.record "flow-window" step id #[visit, offset, view.val.first, count]
+      s := { s' with visits := s.visits.insert id visit, status := .data op }
       break
     if let .apply op arg := action then
       let x := arg.read s.regs

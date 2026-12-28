@@ -27,11 +27,19 @@ private def canonicalLines (ir : String) : Array Line := Id.run do
     let mut words := #[]
     let mut word := ""
     let mut quoted := false
+    let mut payload := false
     for c in line.toList do
       if c == '"' then
         quoted := !quoted
         word := word.push c
       else if quoted then word := word.push c
+      else if payload then
+        word := word.push c
+        if c == ')' then payload := false
+      else if c == '(' && ["+nan", "-nan", "+snan", "-snan"].contains word then
+        -- A symbolic NaN and its payload form one operand.
+        payload := true
+        word := word.push c
       else if c == ';' then break
       else if c.isWhitespace || "(),={}[]".contains c then
         if !word.isEmpty then words := words.push word
@@ -84,7 +92,7 @@ private def importUsed (base : Parser.Source) (ir : String) : Except Diagnostic 
     of eq/ult is an i64. LLVM icmp produces an i1. -/
 private def dialectLines (lines boot : List Line) : Std.HashSet Nat := Id.run do
   let paired := boot.filterMap fun l => match l.words with
-    | [_, "=", "launch", fn, "(", _, "neighbors", _, ",", _, _, ")", "write", _] => some fn
+    | _ :: "=" :: "launch" :: fn :: _ => if l.words.contains "," then some fn else none
     | _ => none
   let mut begin := none
   let mut dialect := false
@@ -135,8 +143,10 @@ def parse (text : String) : IO (Except Diagnostic Source) := do
       if d.code matches .invalidArgument then
         let head := (lines.takeWhile (·.number ≤ n)).reverse.find? (·.words.head? == some "define")
         let fn := head.bind fun l => l.words.find? (·.startsWith "@")
-        if dialect.contains n || fn.any (fun name => ((calls boot).lookup name).isSome) then
-          return .error d
+        if let some name := fn then
+          if let some site := (calls boot).lookup name then
+            return .error { d with reason := s!"{name} (called on line {site}): {d.reason}" }
+        if dialect.contains n then return .error d
   let mut llvm := #[]
   let mut simple := #[]
   let mut layout := #[]

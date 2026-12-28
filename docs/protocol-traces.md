@@ -8,19 +8,22 @@ rank that owns PID zero?
 ## Capture and check
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and rebuild the program with adapter ABI 8. Use a fresh private directory
+and rebuild the program with adapter ABI 9. Use a fresh private directory
 visible to all ranks. Files contain the checked image and application values.
-For offline integer replay, the checker accepts complete version 7, 6 and 5 images
+For offline integer replay, the checker accepts complete version 8, 7, 6 and 5 images
 and programs expressible in version 4 or, for Flat and ring layouts,
 version 3. Every rank and trace kind in one run must agree on the image
 revision, run ID and placement. Any floating worker signature or operation
 requires at least version 6, including an identity worker with an empty body.
 Floating regions and `reduce.add … on all` require at least version 7.
 [Control events](control.md#inspection-and-replay) and imported SSA workers
-require version 8. For a
-replicated sum, the trace records the ordinary root, a `broadcast` on
-every rank and one `published` value per local PID. Replay checks every
-copy against the observed root, along with the rank and scalar type.
+require at least version 8. Replication records a `broadcast` on every
+rank and one `published` value per local PID. For a reduction the root
+is PID zero. For `window.sum … on all` the root is the borrowing PID,
+and the result is recorded in the Window stream. Combined replay checks
+the concrete read and every published copy. Dynamic read offsets,
+replicated window sums, extended bulk arguments, square roots and
+imported floating graphs require version 9.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -132,10 +135,11 @@ destination PID. A peer is a physical rank.
 | `completed` | issue step, request count | All requests for a nonempty remote group completed |
 | `received` | header, peer, tag, count, value, issue step | Actual status, `MPI_Get_count` and received word in request order |
 | `join` | expected, discard, local, total | Membership counts passed to and returned by `MPI_Allreduce` |
-| `published` | PID, value | Actual local field after a wait (including print-and-discard), pointwise operation or shard sum (including empty shards) |
+| `published` | PID, value | Actual local field after a wait (including print-and-discard), pointwise operation, broadcast or shard sum (including empty shards) |
 | `term` | input, PID, value, running sum | One local contribution to `reduce.add i64` |
 | `reduce` | input, root, count, partial | Completed `MPI_Reduce` with the local unsigned partial |
-| `root` | PID, value | Published result on the owner of logical PID zero |
+| `root` | PID, value | Published reduction result on the owner of logical PID zero |
+| `broadcast` | input, root rank, type, value | Result copied from the owner of PID zero or of the window borrower |
 | `memory` | opcode | Position of a memory callback relative to joins and reductions |
 
 The [adapter](../native/Runtime.cpp) reads receive buffers only after

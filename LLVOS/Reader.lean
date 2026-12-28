@@ -73,10 +73,11 @@ private def tools : IO Tools := do
     catch _ => pure ()
   throw <| IO.userError "LLVM 23.1.7 tools missing. Set LLVM_CONFIG to the matching llvm-config"
 
-private def invoke (exe : FilePath) (args : Array String) : IO IO.Process.Output := do
+private def invoke (exe : FilePath) (args : Array String) (cwd : Option FilePath := none) :
+    IO IO.Process.Output := do
   unless ← exe.pathExists do
     throw <| IO.userError s!"missing LLVM tool {exe}. Check LLVM_CONFIG"
-  IO.Process.output { cmd := exe.toString, args }
+  IO.Process.output { cmd := exe.toString, args, cwd }
 
 /-- The assembler verifies SSA, metadata, types and all LLVM instructions.
     Use a private file so '-' and leading dashes in user paths are literal. -/
@@ -104,9 +105,10 @@ def disassemble (bytes : ByteArray) : IO (Except Diagnostic ByteArray) := do
     let bc := dir / "input.bc"
     let ir := dir / "output.ll"
     IO.FS.writeBinFile bc bytes
-    let r ← invoke (t.bin / "llvm-dis") #[bc.toString, "-o", ir.toString]
+    -- llvm-dis copies its input name into the ModuleID comment.
+    let r ← invoke (t.bin / "llvm-dis") #["input.bc", "-o", "output.ll"] (some dir)
     if r.exitCode != 0 then
-      return .error <| diagnostic .syntaxError (r.stderr.replace bc.toString "<input>").trimAscii.toString
+      return .error <| diagnostic .syntaxError (r.stderr.replace "input.bc" "<input>").trimAscii.toString
     return .ok (← IO.FS.readBinFile ir)
 
 /-- Parse mixed modules with the same verifier. Only the canonicalized

@@ -34,6 +34,10 @@ private def resultType (regs : Array ScalarType) (step : Calculation) : Except S
     operand regs .i64 rhs
     step.checkShift
     return .i64
+  | .sqrt ty arg =>
+    floating ty
+    operand regs ty arg
+    return ty
   | .olt ty lhs rhs =>
     floating ty
     operand regs ty lhs
@@ -53,12 +57,11 @@ private def resultType (regs : Array ScalarType) (step : Calculation) : Except S
     and can only refer to the already checked part of the worker. -/
 def workerTypes (w : Worker) : Except String Unit := do
   if let some graph := w.graph? then
-    unless !w.center && w.body.isEmpty && w.result == .reg 0 && w.input == .i64 && w.output == .i64 do
+    unless w.extra.isEmpty && w.body.isEmpty && w.result == .reg 0 do
       throw "ambiguous worker graph or invalid signature"
-    discard <| SSA.validate graph
+    discard <| SSA.validate graph false w.input w.output
     return
-  if w.center then requireType w.input w.output
-  let mut regs := if w.center then #[w.input, w.input] else #[w.input]
+  let mut regs := w.params
   for step in w.body do
     let ty ← resultType regs step
     regs := regs.push ty
@@ -90,7 +93,7 @@ private def memoryTypes (p : Program) (types : Array ScalarType) (op : MemoryOp)
     appendType types v.region v.ty
   | .launch id v k arg =>
     let w ← workerAt p k
-    if w.center then throw "two-argument worker requires a stencil"
+    unless w.extra.isEmpty do throw "multi-argument worker requires a stencil"
     requireType (← site types v.region) v.ty
     requireType v.ty w.output
     unless arg.isNone && w.input == .i64 do requireType v.ty w.input
@@ -99,12 +102,27 @@ private def memoryTypes (p : Program) (types : Array ScalarType) (op : MemoryOp)
   | .startRead id v =>
     requireType (← site types v.region) v.ty
     appendType types id v.ty
-  | .stencil id v src k =>
-    let w ← workerAt p k
+  | .stencil id v src s =>
+    let w ← workerAt p s.worker
     requireType (← site types v.region) v.ty
-    requireType v.ty (← site types src)
-    requireType v.ty w.input
     requireType v.ty w.output
+    let args := s.inputs w
+    unless args.size == w.params.size do throw "wrong number of stencil arguments"
+    let mut read := (args.any Element.halo).toNat
+    for arg in args, ty in w.params do
+      match arg with
+      | .neighbors | .left | .right =>
+        requireType ty (← site types src)
+        requireType v.ty ty
+      | .element =>
+        read := read + 1
+        requireType ty (← site types (id - read))
+      | .output => requireType v.ty ty
+      | .index => pure ()
+      | .literal value => literal ty value
+      | .uniform value =>
+        requireType .i64 ty
+        unless s.uniform? == some value do throw "inconsistent uniform argument"
     appendType types id v.ty
   | .borrow id w =>
     requireType (← site types w.view.region) w.view.ty
@@ -131,7 +149,7 @@ private def siteStep (p : Program) (types : Array ScalarType) (op : Op) :
   match op with
   | .spawn ticket k arg _ =>
     let w ← workerAt p k
-    if w.center then throw "two-argument worker requires a stencil"
+    unless w.extra.isEmpty do throw "multi-argument worker requires a stencil"
     argType types w.input arg
     appendType types ticket w.output
   | .broadcast ticket src | .exchange ticket src _ => appendType types ticket (← site types src)

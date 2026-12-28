@@ -2,6 +2,7 @@ module
 
 public import LLVOS.Checked
 public import LLVOS.Butterfly
+import Std.Data.HashMap.Basic
 
 public section
 
@@ -381,7 +382,26 @@ theorem Plan.accepted_partition (p : Plan S n) (family : Fin n → Projection)
   rw [funext ((p.accepts_iff family).mp ok)]
   exact p.partition
 
-private def bindStep (root : S.Node) (exchange : Option (Direction → Port S)) :
+/-- Index the borrower of each window result once, including results
+    that cross a block boundary. Ordinary reductions always use PID 0. -/
+private def roots {α : Type} (ops : List Op) (node : Nat → α) : Nat → α := Id.run do
+  let mut users : Std.HashMap Nat Nat := {}
+  for op in ops do
+    match op with
+    | .memory (.borrow id w) =>
+      if let .one pid := w.user then users := users.insert id pid
+    | .memory (.sum id dest) => users := users.insert dest (users[id]?.getD 0)
+    | _ => pure ()
+  return fun site => node (users[site]?.getD 0)
+
+private def linearRoot (ops : List Op) (m : Nat) (hm : 0 < m) : Nat → Fin m :=
+  roots ops fun pid => ⟨pid % m, Nat.mod_lt _ hm⟩
+
+private def gridRoot (ops : List Op) (rows cols : Nat) (h : 0 < rows ∧ 0 < cols) :
+    Nat → Fin rows × Fin cols :=
+  roots ops fun pid => (⟨pid / cols % rows, Nat.mod_lt _ h.1⟩, ⟨pid % cols, Nat.mod_lt _ h.2⟩)
+
+private def bindStep (root : Nat → S.Node) (exchange : Option (Direction → Port S)) :
     Op → Except String (GlobalStep S)
   | .spawn id worker arg target => .ok (.spawn id worker arg target)
   | .exchange id src dir => do
@@ -391,8 +411,8 @@ private def bindStep (root : S.Node) (exchange : Option (Direction → Port S)) 
   | .fieldAdd id a b => .ok (.fieldAdd id a b)
   | .fpField id a b ty op => .ok (.fpField id a b ty op)
   | .fpReduce id src ty => .ok (.fpReduce id src ty)
-  | .reduce id src => .ok (.world (.sum id src root))
-  | .broadcast id src => .ok (.world (.broadcast id src root))
+  | .reduce id src => .ok (.world (.sum id src (root id)))
+  | .broadcast id src => .ok (.world (.broadcast id src (root src)))
   | .print id => .ok (.print id)
   | .release id => .ok (.release id)
   | .memory op => .ok (.memory op)
@@ -423,18 +443,18 @@ def resolve (types : Array ScalarType) (ops : List Op) (n : Nat) (hn : 0 < n)
     (rank : Nat → Fin n) (policy : Launch) :
     (layout : Layout) → Except String (Plan (system n layout) n)
   | .flat => do
-    let steps ← ops.mapM (bindStep (S := .flat n) (⟨0, hn⟩ : Fin n) none)
+    let steps ← ops.mapM (bindStep (S := .flat n) (linearRoot ops n hn) none)
     return ⟨(Direct.flat n).configure rank policy, steps, types, n, rank⟩
   | .ring count => do
     let m := (Layout.ring count).size n
     if hm : 0 < m then
       let flow := fun dir : Direction => (ringExchange m dir.side).port
-      let steps ← ops.mapM (bindStep (S := .ring m) (⟨0, hm⟩ : Fin m) (some flow))
+      let steps ← ops.mapM (bindStep (S := .ring m) (linearRoot ops m hm) (some flow))
       return ⟨(Direct.ring m n hn).configure rank policy, steps, types, m, rank⟩
     else throw "empty ring"
   | .grid rows cols pr pc => do
     if valid : 0 < rows ∧ 0 < cols then
-      let root : Fin rows × Fin cols := (⟨0, valid.1⟩, ⟨0, valid.2⟩)
+      let root := gridRoot ops rows cols valid
       let flow := gridPort rows cols pr pc
       let steps ← ops.mapM (bindStep (S := grid rows cols pr pc) root (some flow))
       return ⟨.byPid (grid rows cols pr pc) gridPid gridPid_injective rank policy.windows, steps, types, rows * cols, rank⟩
@@ -475,13 +495,13 @@ private def selected (flow : Option (Direction → Port S)) : GlobalStep S → P
   | .exchange _ _ dir e => flow.map (· dir) = some e
   | _ => True
 
-private theorem erase_one (root : S.Node) (flow : Option (Direction → Port S))
+private theorem erase_one (root : Nat → S.Node) (flow : Option (Direction → Port S))
     {op : Op} {step : GlobalStep S}
     (h : bindStep root flow op = .ok step) : step.erase = op ∧ selected flow step := by
   cases op <;> cases flow <;> simp [bindStep, pure, Except.pure, throw, throwThe] at h <;>
     subst step <;> exact ⟨rfl, by first | exact True.intro | rfl⟩
 
-private theorem erase_many (root : S.Node) (flow : Option (Direction → Port S))
+private theorem erase_many (root : Nat → S.Node) (flow : Option (Direction → Port S))
     (ops : List Op) {steps : List (GlobalStep S)}
     (h : ops.mapM (bindStep root flow) = .ok steps) :
     steps.map Step.erase = ops ∧ ∀ x ∈ steps, selected flow x := by
@@ -517,7 +537,7 @@ private theorem erase_resolve (types : Array ScalarType) (ops : List Op) (hn : 0
   cases layout with
   | flat =>
     unfold resolve at ok
-    cases hs : ops.mapM (bindStep (S := .flat n) (⟨0, hn⟩ : Fin n) none) with
+    cases hs : ops.mapM (bindStep (S := .flat n) (linearRoot ops n hn) none) with
     | error => rw [hs] at ok; contradiction
     | ok steps =>
       rw [hs] at ok
@@ -531,7 +551,7 @@ private theorem erase_resolve (types : Array ScalarType) (ops : List Op) (hn : 0
     · rename_i hm
       let m := (Layout.ring count).size n
       let flow := fun dir : Direction => (ringExchange m dir.side).port
-      cases hs : ops.mapM (bindStep (S := .ring m) (⟨0, hm⟩ : Fin m) (some flow)) with
+      cases hs : ops.mapM (bindStep (S := .ring m) (linearRoot ops m hm) (some flow)) with
       | error => rw [hs] at ok; contradiction
       | ok steps =>
         rw [hs] at ok
@@ -544,7 +564,7 @@ private theorem erase_resolve (types : Array ScalarType) (ops : List Op) (hn : 0
     dsimp only at ok
     split at ok
     · rename_i valid
-      let root : Fin rows × Fin cols := (⟨0, valid.1⟩, ⟨0, valid.2⟩)
+      let root := gridRoot ops rows cols valid
       let flow := gridPort rows cols pr pc
       cases hs : ops.mapM (bindStep (S := FinSystem.grid rows cols pr pc) root (some flow)) with
       | error => rw [hs] at ok; contradiction

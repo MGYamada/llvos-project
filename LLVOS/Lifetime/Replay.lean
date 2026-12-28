@@ -115,8 +115,10 @@ private def memory (d : Protocol.Direct S n) (s : Window.Schedule d ops)
   | .startRead id v => out := out.push ⟨"stencil-read", i, id, #[v.region]⟩
   | .finishRead id region => out := out.push ⟨"stencil-return", i, id, #[region]⟩
   | .stencil id v .. =>
-    let mut deps := #[v.region, id-1]
-    if i ≥ 2 && (ops[i-2]? matches some (.memory (.startRead ..))) then deps := deps.push (id-2)
+    let mut deps := #[v.region]
+    for j in [1:i+1] do
+      let some (.memory (.startRead read _)) := ops[i-j]? | break
+      deps := deps.push read
     out := out.push ⟨"task", i, id, deps⟩
   | .launch id v .. => out := out.push ⟨"task", i, id, #[v.region]⟩
   | .awaitTask id =>

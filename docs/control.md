@@ -8,7 +8,7 @@ point determines how a module runs.
 | Ordinary LLVM text, including a library | LLVM 23.1.7 assembler and verifier | Link the module's own `@main` for the host |
 | LLO with `define llo @boot()` | Lean process, ownership and protocol checks | Lean reference or a distributed MPI executable |
 | Both LLVM definitions and an LLO entry | LLVM checks the ordinary portion. Lean also checks imported workers and `@boot`. | The distributed entry runs, even with a function named `@main` |
-| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical ABI 8 image and derives the shared-memory requirements. | Reference execution, MPI with `llvos-lli` or a linked launcher |
+| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical ABI 8 or 9 image and derives the shared-memory requirements. | Reference execution, MPI with `llvos-lli` or a linked launcher |
 
 For the native build, the same input selection applies to `--check`,
 `--run-ref`, rank IR inspection, replay and executable generation. A
@@ -87,7 +87,8 @@ LLVM module. The [importer](../LLVOS/SSA/Inline.lean) reads canonical
 `llvm-dis` output for the functions called by `spawn` or `launch`.
 Unrelated functions remain subject to the ordinary LLVM verifier.
 
-* Imported functions take one `i64` and return one `i64`. Direct calls
+* Imported functions take one argument and return one value. Each can
+  be `i64`, `float` (LLO `f32`) or `double` (LLO `f64`). Direct calls
   to compatible definitions in the same module can be inlined. Formal
   parameters and local names are fresh for each call. Quoted LLVM
   parameters, registers and labels may contain spaces and punctuation.
@@ -101,6 +102,16 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
   `select`, `trunc`, `zext` and `sext`. A shift amount must be less
   than the operand width. LLVM `icmp` produces `i1`. Existing LLO
   `eq` and `ult` still produce `i64` values 0 and 1.
+* Floating computations include `fadd`, `fsub`, `fmul`, `fdiv`, `uitofp`
+  from `i64`, `fpext`, `fptrunc` and the scalar intrinsics
+  `llvm.sqrt.f32` and `llvm.sqrt.f64`. LLVM `fcmp` yields an `i1`
+  for branches and `select`. A floating `phi`, selection or direct
+  argument copy preserves the chosen bits. At a worker return, only
+  a NaN produced by arithmetic or conversion is canonicalized. The
+  [sixteenth-root example](../examples/sqrt-loop.llo) calls a helper on
+  each of four loop iterations, in both a spawn and a bulk launch.
+  Fast-math flags, bit reinterpretation and external math calls are
+  rejected. Loop termination remains the programmer's responsibility.
 * Workers have a closed set of replayable operations. The importer
   rejects recursion, indirect or unresolved calls, memory effects,
   unmodeled attributes, arithmetic flags such as `nsw`, poison and
@@ -149,7 +160,8 @@ The graph can compute with the worker integer operations. Its initial
 rank executing that instance. A bulk `launch` can use `%index`.
 An ordinary computed `i64` supplied to either operation must be uniform.
 
-* `%s = reduce.add i64 %v on all` produces a replicated field and an
+* `%s = reduce.add i64 %v on all` and `%s = window.sum i64 %w on all`
+  each produce a replicated field and an
   ordinary scalar register with the same bits, even on ranks with no
   PIDs. `release %s` ends ownership of the field. The register remains
   usable in comparisons, arithmetic and uniform worker arguments.
@@ -336,7 +348,7 @@ checks the observed route, data protocol, windows and lifetimes against
 that path. Use `--check-lifetime-trace FILE SIZE DIRECTORY --rejected`
 for a failed preparation vote.
 
-The numeric image and native adapter use ABI 8. The trace envelope remains
+The numeric image and native adapter use ABI 9. The trace envelope remains
 version 1. After checking the graph and rank protocol, the compiler
 [lowers a single return block](../LLVOS/Control/Lower.lean) to the
 straight-line image when all actions have a direct representation.
@@ -351,9 +363,15 @@ the image format. Every rank and stream must still match the complete
 image rebuilt from source with the same launch policy, including all
 expected control events for graph captures.
 
-Relink distributed programs for this ABI. Earlier image
-versions are accepted only for offline replay of the instructions they
-could encode. The [ABI 7 capture](../tests/fixtures/abi7/),
+A [dynamic read](../examples/window-blocks.llo) keeps the graph. At each
+visit, `flow-window` records the site, visit number, relative offset,
+absolute first element and count. Replay computes these from the scalar
+path and checks transfers against the concrete fragments. A bounds failure
+happens after admission and cannot be replayed as a rejected launch.
+
+Relink distributed programs for this ABI. The reader rechecks ABI 8
+bitcode before execution. Versions before 8 are accepted only for offline
+replay of the instructions they could encode. The [ABI 7 capture](../tests/fixtures/abi7/),
 [v0.1.1 floating example](../tests/fixtures/v0.1.1/) and
 [v0.1.0 integer example](../tests/fixtures/v0.1.0/) exercise that boundary.
 See [diagnostics](diagnostics.md#llvm-and-control-flow) for failure stages.

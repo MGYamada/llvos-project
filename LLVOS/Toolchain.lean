@@ -15,7 +15,7 @@ def Input.ofImage (image : String) : Except String Input := do
     if p.code.launch?.isSome then throw "launch options in stored control image"
     return .control p
   let p ← CheckedProgram.decode image
-  unless p.encode == image do throw "noncanonical LLVOS image"
+  unless p.encode == image || p.imageV8 == image do throw "noncanonical LLVOS image"
   if p.program.launch?.isSome then throw "launch options in stored program image"
   return .llo p
 
@@ -57,8 +57,13 @@ def read (bytes : ByteArray) (keepGraph := false) (linking := false) :
   let text := if binary then none else String.fromUTF8? bytes
   if let some src := text.filter Reader.markers then
     return (← parseDistributed src keepGraph).map (·, false)
-  if binary || text.any (fun s =>
-      s.contains "__DATA,__llvos" || (s.contains "__llvos_program" && s.contains "LLVOS|")) then
+  -- LLVM comments may contain arbitrary bytes. Only the ASCII marker
+  -- search may use replacement characters. Pass the original bytes on.
+  let hasMarker := fun (s : String) =>
+    s.contains "__DATA,__llvos" || (s.contains "__llvos_program" && s.contains "LLVOS|")
+  if binary || hasMarker (match text with
+      | some s => s
+      | none => String.fromUTF8Lossy bytes) then
     match ← unpack bytes with
     | .error e => return .error (diagnostic .syntaxError e).single
     | .ok s =>

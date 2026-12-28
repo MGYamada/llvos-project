@@ -18,9 +18,9 @@ private def Operand.read (env : Array UInt64) : Operand → Except String UInt64
   | .lit v => .ok v
   | .reg i => expect env[i]? s!"unknown worker register {i}"
 
-def Worker.eval (worker : Worker) (x : UInt64) (center : UInt64 := 0) : Except String UInt64 := do
-  if let some graph := worker.graph? then return ← SSA.run graph x
-  let mut env := if worker.center then #[x, center] else #[x]
+def Worker.evalArgs (worker : Worker) (args : Array UInt64) : Except String UInt64 := do
+  if let some graph := worker.graph? then return ← SSA.run graph args[0]!
+  let mut env := args
   for step in worker.body do
     let result ← match step with
       | .binary op x y => do pure (op.eval (← x.read env) (← y.read env))
@@ -30,10 +30,14 @@ def Worker.eval (worker : Worker) (x : UInt64) (center : UInt64 := 0) : Except S
         let less := if ty == .f32 then decide (Float32.ofBits a.toUInt32 < Float32.ofBits b.toUInt32)
                     else decide (Float.ofBits a < Float.ofBits b)
         pure (if less then 1 else 0)
+      | .sqrt ty x => do pure (sqrtWord ty (← x.read env))
       | .fp op ty x y => do pure (op.eval ty (← x.read env) (← y.read env))
       | .cast src dst x => do pure (castWord src dst (← x.read env))
     env := env.push result
   worker.result.read env
+
+def Worker.eval (worker : Worker) (x : UInt64) : Except String UInt64 :=
+  worker.evalArgs #[x]
 
 structure Output where
   rank : Nat
@@ -118,17 +122,35 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
     return (← h.update v fun i _ =>
       let index := if w.input.isFloat then castWord .i64 w.input i.toUInt64 else i.toUInt64
       w.eval (value.getD index), env)
-  | .stencil ticket v source k =>
-    let some w := p.workers[k]? | throw s!"unknown worker {k}"
-    let xs ← h.region source
-    let center ← if w.center then do
-        let some id := h.reads.lookup (ticket-2) | throw "missing stencil center"
-        h.region id
-      else pure #[]
-    let result ← h.update v fun i _ => do
-      let left := if i == 0 then 0 else xs[i-1]!
+  | .stencil ticket v source s =>
+    let some w := p.workers[s.worker]? | throw s!"unknown worker {s.worker}"
+    let args := s.inputs w
+    let params := w.params
+    let halo := args.any Element.halo
+    let xs ← if halo then h.region source else pure #[]
+    let mut localInputs := #[]
+    for j in [:args.count .element] do
+      let some id := h.reads.lookup (ticket-1-halo.toNat-j) | throw "missing bulk input"
+      localInputs := localInputs.push (← h.region id)
+    let result ← h.update v fun i old => do
+      let left := if i == 0 then 0 else xs[i-1]?.getD 0
       let right := xs[i+1]?.getD 0
-      w.eval (if v.ty.isFloat then FPOp.add.eval v.ty left right else left + right) (center[i]?.getD 0)
+      let mut values := #[]
+      let mut j := 0
+      for a in args, t in params do
+        let x ← match a with
+          | .neighbors => pure (if t.isFloat then FPOp.add.eval t left right else left + right)
+          | .left => pure left
+          | .right => pure right
+          | .output => pure old
+          | .index => pure (if t.isFloat then castWord .i64 t i.toUInt64 else i.toUInt64)
+          | .literal x | .uniform x => pure x
+          | .element => do
+            let x := localInputs[j]![i]!
+            j := j+1
+            pure x
+        values := values.push x
+      w.evalArgs values
     return (result, env)
   | .startRead id v => return ({ h with reads := (id, v.region) :: h.reads }, env)
   | .finishRead id _ => return ({ h with reads := h.reads.eraseP (·.1 == id) }, env)
@@ -292,7 +314,8 @@ private def compute (p : Program) {n : Nat} (rank : Nat → Fin n) (capture : Ca
     env := (site, ⟨.all, values, ty⟩) :: env
   | .broadcast site src =>
     let f ← lookup env src
-    let values := Array.replicate m f.values[0]!
+    let .one user := f.target | throw "broadcast needs one source"
+    let values := Array.replicate m f.values[user]!
     if capture == .protocol then fields := fields.insert site values
     env := (site, ⟨.all, values, f.ty⟩) :: env
   | .fpReduce site src ty =>
@@ -315,7 +338,9 @@ private def compute (p : Program) {n : Nat} (rank : Nat → Fin n) (capture : Ca
     heap := h
     env := e
     if capture == .protocol then
-      if let .shardSum _ dest := action then fields := fields.insert dest (← lookup env dest).values
+      match action with
+      | .shardSum _ dest | .sum _ dest => fields := fields.insert dest (← lookup env dest).values
+      | _ => pure ()
     if capture == .window then
       match action with
       | .shardFill v _ | .shardSum v _ =>

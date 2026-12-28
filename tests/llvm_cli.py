@@ -82,6 +82,24 @@ def main(tools, stock):
             compare("opt", *flags, "host.bc", "-o", "-")
             compare("opt", *flags, "-", "-o", "-", data=host)
             compare("opt", *flags, "-o", "-", data=host)
+        for flags in (["-pass-remarks-output", "remarks.yaml"], ["-pass-remarks-filter", ".*"],
+                      ["-mattr", "+neon"], ["-mattr", "-neon"], ["-pass-remarks-filter", "-o"],
+                      ["-pass-remarks-filter", "-S"], ["-pass-remarks-filter", "--version"]):
+            compare("opt", "-O2", *flags, "host.bc", "-o", "-")
+            compare("opt", "-O2", *flags, "-o", "-", data=host)
+        for alias in ("/dev/stdin", "/dev/fd/0"):
+            for args, source in [(["llvm-as", alias, "-o", "-"], src),
+                                 (["opt", "-O2", alias, "-o", "-"], root / "host.bc"),
+                                 (["lli", alias], root / "host.bc")]:
+                for directory in (stock, compat, tools):
+                    cmd = names[args[0]] if directory == tools else args[0]
+                    with source.open("rb") as stream:
+                        p = subprocess.run([directory / cmd, *args[1:]], cwd=root, stdin=stream,
+                                           capture_output=True, timeout=20)
+                    actual = (p.returncode, p.stdout, p.stderr)
+                    if directory == stock:
+                        expected = actual
+                    check(actual == expected, (args, directory, actual, expected))
         # Keep the writer open so reading even a byte would block the query.
         reader, writer = os.pipe()
         try:

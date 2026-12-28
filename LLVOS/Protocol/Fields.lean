@@ -223,14 +223,24 @@ def fpReduced (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
   located actual "root" dest = root.toList.map (fun x => (plan.transport.rank x, 0, result)) ∧
   inputs.lookup dest 0 = some result ∧ ty.valid result
 
-/-- The only root publication and every destination bit pattern must agree,
-    including when the owner of logical PID zero is not physical rank zero. -/
+/-- Reductions publish a root record on PID zero. A window result is
+    recorded in the Window stream at the borrower instead. In both cases
+    every destination must agree with the source in the reference run. -/
 def replicated (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
     (dest src : Nat) (root : S.Node) : Prop :=
-  let bits := valueAt inputs src 0
-  plan.transport.index root = 0 ∧ plan.ty dest = plan.ty src ∧
-  inputs.lookup src 0 = some bits ∧
-  located actual "root" src = [(plan.transport.rank root, 0, bits)] ∧
+  let pid := plan.transport.index root
+  let bits := valueAt inputs src pid
+  let window := plan.steps.findSome? fun step => match step with
+    | .memory (.sum handle id) => if id == src then some handle else none
+    | _ => none
+  let correctRoot := match window with
+    | none => pid == 0
+    | some handle => plan.steps.any fun step => match step with
+      | .memory (.borrow id w) => id == handle && w.user == .one pid
+      | _ => false
+  correctRoot = true ∧ plan.ty dest = plan.ty src ∧
+  inputs.lookup src pid = some bits ∧
+  located actual "root" src = (if window.isSome then [] else [(plan.transport.rank root, 0, bits)]) ∧
   ∀ r ∈ List.finRange n,
     entries (actual r) "published" dest = (fiber plan r).map (·, bits) ∧
     ∀ pid ∈ fiber plan r, inputs.lookup dest pid = some bits

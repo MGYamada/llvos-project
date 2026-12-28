@@ -77,6 +77,8 @@ private def expression (regs choices : Names) (rhs : List String) : Except Diagn
 
 private def operation (l : Line) (regs : Names) : Step :=
   match l.words with
+  | _ :: "=" :: "borrow.window" :: "read" :: _ :: "from" :: start :: "count" :: _ :: _ =>
+    .resource l (regs[start]?.map SSA.Value.reg)
   | [dst, "=", mode, fn, "(", "i64", arg, ")", kind, place] =>
     if let some reg := regs[arg]? then
       -- Built-in spawn arguments such as %rank retain their per-PID semantics.
@@ -132,16 +134,24 @@ private def body (b : SSA.Text.Block) (regs labels choices buffers : Names) (pre
         let (e, step) ← l.check <| expression regs choices rhs
         code := code.push (← SSA.Text.lookup regs dst, e)
         steps := steps.push (l.number, step)
+      else if let some bulk := Parser.bulk? l.words then
+        let uniform := (bulk.args.toList.filterMap fun a =>
+          if a.kind == .element && regs.contains a.value then some a.value else none).eraseDups
+        if uniform.length > 1 then
+          throw <| SSA.Text.syntaxAt l "a bulk launch accepts one uniform i64 register"
+        let arg := uniform.head?.bind fun x => regs[x]?.map SSA.Value.reg
+        let words := l.words.map fun s => if uniform.contains s then "uniform register" else s
+        let some b := Parser.bulk? words | throw <| SSA.Text.syntaxAt l "invalid bulk launch"
+        for input in b.inputs l.number do
+          steps := steps.push (l.number, .resource input)
+        steps := steps.push (l.number, .resource {l with words} arg)
       else steps := steps.push (l.number, operation l regs)
     | _ => steps := steps.push (l.number, .resource l)
   let term ← b.term.check (SSA.Text.terminator regs labels b.term.words)
   return (⟨phis, code, term⟩, steps, transfers)
 
 def parse (s : Mixed.Source) : Except Diagnostic Syntax := do
-  -- The straight-line parser marks the first textual wait. In a graph
-  -- the incoming loan environment determines each dynamic return.
-  let lines := s.source.boot.filter (·.words.head? != some "stencil return")
-  let bs ← SSA.Text.blocks lines
+  let bs ← SSA.Text.blocks s.source.boot
   let labels ← SSA.Text.labels bs
   for b in bs do
     if ["%rank", "%size", "%nodes", "%pid", "%index"].contains b.name then
@@ -177,7 +187,8 @@ def parse (s : Mixed.Source) : Except Diagnostic Syntax := do
           buffers := buffers.insert dst buffers.size
         if scalar && (l.words.head? != some "broadcast root" || integerReduction) then
           regs ← l.check (SSA.Text.defineName regs labels dst)
-      integerReduction := l.words[2]? == some "reduce.add" && l.words[3]? == some "i64"
+      integerReduction := l.words[2]?.any (["reduce.add", "window.sum"].contains ·) &&
+        l.words[3]? == some "i64"
   let explain := fun d : Diagnostic => Id.run do
     if d.code matches .invalidReference then
       if let some name := d.names.head? then

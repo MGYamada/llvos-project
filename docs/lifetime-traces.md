@@ -9,11 +9,11 @@ still alive when the initializing thread entered `MPI_Finalize`.
 ## Capture a successful job
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and **relink the program** for JIT callback ABI 8. Replay accepts complete
-integer captures from versions 7, 6 and 5, the version 4 subset, and the version 3
+and **relink the program** for JIT callback ABI 9. Replay accepts complete
+integer captures from versions 8, 7, 6 and 5, the version 4 subset, and the version 3
 subset for Flat and ring jobs. Floating fields require at least version 6.
 Floating regions and `reduce.add … on all` require at least version 7.
-[Control graphs](control.md#inspection-and-replay) require version 8.
+[Control graphs](control.md#inspection-and-replay) require at least version 8.
 Use the combined check to correlate private allocations, branch choices and
 receipts with the distributed lifetimes. The
 image version determines the [Window schedule](window-traces.md) and its
@@ -158,9 +158,9 @@ the actual communicator and the position of this call for both arena kinds.
 4. The [ledger](../LLVOS/Lifetime/Ledger.lean) prevents duplicate live keys,
    use without acquisition and release with live dependents. Each request
    depends on its reader, which depends on the source field and group.
-   A stencil task depends on its output arena and one or two input read
+   A stencil task depends on its output arena and all its input read
    tickets. Each `stencil-read` retains its input arena through `task-done`,
-   even if both reads use the same arena. The matching `stencil-return`
+   even if several reads use the same arena. The matching `stencil-return`
    events release the reads in reverse order at the same source wait.
    The synchronous halo exchange finishes before `task` and leaves no
    pending requests. Its per-boundary messages appear in `LLVOS_TRACE`.

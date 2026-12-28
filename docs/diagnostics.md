@@ -93,7 +93,8 @@ straight-line language. Use [`LLVOS.parseInput`](../LLVOS/Input.lean) or
   A choice outside the world points to its declaration. Numeric block
   and join IDs correspond to `--emit-protocol FILE SIZE RANK` for a
   valid placement. Executable images omit source locations. To locate
-  a preparation error, run `llvos --run-ref FILE SIZE` with the same
+  a preparation error, run `llvos --run-ref FILE.llo SIZE` on the original
+  source file with the same
   `LLVOS_PLACEMENT`. A rank with no logical PID may still need a
   receipt to enter a World operation. See [decision.llo](../examples/decision.llo).
 * An instruction-limit diagnostic describes incomplete reference execution.

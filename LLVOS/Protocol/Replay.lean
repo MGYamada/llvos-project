@@ -159,7 +159,8 @@ def expected (plan : Plan S n) (inputs : Inputs) (r : Fin n) : Except String Tra
     | .fpReduce dest src ty =>
       out ← pairwise inputs projection pids r.val i dest src ty out
     | .world (.broadcast dest src root) =>
-      let bits ← value inputs src 0
+      -- Every logical PID gets the same bits, irrespective of the borrower.
+      let bits ← value inputs dest 0
       out := out.push ⟨"broadcast", i, dest, #[src, root, (projection.ty src).code, bits]⟩
       for pid in pids do
         out := out.push ⟨"published", i, dest, #[pid, bits]⟩

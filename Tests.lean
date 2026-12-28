@@ -340,9 +340,9 @@ private def testCheckedProgram : IO Unit := do
   let start := Op.spawn 0 0 .pid .all
   let finish := Op.wait 0 .all (some 0)
   checkBad unchecked "live field"
-  checkBad ⟨.flat, #[⟨#[], .reg 1, .i64, .i64, none, false⟩], #[], none⟩ "worker register"
+  checkBad ⟨.flat, #[⟨#[], .reg 1, .i64, .i64, none, #[]⟩], #[], none⟩ "worker register"
   for count in [Operand.reg 0, .lit 64, .lit 18446744073709551615] do
-    let worker : Worker := ⟨#[.binary .lshr (.reg 0) count], .reg 1, .i64, .i64, none, false⟩
+    let worker : Worker := ⟨#[.binary .lshr (.reg 0) count], .reg 1, .i64, .i64, none, #[]⟩
     checkBad ⟨.flat, #[worker], #[], none⟩ "0..63"
   let graphWorker := fun (graph : SSA.Graph) => {Worker.identity with graph? := some graph}
   let invalidGraph := fun (graph : SSA.Graph) (reason : String) =>
@@ -351,19 +351,29 @@ private def testCheckedProgram : IO Unit := do
   invalidGraph #[⟨#[], #[], .ret none⟩] "return type"
   invalidGraph #[⟨#[], #[(1, .external 64)], .ret (some (.reg 1))⟩] "external operation"
   invalidGraph #[⟨#[], #[(1, .cast .trunc 64 8 (.reg 0))], .ret (some (.reg 1))⟩] "type or dominance"
-  invalidGraph #[⟨#[], #[], .jump 1⟩, ⟨#[⟨1, 64, #[]⟩], #[], .ret (some (.reg 1))⟩] "phi inputs"
+  invalidGraph #[⟨#[], #[], .jump 1⟩, ⟨#[⟨1, .int 64, #[]⟩], #[], .ret (some (.reg 1))⟩] "phi inputs"
+  invalidGraph #[⟨#[], #[(1, .sqrt .f64 (.reg 0))], .ret (some (.reg 1))⟩] "type or dominance"
+  invalidGraph #[⟨#[], #[(1, .fpCast .i64 .f64 (.reg 0)), (2, .binary .add 64 (.reg 1) (.lit 1))],
+    .ret (some (.reg 2))⟩] "type or dominance"
+  invalidGraph #[⟨#[], #[(1, .fpSelect .f32 (.lit 1) (.lit 0) (.lit 0x100000000))],
+    .ret (some (.reg 0))⟩] "type or dominance"
+  let typed := graphWorker #[⟨#[], #[(1, .sqrt .f64 (.reg 0))], .ret (some (.reg 1))⟩]
+  let sqrtProgram : Program := ⟨.flat, #[{typed with input := .f64, output := .f64}], #[], none⟩
+  discard <| IO.ofExcept (CheckedProgram.decode (wireImage sqrtProgram))
+  rejects (CheckedProgram.decode (wireImage sqrtProgram 8)) "requires LLVOS image version 9"
   let returning := graphWorker #[⟨#[], #[], .ret (some (.reg 0))⟩]
   checkBad ⟨.flat, #[{ returning with body := Worker.square.body }], #[], none⟩ "ambiguous worker"
   -- Raw numeric images and the FFI must enforce the same types as source
   -- admission, even for unused workers and fields exchanged through tickets.
-  let single : Worker := ⟨#[], .reg 0, .f32, .f32, none, false⟩
+  let single : Worker := ⟨#[], .reg 0, .f32, .f32, none, #[]⟩
   let fp := fun (ops : Array Op) => Program.mk (.ring (.fixed 2)) #[single, .identity] ops none
   let badWorker := fun (step : Calculation) (reason : String) =>
-    checkBad ⟨.flat, #[⟨#[step], .reg 1, .f32, .f32, none, false⟩], #[], none⟩ reason
+    checkBad ⟨.flat, #[⟨#[step], .reg 1, .f32, .f32, none, #[]⟩], #[], none⟩ reason
   badWorker (.binary .add (.reg 0) (.lit 0)) "type mismatch"
   badWorker (.fp .mul .i64 (.lit 0) (.lit 1)) "type mismatch"
   badWorker (.fp .add .f64 (.reg 0) (.lit 0)) "type mismatch"
   badWorker (.fp .sub .f32 (.reg 0) (.lit 0x100000000)) "nonzero upper bits"
+  badWorker (.sqrt .i64 (.reg 0)) "type mismatch"
   badWorker (.cast .f32 .i64 (.reg 0)) "invalid cast"
   badWorker (.cast .f32 .f32 (.reg 0)) "invalid cast"
   badWorker (.cast .i64 .f32 (.reg 0)) "type mismatch"
@@ -405,7 +415,7 @@ private def testCheckedProgram : IO Unit := do
   let many := #[alloc, .memory (.borrow 1 add), .memory (.borrow 2 add)]
   let dst := { data with region := 1 }
   let inputs := #[alloc, .memory (.alloc dst), .memory (.startRead 2 data)]
-  let launched := inputs.push (.memory (.stencil 3 dst 0 0))
+  let launched := inputs.push (.memory (.stencil 3 dst 0 ⟨0, #[]⟩))
   let done := launched.push (.memory (.awaitTask 3))
   checkBad (fp #[alloc, .memory (.launch 1 data 0 none)]) "type mismatch"
   checkBad (fp launched) "type mismatch"
@@ -425,18 +435,28 @@ private def testCheckedProgram : IO Unit := do
   checkBad (fp (write ++ #[.memory (.borrow 2 { add with view := buffer, right := .accumulate 2 }),
     .memory (.add 2 .all (.field 0))])) "type mismatch"
   let paired := fun (ops : Array Op) =>
-    { (mk ops) with workers := #[{ Worker.identity with center := true, result := .reg 1 }] }
-  checkBad (paired #[start]) "two-argument worker"
+    { (mk ops) with workers := #[{ Worker.identity with extra := #[.i64], result := .reg 1 }] }
+  checkBad (paired #[start]) "multi-argument worker"
   checkBad (paired launched) "missing stencil center input"
-  let pairOps := inputs ++ #[Op.memory (.startRead 3 data), .memory (.stencil 4 dst 0 0)]
+  let pairOps := inputs ++ #[Op.memory (.startRead 3 data), .memory (.stencil 4 dst 0 ⟨0, #[]⟩)]
   checkBad (mk pairOps) "invalid stencil center input"
   checkBad (paired (pairOps.push (.memory (.free 0)))) "conflicting loan"
   let _ ← IO.ofExcept (paired (pairOps ++ #[.memory (.awaitTask 4), .memory (.finishRead 3 0),
     .memory (.finishRead 2 0), .memory (.free 0), .memory (.free 1)])).check
+  let inPlace := inputs.push (.memory (.stencil 3 dst 0 ⟨0, #[.neighbors, .output]⟩))
+  let resumed := inPlace ++ #[Op.memory (.awaitTask 3), .memory (.finishRead 2 0),
+    .memory (.free 0), .memory (.free 1)]
+  let _ ← IO.ofExcept (paired resumed).check
+  rejects (CheckedProgram.decode (wireImage (paired resumed) 8)) "requires LLVOS image version 9"
+  checkBad (paired (inPlace.push (.memory (.borrow 4 {read with view := dst})))) "conflicting loan"
+  checkBad (paired (inputs.push (.memory (.stencil 3 data 0 ⟨0, #[.left, .output]⟩)))) "conflicting loan"
+  checkBad (paired (inputs.push (.memory (.stencil 3 dst 0 ⟨0, #[.left, .element]⟩)))) "read count"
+  checkBad (paired (inputs.push (.memory (.stencil 3 dst 0 ⟨0, #[.output, .index]⟩)))) "read count"
+  checkBad (paired (inputs.push (.memory (.stencil 3 dst 0 ⟨0, #[.left, .right, .output]⟩)))) "arguments"
   checkBad (mk inputs) "missing stencil launch"
-  checkBad (mk (inputs.push (.memory (.stencil 4 dst 0 0)))) "wrong stencil ticket"
-  checkBad (mk (inputs.push (.memory (.stencil 3 dst 1 0)))) "invalid stencil"
-  checkBad (mk (inputs.push (.memory (.stencil 3 data 0 0)))) "conflicting loan"
+  checkBad (mk (inputs.push (.memory (.stencil 4 dst 0 ⟨0, #[]⟩)))) "wrong stencil ticket"
+  checkBad (mk (inputs.push (.memory (.stencil 3 dst 1 ⟨0, #[]⟩)))) "invalid stencil"
+  checkBad (mk (inputs.push (.memory (.stencil 3 data 0 ⟨0, #[]⟩)))) "conflicting loan"
   checkBad (mk (launched.push (.memory (.launch 4 data 0 none)))) "conflicting loan"
   checkBad (mk (launched.push (.memory (.borrow 4 { read with view := dst })))) "conflicting loan"
   checkBad (mk (launched.push (.memory (.finishRead 2 0)))) "must follow its task wait"
@@ -1252,7 +1272,7 @@ private def testControl : IO Unit := do
   discard <| IO.ofExcept (SSA.validate spin)
   rejects (SSA.run spin 0 3) "instruction limit"
   let swap : Array SSA.Phi :=
-    #[⟨0, 64, #[(1, .reg 1)]⟩, ⟨1, 64, #[(1, .reg 0)]⟩]
+    #[⟨0, .int 64, #[(1, .reg 1)]⟩, ⟨1, .int 64, #[(1, .reg 0)]⟩]
   ensure ((← IO.ofExcept (SSA.enter swap 1 #[12, 23])) == #[23, 12]) "parallel phi swap"
   IO.println "Control image, back-edge loans, linear receipts, simultaneous phi and fuel passed"
 

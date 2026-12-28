@@ -156,8 +156,9 @@ define i64 @seed(i64 %x) {
 }
 ```
 
-Workers accept one argument and return one result. Their declared types
-can differ. Each instruction binds a fresh register. On `i64` operands,
+Workers return one result. `spawn` takes a unary worker. A [bulk
+launch](#bulk-stencil) can also invoke an LLO worker with multiple
+parameters. Argument and result types can differ. Each instruction binds a fresh register. On `i64` operands,
 `add`, `sub`, `mul`, `and`, `or` and `xor` take two prior values or literals.
 `eq` and `ult` compare two such operands for equality and unsigned
 less-than, respectively. Both return i64 1 for true and 0 for false.
@@ -245,10 +246,16 @@ from floating point to integer.
 | `%d = fpext f32 %x to f64` | Widen to binary64. |
 | `%s = fptrunc f64 %x to f32` | Round to binary32. |
 | `%v = fadd f32 %p, 1.0` | Use `fadd`, `fsub`, `fmul` or `fdiv` for two operands of the same floating type. |
+| `%r = sqrt f64 %x` | Correctly rounded square root of an `f32` or `f64`. Negative zero stays negative zero. Negative nonzero inputs produce the canonical NaN. |
+| `%r = call f64 @helper(f64 %x)` | Inline a unary LLO helper with a floating input or output. Forward definitions are allowed. Recursion is rejected. |
+
+For branches, loops and `select`, write the function and its callees as
+[ordinary LLVM workers](control.md#llvm-workers) with `float` and `double`.
+The translation uses `llvm.sqrt.f32` or `llvm.sqrt.f64` for square roots.
 
 All arithmetic and conversions round at the declared precision. Signed
-zeros, signed infinities and gradual underflow are supported. An arithmetic
-or conversion result that is NaN becomes the canonical quiet NaN above.
+zeros, signed infinities and gradual underflow are supported. A worker
+canonicalizes a NaN from arithmetic or conversion once at its return.
 Copies, including identity workers and exchanges, preserve all bits of
 the input, even a signaling NaN. Workers and fields store one 64-bit word.
 An `f32` occupies its low 32 bits with the high 32 bits zero.
@@ -371,7 +378,7 @@ communicator-relative root.
 
 `alloc`, `alloc.shared`, `launch` and `neighbors` accept `i64`, `f32` and
 `f64`. Each element occupies one 64-bit slot, with the upper 32 bits zero
-for `f32`. A worker takes and returns the region type. For `%index`, the
+for `f32`. The worker returns the output region type. For `%index`, the
 worker may also take an `i64` index and return the region type. A floating
 index argument converts the unsigned absolute index directly to the
 declared precision, rounding once.
@@ -383,6 +390,11 @@ Pairs at strides 1, 2, 4 and so on start at the first element of the
 window. The borrower combines complete subtrees as the fragments arrive.
 The order, rounding, signed zeros and NaN rules match `reduce.add`,
 regardless of placement or PID count. A singleton keeps its original bits.
+Append `on all` to `window.sum` to copy that same bit pattern from the
+borrower's rank to every PID. The read window still has a single borrower,
+which can be any PID. For `i64`, the result is also a uniform register
+available on ranks with no PIDs. [Region relaxation](../examples/region-converge.llo)
+uses the replicated residual to stop after seven steps.
 Shard operations, `window.put` and `window.add` require integer storage.
 
 An LLO worker may use `%flag = fcmp olt f64 %x, 0.0001` (also available
@@ -408,13 +420,15 @@ one arena in logical order. Some ranks can own zero elements.
 | `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
 | `%job = launch @f(TYPE ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
 | `%job = launch @f(TYPE neighbors %x) write %y` | Set each `y[i]` to `f(x[i-1] + x[i+1])`. Out-of-bounds inputs are zero. |
-| `%job = launch @f(TYPE neighbors %x, TYPE %w) write %y` | Pass `w[i]` as a second argument. `%w` can be `%x`. |
+| `%job = launch @f(TYPE neighbors %x, TYPE %w) write %y` | Pass `w[i]` as a second argument. `%w` can be `%x` or `%y`. |
+| `%job = launch @f(TYPE left %x, TYPE right %x) write %y` | Pass the adjacent words separately, using a single halo exchange. |
 | `wait %job` | Complete all task spans, check coverage and return the task's loans. |
 | `%v = shard.sum i64 %x` | Read each PID's part of the region or slice. Return one i64 sum per PID, including zero for an empty part. |
 | `shard.fill i64 %v to %x` | Fill each PID's part of the region or slice with its own value from a live full field. |
 | `%w = borrow.window RIGHT %x on PID` | Lend the range to the indicated logical process. RIGHT is `read`, `write` or `add`. |
 | `%s = window.load TYPE %w` | Copy a single word from a read window into a field of the same type. |
 | `%s = window.sum TYPE %w` | Sum a read window into a field belonging to its borrower. |
+| `%s = window.sum TYPE %w on all` | Broadcast the borrower's sum as a full field. |
 | `window.put i64 K to %w` | Fill a write window with the literal K. |
 | `window.add i64 ARG to %w` | Snapshot one scalar per contributor and queue it for each element of the additive window. |
 | `close %w` | Consume this handle. The last additive handle on the allocation commits the group and returns all its loans. |
@@ -437,6 +451,17 @@ one rank and leave other ranks idle.
 A borrow can narrow the interval with `from OFFSET count LENGTH` before
 `on PID`. The offset is relative to the given slice. A conflicting
 intersection anywhere rejects the entire borrow.
+
+A read offset can also be a uniform `i64` register. In
+[window-blocks.llo](../examples/window-blocks.llo) one launch computes
+65,536 square roots and a loop sums 256 successive blocks of 256 values.
+The positive count stays literal. A dynamic read holds
+a read loan on the entire named slice until `close`. Use `split` first to
+keep a disjoint part available for writing. Before each transfer all ranks
+check the offset for agreement and require `offset ≤ slice length − count`
+using unsigned arithmetic. Failure ends the job with status 2 and reports
+the source line, visit number, offset, count and slice length. Earlier
+output may already be visible. Write and add offsets must be literals.
 
 The [ownership theorem](ownership.md) covers every instruction boundary,
 including adjacent changes to the partition. For example, split `[0,8)`
@@ -477,16 +502,42 @@ define f64 @leapfrog(f64 %neighbors, f64 %previous) {
   ret f64 %value
 }
 ; In @boot
-%j = launch @leapfrog(f64 neighbors %x, f64 %w) write %y
+%j = launch @leapfrog(f64 neighbors %x, f64 %w) write %w
 wait %j
 ```
 
-Use whole regions of the same type and length. The output must be
-distinct from both inputs. The second input has the same shard layout,
-so reading it needs no messages. The two read loans and the write loan
-last through the same wait. Other jobs and windows may read the inputs
-concurrently. Single-input integer stencils require at least two words.
+The [two-region loop](../examples/leapfrog.llo) overwrites the previous
+value at its own index. The range worker loads it through the output
+pointer before storing the result. This uses one write loan for `%w`
+and one read loan for `%x`. Writing the source of `neighbors`, `left` or
+`right` is always rejected.
+
+The [SSH chain](../examples/ssh.llo) uses separate neighbors and a bond
+strength. The [wave step](../examples/wave.llo) uses both the current
+element and another time level. Both run as one launch per step.
+
+```llvm
+%hop = launch @hop(f64 left %x, f64 right %x, f64 %a) write %y
+wait %hop
+%update = launch @step(f64 neighbors %x, f64 %x, f64 %w) write %y
+wait %update
+```
+
+Use complete regions of equal length. Each declared argument type must
+match its parameter and the corresponding region type. All directional
+arguments share a single source with the output's element type. They
+take one read loan together. Each additional region argument reads its
+own element without messages, taking a read loan unless it is the output.
+The loans last through the same wait. Concurrent readers of inputs are
+allowed. Single-input integer `neighbors` requires at least two words.
 For a singleton in the other forms both exterior neighbors are zero.
+
+A multi-argument launch may also pass literals, `%index` and one uniform
+`i64` register, in any parameter position. The index is absolute even
+on noncontiguous placements. For example,
+`launch @axpy(f64 %x, f64 %p, i64 %scale) write %y` reads two local
+words and sends no halos. The worker can convert `%scale` with
+`uitofp`. At least one input region must be distinct from the output.
 
 Neighbors follow logical array order even on a ring or grid. Each pair of
 adjacent nonempty shards on different ranks exchanges one word in each

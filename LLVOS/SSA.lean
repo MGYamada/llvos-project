@@ -1,11 +1,12 @@
 module
 
-public import Lean.Data.Json.FromToJson.Basic
+public import LLVOS.Floating
 
 @[expose] public section
 
 /-! Numeric SSA shared by the verified worker subset and orchestration.
-    The scalar widths in this IR are bit widths, not LLO storage types.
+    Integer widths and floating-point formats remain distinct even when
+    their storage widths agree.
     All labels and registers are allocated by the compiler. -/
 
 namespace LLVOS.SSA
@@ -28,20 +29,82 @@ inductive Cast where
   | trunc | zext | sext
   deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
 
+inductive Ty where
+  | int (bits : Nat)
+  | fp (format : ScalarType)
+  deriving Inhabited, DecidableEq, Repr
+
+def Ty.ofScalar (t : ScalarType) : Ty := if t == .i64 then .int 64 else .fp t
+
+instance : ToString Ty where
+  toString
+    | .int b => s!"i{b}"
+    | .fp t => t.llvm
+
+inductive FCmp where
+  | never | oeq | ogt | oge | olt | ole | one | ord
+  | uno | ueq | ugt | uge | ult | ule | une | always
+  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
+
+def FCmp.test (op : FCmp) (ty : ScalarType) (x y : UInt64) : Bool :=
+  -- Widening binary32 values for comparison is exact. Never store the
+  -- converted operands back into the register file.
+  let decode := fun v : UInt64 => if ty == .f32 then (Float32.ofBits v.toUInt32).toFloat
+    else Float.ofBits v
+  let a := decode x
+  let b := decode y
+  let unordered := a.isNaN || b.isNaN
+  match op with
+  | .never => false
+  | .always => true
+  | .ord => !unordered
+  | .uno => unordered
+  | .oeq => a == b
+  | .ogt => a > b
+  | .oge => a ≥ b
+  | .olt => a < b
+  | .ole => a ≤ b
+  | .one => !unordered && a != b
+  | .ueq => unordered || a == b
+  | .ugt => unordered || a > b
+  | .uge => unordered || a ≥ b
+  | .ult => unordered || a < b
+  | .ule => unordered || a ≤ b
+  | .une => a != b
+
 inductive Expr where
   | binary (op : Binary) (bits : Nat) (x y : Value)
   | cmp (op : Predicate) (bits : Nat) (x y : Value)
   | cast (op : Cast) (src dst : Nat) (x : Value)
   | select (bits : Nat) (c x y : Value)
+  | fp (op : FPOp) (ty : ScalarType) (x y : Value)
+  | sqrt (ty : ScalarType) (x : Value)
+  | fpCast (src dst : ScalarType) (x : Value)
+  | fcmp (op : FCmp) (ty : ScalarType) (x y : Value)
+  | fpSelect (ty : ScalarType) (c x y : Value)
   /-- A checked runtime callback, never available to LLVM workers. -/
   | external (bits : Nat)
   deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
 
 structure Phi where
   dst : Nat
-  bits : Nat
+  ty : Ty
   inputs : Array (Nat × Value)
-  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
+  deriving Inhabited, DecidableEq, Repr
+
+/-- Retain the original integer phi encoding exactly. -/
+instance : ToJson Phi where
+  toJson p :=
+    let tag := match p.ty with
+      | .int b => ("bits", toJson b)
+      | .fp t => ("float", toJson t)
+    Json.mkObj [("dst", toJson p.dst), tag, ("inputs", toJson p.inputs)]
+
+instance : FromJson Phi where
+  fromJson? j := do
+    let ty ← if (← j.getObj?).contains "bits" then Ty.int <$> j.getObjValAs? Nat "bits"
+      else Ty.fp <$> j.getObjValAs? ScalarType "float"
+    return ⟨← j.getObjValAs? Nat "dst", ty, ← j.getObjValAs? (Array (Nat × Value)) "inputs"⟩
 
 inductive Exit where
   | jump (dest : Nat)
@@ -58,14 +121,19 @@ structure Block where
 
 abbrev Graph := Array Block
 
-def Expr.width : Expr → Nat
-  | .binary _ b .. | .select b .. | .cast _ _ b _ | .external b => b
-  | .cmp .. => 1
+def Expr.ty : Expr → Ty
+  | .binary _ b .. | .select b .. | .cast _ _ b _ | .external b => .int b
+  | .cmp .. | .fcmp .. => .int 1
+  | .fp _ t .. | .sqrt t .. | .fpCast _ t .. | .fpSelect t .. => .fp t
 
-def Expr.uses : Expr → List (Nat × Value)
-  | .binary _ b x y | .cmp _ b x y => [(b, x), (b, y)]
-  | .cast _ b _ x => [(b, x)]
-  | .select b c x y => [(1, c), (b, x), (b, y)]
+def Expr.uses : Expr → List (Ty × Value)
+  | .binary _ b x y | .cmp _ b x y => [(.int b, x), (.int b, y)]
+  | .cast _ b _ x => [(.int b, x)]
+  | .select b c x y => [(.int 1, c), (.int b, x), (.int b, y)]
+  | .fp _ t x y | .fcmp _ t x y => [(.fp t, x), (.fp t, y)]
+  | .sqrt t x => [(.fp t, x)]
+  | .fpCast s _ x => [(.ofScalar s, x)]
+  | .fpSelect t c x y => [(.int 1, c), (.fp t, x), (.fp t, y)]
   | .external .. => []
 
 def Exit.targets : Exit → List Nat
@@ -74,11 +142,13 @@ def Exit.targets : Exit → List Nat
   | .switch _ _ d cases => d :: cases.toList.map Prod.snd
   | .ret _ => []
 
-def Exit.uses : Exit → List (Nat × Value)
-  | .branch c .. => [(1, c)]
-  | .switch b v .. => [(b, v)]
-  | .ret (some v) => [(64, v)]
+def Exit.usesFor (output : ScalarType) : Exit → List (Ty × Value)
+  | .branch c .. => [(.int 1, c)]
+  | .switch b v .. => [(.int b, v)]
+  | .ret (some v) => [(.ofScalar output, v)]
   | _ => []
+
+def Exit.uses := Exit.usesFor .i64
 
 def validWidth (b : Nat) : Bool := 0 < b && b ≤ 64
 
@@ -129,6 +199,11 @@ def Expr.eval (regs : Array UInt64) : Expr → UInt64
   | .cast op src dst x =>
     (if op == .sext then signExtend src (x.read regs) else x.read regs) &&& mask dst
   | .select _ c x y => if c.read regs == 1 then x.read regs else y.read regs
+  | .fp op ty x y => op.eval ty (x.read regs) (y.read regs)
+  | .sqrt ty x => sqrtWord ty (x.read regs)
+  | .fpCast src dst x => castWord src dst (x.read regs)
+  | .fcmp op ty x y => (op.test ty (x.read regs) (y.read regs)).toUInt64
+  | .fpSelect _ c x y => if c.read regs == 1 then x.read regs else y.read regs
   | .external _ => 0  -- replaced with the effect result in boot
 
 /-- All operands use the pre-edge register file, including on self edges. -/

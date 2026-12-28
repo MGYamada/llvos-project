@@ -28,6 +28,7 @@ public:
         const uint64_t values[] = {static_cast<uint64_t>(args)...};
         write(kind, values, sizeof...(args));
     }
+    void task(uint64_t step, uint64_t id, uint64_t region, uint64_t reads) const;
     void data(uint64_t step, uint64_t handle, const uint64_t *words, uint64_t count) const;
     void text(const char *kind, const std::string &value) const;
     bool finish();

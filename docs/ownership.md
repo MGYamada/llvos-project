@@ -100,9 +100,12 @@ that a writer and any overlapping borrower have the same name.
 
 [`Verify.run`](../LLVOS/Verify.lean) drives compilation. Each step resolves
 one parsed line and executes a checked transition on the context and output
-code. The parser expands a `neighbors` launch into a read reservation and
-a write task. It expands the matching `wait` into a task join and a read
-return. Each pair retains the original line number. A partition change
+code. A bulk launch expands into consecutive read reservations followed
+by a write task. The directional inputs share one reservation. Every
+additional local region takes its own read reservation, except that the
+old output element is accessed under the write loan. The matching `wait`
+joins the task and returns its reads in reverse order. Each expansion
+retains the original line number. A partition change
 emits zero operations. Every other step emits one.
 The proof folds just `alloc` and `free` over the emitted code to obtain a
 separate allocation table `heap`. Dropping all owner names for a live

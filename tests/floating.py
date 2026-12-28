@@ -68,6 +68,13 @@ def workers(c, assembler):
             case(ty, literal, bits)
             case(ty, "f0x" + bits, bits)
         case(ty, "f0x" + nan, nan, singleton=True)
+        inf = "7f800000" if ty == "f32" else "7ff0000000000000"
+        for literal, bits in [("0.0", "0"*width), ("-0.0", "8".ljust(width, "0")),
+                              ("-1.0", canonical), ("f0x" + neginf, canonical),
+                              ("f0x" + inf, inf), ("f0x" + nan, canonical),
+                              (tiny, "1a3504f3" if ty == "f32" else "1e60000000000000"),
+                              ("2.0", "3fb504f3" if ty == "f32" else "3ff6a09e667f3bcd")]:
+            case(ty, literal, bits, f"sqrt {ty} %x")
         case(ty, tiny, "2".zfill(width), f"fadd {ty} %x, %x")
         case(ty, "-" + tiny, "8".ljust(width, "0"), f"fdiv {ty} %x, 2.0")
         case(ty, "1.0", third, f"fdiv {ty} %x, 3.0")
@@ -85,6 +92,7 @@ def workers(c, assembler):
     # More than 32 instructions take the worker-pool path.
     chain = ["fadd f64 %x, 1.0"] + [f"fadd f64 %v{i}, 1.0" for i in range(32)]
     case("f64", "0.5", "4040c00000000000", *chain)
+    case("f64", "f0xfff0000000001234", "7ff8000000000000", *chain)
     image = c.build("workers", "\n".join([*defs, *boot, "ret void", "}", ""]))
     out, _, _ = c.launch(image, 2)
     check(rows(out) == {(0, 0): expected}, (out, expected))
@@ -93,8 +101,137 @@ def workers(c, assembler):
     ll.write_text(ir)
     run([assembler, ll, "-o", c.root / "workers.bc"])
     check(not re.search(r"\b(fast|reassoc|contract|nnan|ninf|nsz|arcp|afn)\b|llvm\.fm(a|uladd)", ir), ir)
+    workers = re.findall(r"define internal i64 @worker\d+\(.*?\n\}", ir, re.S)
+    check(workers and all(body.count("fcmp uno") <= 1 for body in workers), ir)
+    check(any(body.count("fadd double") == 33 and body.count("fcmp uno") == 1
+              for body in workers), ir)
+    for ty in ("f32", "f64"):
+        check(ir.count(f"@llvm.sqrt.{ty}(") == 9, ir)
     for op in ("fadd", "fsub", "fmul", "fdiv", "uitofp", "fpext", "fptrunc"):
         check(f" {op} " in ir, f"missing {op} in worker IR")
+
+
+def float_helpers(c):
+    def reject(text, reason):
+        path = c.root / "bad-worker.llo"
+        path.write_text(text)
+        report, _ = run([c.compiler, "--check", path, "--json"], env=c.env, success=False)
+        check(reason in report, report)
+
+    source = (ROOT / "examples/sqrt-loop.llo").read_text()
+    image = c.build("roots", source)
+    for n, opts in [(1, {}), (3, {}), (4, {"LLVOS_PLACEMENT": "2,0,3,0,2"})]:
+        out, _, _ = c.launch(image, n, **opts)
+        by_pid = {pid: v for (_, pid), v in rows(out).items()}
+        check(by_pid == {0: [(0, "f0x4000000000000000")], 2: [(4, "f0x40320e8a294caf76")]}, out)
+    for old, new, reason in [
+            ("fsub double", "fsub fast double", "fast"),
+            ("fcmp olt", "fcmp nnan olt", "nnan"),
+            ("@llvm.sqrt.", "@llvm.sin.", "without a local definition"),
+            ("call double @root", "call double @sixteenth", "recursive"),
+            ("@sixteenth(double %x) {", '@sixteenth(double %x) "denormal-fp-math"="positive-zero" {',
+             "unsupported function attribute")]:
+        reject(source.replace(old, new), reason)
+
+    # An LLO forward call, an identity helper and an unused arithmetic
+    # result. None of the moves may quiet a signaling NaN.
+    simple = """system @s = ring 1
+define f32 @outer(f32 %x) {
+  %z = call f32 @mag(f32 %x)
+  %c = call f32 @copy(f32 %z)
+  ret f32 %c
+}
+define f32 @copy(f32 %x) {
+  %unused = sqrt f32 %x
+  ret f32 %x
+}
+define f32 @mag(f32 %x) {
+  %m = fmul f32 %x, %x
+  %r = sqrt f32 %m
+  ret f32 %r
+}
+define llo @boot() {
+  %t = spawn @outer(f32 -3.0) on 0
+  wait %t
+  %s = spawn @copy(f32 f0xffa01234) on 0
+  wait %s
+  ret void
+}
+"""
+    out, _, _ = c.launch(c.build("forward", simple), 2)
+    check(rows(out) == {(0, 0): [(0, "f0x40400000"), (1, "f0xffa01234")]}, out)
+    reject(simple.replace("call f32 @mag", "call f32 @outer"), "recursive")
+    reject(simple.replace("call f32 @mag", "call f64 @mag"), "expected")
+    reject(simple.replace("sqrt f32", "sqrt i64"), "requires f32 or f64")
+    reject(simple.replace("call f32 @mag", "call f32 @missing"), "@missing")
+
+    defs = ["system @s = ring 1"]
+    calls = ["define llo @boot() {"]
+    expected = []
+
+    def sample(fn, ty, value, bits):
+        k = len(expected)
+        calls.extend([f"  %t{k} = spawn @{fn}({ty} {value}) on 0", f"  wait %t{k}"])
+        expected.append((k, "f0x" + bits))
+
+    for t, ty, snan, qnan, canonical, tiny, inf, negzero in [
+            ("float", "f32", "ffa01234", "ffc01234", "7fc00000", "1a3504f3", "7f800000", "80000000"),
+            ("double", "f64", "fff0000000001234", "fff8000000001234", "7ff8000000000000",
+             "1e60000000000000", "7ff0000000000000", "8000000000000000")]:
+        defs.append(f"""declare {t} @llvm.sqrt.{ty}({t})
+define {t} @sqrt{ty}({t} %x) {{
+  %v = call {t} @llvm.sqrt.{ty}({t} %x)
+  ret {t} %v
+}}
+define {t} @choose{ty}({t} %x) {{
+entry:
+  %unordered = fcmp uno {t} %x, 0.0
+  br i1 %unordered, label %copy, label %compute
+copy:
+  %eq = fcmp oeq {t} %x, %x
+  %y = select i1 %eq, {t} f0x{qnan}, {t} %x
+  ret {t} %y
+compute:
+  %z = call {t} @sqrt{ty}({t} %x)
+  ret {t} %z
+}}
+define {t} @phi{ty}({t} %x) {{
+entry:
+  %v = call {t} @choose{ty}({t} %x)
+  %c = fcmp ogt {t} %x, 0.0
+  %p = select i1 %c, {t} f0x{snan}, {t} %v
+  ret {t} %p
+}}
+define {t} @literal{ty}({t} %x) {{
+  ret {t} f0x{qnan}
+}}""")
+        for value, bits in [("f0x"+snan, canonical), ("f0x"+qnan, canonical), ("-1.0", canonical),
+                            ("-0.0", negzero), ("0.0", "0"*len(inf)), ("f0x"+inf, inf),
+                            ("f0x"+"1".zfill(len(inf)), tiny)]:
+            sample("sqrt"+ty, ty, value, bits)
+        for value, bits in [("f0x"+snan, snan), ("-1.0", canonical), ("-0.0", negzero), ("1.0", snan)]:
+            sample("phi"+ty, ty, value, bits)
+        sample("literal"+ty, ty, "0.0", qnan)
+    defs.append("""define double @convert(i64 %x) {
+  %v = uitofp i64 %x to double
+  %lo = fptrunc double %v to float
+  %y = fpext float %lo to double
+  ret double %y
+}""")
+    sample("convert", "i64", str(2**53 + 2**29 + 1), "4340000000000000")
+    image = c.build("float-phi", "\n".join([*defs, *calls, "ret void", "}"]))
+    ir, _ = run([c.compiler, "--emit-llvm", image[0], 1, 0], env=c.env)
+    workers = re.findall(r"define internal i64 @worker\d+\(.*?\n\}", ir, re.S)
+    check(workers and all(body.count(" = select i1 %normalize,") <= 1 for body in workers), ir)
+    check("phi i1" in ir and "@choose" not in ir, ir)
+    tools = Path(c.env["LLVOS_LINK_CONFIG"]).parent / "bin"
+    bc, exe = c.root / "float-phi.bc", c.root / "float-o2"
+    run([tools / "llvos-opt", "-O2", image[0], "-o", bc], env=c.env)
+    run([c.compiler, bc, "-o", exe], env=c.env)
+    for program in (image, (bc, exe)):
+        out, _, _ = c.launch(program, 2)
+        check(rows(out) == {(0, 0): expected}, (out, expected))
+    print("Floating helpers, bounded loop, select, phi and NaN payloads passed", flush=True)
 
 
 def events(capture, rank, kind):
@@ -194,8 +331,8 @@ define llo @boot() {
     sources = {p: p.read_text() for p in capture.glob("rank-0.llv*")}
     for version in (6, 5, 4, 3):
         for trace, text in sources.items():
-            check('"version":8}' in text, text)
-            trace.write_text(text.replace('"version":8}', '"version":%d}' % version))
+            check('"version":9}' in text, text)
+            trace.write_text(text.replace('"version":9}', '"version":%d}' % version))
         _, err = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"],
                      env=c.env, success=version == 6)
         if version < 6:
@@ -415,6 +552,52 @@ def convergence(c):
         results = [v for stream in rows(out).values() for _, v in stream]
         check(results.count(7) == 1 and results.count("f0x3f10000000000000") == 4, results)
 
+    source = (ROOT / "examples/region-converge.llo").read_text()
+    image = c.build("region-converge", source)
+    for n, options in [(1, {}), (3, {}), (4, {"LLVOS_PLACEMENT": "1,1,3,0,3"})]:
+        out, _, capture = c.launch(image, n, **options)
+        values = [v for stream in rows(out).values() for _, v in stream]
+        check(values.count(7) == 1 and values.count("f0x3f117b0000000000") == 5, out)
+        if n == 4:
+            # The borrower is PID 2 on rank 3. Rank 2 owns no PIDs.
+            records = events(capture, 2, "broadcast")
+            check(len(records) == 14 and records[-2][2] == 3, records)
+            # Claim that PID 0's owner broadcast the residual. Both
+            # the bits and every recorded destination stay unchanged.
+            trace = capture / "rank-2.llvproto"
+            original = trace.read_text()
+            lines = original.splitlines()
+            i = next(i for i, s in enumerate(lines) if s.startswith("broadcast "))
+            words = lines[i].split()
+            check(words[4] == "3", lines[i])
+            words[4] = "1"
+            lines[i] = " ".join(words)
+            trace.write_text("\n".join(lines) + "\n")
+            try:
+                run([c.compiler, "--check-traces", image[0], n, capture, "--lifetime"],
+                    env=c.settings(**options), success=False)
+            finally:
+                trace.write_text(original)
+
+    integer = """system @s = grid 2 2
+define llo @boot() {
+  %a = alloc i64 7 across all
+  %t = launch @identity(i64 %index) write %a
+  wait %t
+  %w = borrow.window read %a from 2 count 5 on 3
+  %s = window.sum i64 %w on all
+  close %w
+  %more = add i64 %s, 1
+  %j = spawn @identity(i64 %more) on all
+  wait %j
+  print i64 %s
+  release %a
+  ret void
+}"""
+    out, _, _ = c.launch(c.build("window-replica", integer), 3, LLVOS_PLACEMENT="0,2,0,2")
+    check(len(rows(out)) == 4 and all([v for _, v in row] == [21, 20]
+                                      for row in rows(out).values()), out)
+
 
 def region_sums(c):
     for ty, fmt, nan, canonical, minus in [
@@ -468,6 +651,15 @@ define llo @boot() {{
                 check([v for _, v in stream] == expected, (ty, n, out, expected))
 
 
+        # Broadcasting preserves the same pair tree and singleton payload.
+        shared = source.replace("PIDS", "7").replace("on 0 via messages", "on 4 via messages")
+        shared = re.sub(r"window.sum (f.. )(%w\d+)", r"window.sum \1\2 on all", shared)
+        out, _, _ = c.launch(c.build(f"shared-sum-{ty}", shared), 4, LLVOS_PLACEMENT="3,0,3,2,1,0,3")
+        check(len(rows(out)) == 7, out)
+        for (_, pid), stream in rows(out).items():
+            check([v for _, v in stream] == (expected if pid == 0 else expected[:5]), out)
+
+
 def all_reduce(c):
     # Reuse a cancellation-sensitive tree and compare every replica to the
     # scalar result. Include an idle rank and a nonzero physical root.
@@ -518,6 +710,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="llvos-fp-") as tmp:
         campaign = Campaign(Path(tmp), *map(Path, sys.argv[1:3]))
         workers(campaign, sys.argv[3])
+        float_helpers(campaign)
         dots(campaign)
         exchange(campaign)
         identity_image(campaign)

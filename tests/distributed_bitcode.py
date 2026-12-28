@@ -63,6 +63,22 @@ def main(tools, stock):
                     check(p.returncode == 1 and not p.stdout and b"-O3" in p.stderr, p.stderr)
                     check((target.read_bytes() == b"keep") if existing else not target.exists(), target)
 
+        # A dynamic borrow survives the bitcode boundary, including the
+        # runtime diagnostic. Changing the version cannot make it ABI 8.
+        src = ROOT / "examples/window-blocks.llo"
+        short = root / "profile.llo"
+        short.write_text(src.read_text().replace("65536", "511"))
+        profile = root / "profile.bc"
+        run([opt, "-O2", short, "-o", profile])
+        _, err = run([cli, "--run-ref", profile, 4], success=False)
+        line = next(i for i, s in enumerate(short.read_text().splitlines(), 1) if " from %" in s)
+        check(f"line {line}: read window iteration 2, offset 256 count 256 outside slice of length 511" in err, err)
+        fake = root / "mislabelled.ll"
+        plain = run([stock / "llvm-dis", profile, "-o", "-"])[0]
+        fake.write_text(plain.replace(r"version\22:9", r"version\22:8"))
+        _, err = run([cli, "--check", fake], success=False)
+        check("requires LLVOS image version 9" in err, err)
+
         for name in ("control", "llvm-worker"):
             src = ROOT / f"examples/{name}.llo"
             path = root / "mixed input.ll"
@@ -99,6 +115,13 @@ def main(tools, stock):
                     check(reason in why and "Reassemble" in why, (name, why))
             reference, _ = run([cli, "--run-ref", src, 3])
             ir, _ = run([cli, "--emit-llvm", src, 3, 1])
+            # The previous reader wrote these legacy instructions with ABI 8.
+            older = root / "abi8.ll"
+            older.write_text(plain.replace(r"version\22:9", r"version\22:8"))
+            check(older.read_text() != plain, "expected ABI 9")
+            run([cli, "--check", older])
+            check(run([cli, "--run-ref", older, 3])[0] == reference, name)
+            check(run([cli, "--emit-llvm", older, 3, 1])[0] == ir, name)
             standard = stock / "opt"
             for first, second in [(standard, standard), (opt, standard), (standard, opt),
                                   (opt, opt), (compat / "opt", standard)]:
@@ -135,6 +158,40 @@ def main(tools, stock):
         recovered = root / "recovered.ll"
         recovered.write_text(original)
         check_opt_inputs([path, bc, recovered], program)
+        # Separate option values can appear on either side of the input
+        # or constitute the only apparent positional argument.
+        for option, value in [("-pass-remarks-output", root / "remarks.yaml"),
+                              ("-pass-remarks-filter", ".*"), ("-mattr", "+neon"),
+                              ("-pass-remarks-filter", "-o"), ("-pass-remarks-filter", "--version"),
+                              ("-pass-remarks-filter", "-S"), ("-mattr", "-neon")]:
+            for args in ([option, value, bc], [bc, option, value], [option, value, "-"],
+                         [f"{option}={value}", bc], [option, value]):
+                temp.write_bytes(b"unchanged")
+                p = subprocess.run([opt, "-O2", *args, "-o", temp], input=bc.read_bytes(),
+                                   capture_output=True, timeout=20)
+                check(p.returncode == 1 and b"unsupported option" in p.stderr and
+                      option.encode() in p.stderr and temp.read_bytes() == b"unchanged", (args, p))
+        check(not (root / "remarks.yaml").exists(), "option probe wrote remarks")
+        for alias in ("/dev/stdin", "/dev/fd/0"):
+            for exe, flags, source, expected in [(assembler, [], path, "0"), (opt, ["-O2"], bc, "2")]:
+                with source.open("rb") as stream:
+                    subprocess.run([exe, *flags, alias, "-o", temp], stdin=stream, check=True, timeout=20)
+                check(image(temp) == (expected, program), (exe, alias))
+            with bc.open("rb") as stream:
+                p = subprocess.run([opt, "-O3", alias, "-o", temp], stdin=stream,
+                                   capture_output=True, timeout=20)
+            check(p.returncode == 1 and b"unsupported option" in p.stderr, p)
+        legacy = root / "legacy.ll"
+        for policy in ("0", "9"):
+            legacy.write_bytes(b"; caf\xe9\n" + original.replace("|P|0|", f"|P|{policy}|").encode())
+            if policy == "0":
+                run([cli, "--check", legacy])
+                check(run([cli, "--run-ref", legacy, 3])[0] == reference, legacy)
+                run([cli, legacy, "-o", root / "legacy"])
+            else:
+                _, err = run([cli, "--check", legacy], success=False, expected_exit=1)
+                check("unknown JIT policy" in err, err)
+
         kept = root / "retained.ll"
         kept.write_text(original.replace("[1 x ptr] [ptr @__llvos_program]",
                                          "[2 x ptr] [ptr @__llvos_program, ptr @keep]") +
@@ -159,7 +216,7 @@ def main(tools, stock):
             (original.replace("|P|0|", "|C|0|"), "program kind"),
             (original.replace("|P|0|", "|P|9|"), "policy"),
             (re.sub(r"\|P\|0\|\d", "|P|0|0", original), "length"),
-            (original.replace("version\\22:8", "version\\22:7"), "version 7"),
+            (original.replace("version\\22:9", "version\\22:7"), "version 7"),
             (original.replace("private constant", "private global"), "constant"),
             (original.replace("__llvos_program", "renamed_global"), "constant"),
             (original.replace(", section \"__DATA,__llvos\"", ""), "constant"),
