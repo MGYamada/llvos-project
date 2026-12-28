@@ -8,7 +8,7 @@ int main(int argc, char **argv) {
     if (argc != 3 || (std::string_view(argv[1]) != "--llvos-broadcast" &&
                       std::string_view(argv[1]) != "--llvos-per-rank" &&
                       std::string_view(argv[1]) != "--stdin")) {
-        std::fprintf(stderr, "Use lli [--llvos-broadcast|--llvos-per-rank] FILE\n");
+        std::fprintf(stderr, "Use llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE\n");
         return 1;
     }
     const bool broadcast = std::string_view(argv[1]) == "--llvos-broadcast";
@@ -22,7 +22,7 @@ int main(int argc, char **argv) {
             auto program = module.read(bytes);
             if (!program)
                 throw std::runtime_error("expected distributed bitcode or 'define llo @boot()'. "
-                                         "For ordinary LLVM input use lli without LLVOS flags");
+                                         "For ordinary LLVM input use llvos-lli without LLVOS flags");
             return std::move(*program);
         } catch (const std::exception &e) {
             throw std::runtime_error(file + ": " + e.what());

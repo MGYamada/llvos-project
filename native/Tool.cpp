@@ -38,7 +38,8 @@ void unpack() {
 
 int main(int argc, char **argv) {
     Args args(argv, argv + argc);
-    const std::string tool = fs::path(args.front()).filename().string();
+    const std::string command = fs::path(args.front()).filename().string();
+    const auto tool = llvmTool(command);
     std::string file;
     try {
         if (tool == "llvos-tool" && args.size() == 2 && args[1] == "--unpack") {
@@ -107,7 +108,7 @@ int main(int argc, char **argv) {
         supply(module.ir());
         stock(std::move(args), tool);
     } catch (const std::exception &e) {
-        std::fprintf(stderr, "%s: %s%s%s\n", tool.c_str(), file.c_str(),
+        std::fprintf(stderr, "%s: %s%s%s\n", command.c_str(), file.c_str(),
                      file.empty() ? "" : ": ", e.what());
         return 1;
     }

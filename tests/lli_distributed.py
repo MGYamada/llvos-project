@@ -12,7 +12,8 @@ from native import ROOT, check, rows, run
 
 
 def main(tools, stock, mpi):
-    cli, lli, assembler, opt = (tools / name for name in ("llvos", "lli", "llvm-as", "opt"))
+    cli, lli, assembler, opt = (tools / name for name in ("llvos", "llvos-lli", "llvos-as", "llvos-opt"))
+    compat = tools.parent / "compat/bin"
     env = {k: v for k, v in os.environ.items() if not k.startswith("LLVOS_")}
     env["PATH"] = f"{mpi.parent}:/usr/bin:/bin"
     examples = ROOT / "examples"
@@ -58,6 +59,8 @@ def main(tools, stock, mpi):
             check(result.returncode == 0 and not result.stderr and
                   rows(result.stdout.decode()) == rows(ref), result)
         compare(src, 3, [lli, "--llvos-per-rank", bc])
+        compare(src, 3, [compat / "lli", src])
+        compare(src, 3, [compat / "lli", "--llvos-broadcast", optimized], True)
         dump = root / "ir"
         dump.mkdir()
         for n in (1, 3, 5):
@@ -122,13 +125,13 @@ def main(tools, stock, mpi):
         check(large.stat().st_size > 16384, large.stat())
         remote = root / "remote"
         remote.mkdir()
-        for target in ("lli", "llvos-run"):
+        for target in ("llvos-lli", "llvos-run"):
             shutil.copyfile(tools / target, remote / target)
             (remote / target).chmod(0o755)
         missing = root / "missing"
         for file in (src, large):
             args = [mpi, "-n", 1, lli, "--llvos-broadcast", file, ":", "-n", 2, "env",
-                    "LLVM_CONFIG=/missing", remote / "lli", "--llvos-broadcast", missing]
+                    "LLVM_CONFIG=/missing", remote / "llvos-lli", "--llvos-broadcast", missing]
             out, err = run(args, cwd=empty, env=env)
             ref, _ = run([cli, "--run-ref", file, 3], env=env)
             check(not err and rows(ref) == rows(out), (out[:350], err))

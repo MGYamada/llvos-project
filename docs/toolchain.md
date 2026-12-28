@@ -1,25 +1,26 @@
-# Using the LLVM commands with LLVOS
+# Using LLVOS commands with LLVM
 
 After the [native build](../README.md#build-the-native-compiler-and-runtime),
-prepend `$PWD/build/native/bin` to `PATH`. Use a subshell to limit the
-change to one job. CMake records the LLVM 23.1.7 tool directory on the
-first line of `build/native/llvos.llvm`. The selected stock commands use
-that directory even if the LLVOS commands are first on `PATH`.
+prepend `$PWD/build/native/bin` to `PATH`. This adds `llvos`, `llvos-as`,
+`llvos-dis`, `llvos-opt` and `llvos-lli` without changing which LLVM
+commands your shell finds. CMake records the LLVM 23.1.7 tool directory
+on the first line of `build/native/llvos.llvm`. The LLVOS tools use that
+directory when invoking LLVM, even with compatibility aliases enabled.
 
 ```sh
 (
   export PATH="$PWD/build/native/bin:$PATH"
   work=$(mktemp -d)
   llvm_bin=$(head -n 1 build/native/llvos.llvm)
-  llvm-as examples/llvm-worker.llo -o "$work/worker.bc"
+  llvos-as examples/llvm-worker.llo -o "$work/worker.bc"
   "$llvm_bin/llvm-dis" "$work/worker.bc" -o "$work/worker.ll"
   "$llvm_bin/llvm-as" "$work/worker.ll" -o "$work/round.bc"
   "$llvm_bin/opt" -O2 "$work/round.bc" -o "$work/stock.bc"
-  opt -O2 "$work/stock.bc" -o "$work/o2.bc"
+  llvos-opt -O2 "$work/stock.bc" -o "$work/o2.bc"
   "$llvm_bin/opt" -passes=verify -disable-output "$work/o2.bc"
   llvos --check "$work/o2.bc" --json
   llvos --run-ref "$work/o2.bc" 5
-  mpiexec -n 5 lli --llvos-broadcast "$work/o2.bc"
+  mpiexec -n 5 llvos-lli --llvos-broadcast "$work/o2.bc"
   llvos "$work/o2.bc" -o "$work/worker"
   mpiexec -n 3 "$work/worker"
 )
@@ -32,14 +33,38 @@ The sum is 20 for any of the tested world sizes. Use `llvos --run-ref`
 at the same size and placement to compare per-PID output. Arrival order
 across ranks is unconstrained.
 
+## LLVM compatibility aliases
+
+For scripts that already invoke `llvm-as`, `llvm-dis`, `opt` or `lli`,
+add `build/native/compat/bin` first on `PATH` for just that script.
+The aliases point to the same LLVOS driver and support distributed input.
+The subshell below restores your normal commands on exit.
+
+```sh
+(
+  export PATH="$PWD/build/native/compat/bin:$PWD/build/native/bin:$PATH"
+  work=$(mktemp -d)
+  llvm-as examples/llvm-worker.llo -o "$work/worker.bc"
+  opt -O2 "$work/worker.bc" -o "$work/o2.bc"
+  llvm-dis "$work/o2.bc" -o "$work/o2.ll"
+  mpiexec -n 3 lli --llvos-broadcast "$work/o2.bc"
+)
+```
+
+Use `command -v llvm-as` to check which directory supplies the command.
+The aliases forward `--help` and `--version` to LLVM for script compatibility.
+The four `llvos-*` commands report their own usage and the LLVOS and LLVM
+versions. Reconfiguring an older build removes the old links to
+`llvos-driver` from `build/native/bin`.
+
 ## Command behavior
 
 | Command | Ordinary LLVM | One distributed program |
 | --- | --- | --- |
-| `llvm-as` | Stock assembler | Checks the entire mixed module, imports reachable workers and writes a standard LLVM module containing the checked program. The implicit output for `name.llo` or `name.ll` is `name.bc`. |
-| `llvm-dis` | Stock disassembler | Produces reassemblable LLVM text containing the stored program. |
-| `opt` | Stock optimizer and its normal passes | Accepts source, bitcode and disassembled IR. `-O2` or `-passes='default<O2>'` records the JIT policy. `-S`, `-passes=verify`, `-disable-output` and `-o` are supported. |
-| `lli` | Executes stock `lli` before any MPI initialization. Arguments after the input and program stdin are preserved. | Executes `@boot` with MPI and ORC LLJIT. Accepts source, bitcode and disassembled IR. Supports `--jit-kind=orc` and the file modes below. |
+| `llvos-as` | Stock assembler | Checks the entire mixed module, imports reachable workers and writes a standard LLVM module containing the checked program. The implicit output for `name.llo` or `name.ll` is `name.bc`. |
+| `llvos-dis` | Stock disassembler | Produces reassemblable LLVM text containing the stored program. |
+| `llvos-opt` | Stock optimizer and its normal passes | Accepts source, bitcode and disassembled IR. `-O2` or `-passes='default<O2>'` records the JIT policy. `-S`, `-passes=verify`, `-disable-output` and `-o` are supported. |
+| `llvos-lli` | Executes stock `lli` before any MPI initialization. Arguments after the input and program stdin are preserved. | Executes `@boot` with MPI and ORC LLJIT. Accepts source, bitcode and disassembled IR. Supports `--jit-kind=orc` and the file modes below. |
 | `llvos` | Verifies ordinary IR and links a host executable when it has a suitable entry point. | Inspects, interprets, replays or links the checked program. `llvos FILE.bc -o worker` embeds the image and policy. |
 
 The interface covers LLVM **23.1.7**, one distributed input and the
@@ -51,15 +76,15 @@ distributed images in one module are rejected. The tools leave `clang`,
 build targets macOS ARM64 with shared LLVM and Linux ARM64 with static
 LLVM. An executable belongs to the host platform on which it was linked.
 
-Ordinary inputs retain the stock tools' help, versions, diagnostics,
-output naming and exit codes. The small command driver has no LLVM,
+Ordinary inputs retain the stock tools' diagnostics, output naming
+and exit codes. The small command driver has no LLVM,
 Lean or MPI dependency. It scans regular files using bounded storage.
 Ambiguous inputs and pipes go through the linked reader before dispatch.
 Use `-` for streams, including a binary pipeline. Named pipes and
 interactive terminals follow the stock tool path in automatic mode.
 
 ```sh
-llvm-as examples/llvm-worker.llo -o - | opt -O2 - -o - | mpiexec -n 3 lli --llvos-broadcast -
+llvos-as examples/llvm-worker.llo -o - | llvos-opt -O2 - -o - | mpiexec -n 3 llvos-lli --llvos-broadcast -
 ```
 
 ## Running on multiple ranks
@@ -70,12 +95,12 @@ mode for the whole job. The rank-zero host can differ from the submit host.
 
 | Invocation | Who reads the input | When MPI starts |
 | --- | --- | --- |
-| `lli FILE` | Every rank must see the same readable file. | After classifying the input as distributed. |
-| `lli --llvos-per-rank FILE` | Every rank opens its own copy of the file. | Before opening the file, allowing coordinated refusal if a copy is missing. |
-| `lli --llvos-broadcast FILE` | Rank zero reads and checks the program once. Receivers never open or stat the path. Use `-` for rank-zero stdin. | Before opening the file or reading stdin. |
+| `llvos-lli FILE` | Every rank must see the same readable file. | After classifying the input as distributed. |
+| `llvos-lli --llvos-per-rank FILE` | Every rank opens its own copy of the file. | Before opening the file, allowing coordinated refusal if a copy is missing. |
+| `llvos-lli --llvos-broadcast FILE` | Rank zero reads and checks the program once. Receivers never open or stat the path. Use `-` for rank-zero stdin. | Before opening the file or reading stdin. |
 
-For automatic mode keep `lli`, `llvos-tool` and `llvos-run` together.
-For the explicit distributed modes only the dereferenced `lli` driver
+For automatic mode keep `llvos-lli`, `llvos-tool` and `llvos-run` together.
+For the explicit distributed modes only the dereferenced `llvos-lli` driver
 and sibling `llvos-run` are needed. A rank reading mixed source also
 needs the matching `llvm-as` and `llvm-dis`. Set `LLVM_CONFIG` on that
 host if the configured paths are unavailable. Loading a distributed
@@ -132,9 +157,9 @@ Use a private directory per job. Files can contain program logic.
 
 ```sh
 dump=$(mktemp -d)
-opt -O2 examples/llvm-worker.llo -o "$dump/optimized.bc"
+llvos-opt -O2 examples/llvm-worker.llo -o "$dump/optimized.bc"
 LLVOS_TRACE=1 LLVOS_TIMING=1 LLVOS_JIT_DUMP="$dump" \
-  mpiexec -n 3 lli --llvos-broadcast "$dump/optimized.bc"
+  mpiexec -n 3 llvos-lli --llvos-broadcast "$dump/optimized.bc"
 ls "$dump"/rank-*.ll
 ```
 

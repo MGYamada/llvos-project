@@ -19,7 +19,7 @@ matching older captures. Use the exact Git revision when comparing test results.
 Plain LLVM IR can use either `.ll` or `.llo`. LLVOS checks it with LLVM
 23.1.7 and can link a host executable using the module's own `@main`.
 The [LLVM-compatible tools](docs/toolchain.md) also accept distributed
-source and single-module bitcode. Run a job directly with `lli` or build
+source and single-module bitcode. Run a job directly with `llvos-lli` or build
 an executable from the same `.bc`.
 With `define llo @boot()`, LLVOS builds a distributed executable. Its
 launcher reads the world size and rank from MPI, calls the embedded Lean
@@ -151,7 +151,7 @@ occasionally blocked during MPICH finalization. Select its TCP provider for
 this configuration with `export FI_PROVIDER=tcp` before launching or testing.
 Use the site's provider configuration on a cluster.
 
-## Run distributed programs with LLVM commands
+## Run distributed programs with LLVOS
 
 After the native build, select the tools for this shell only. The first
 launch reads [the mixed source](examples/llvm-worker.llo) on every rank.
@@ -162,10 +162,11 @@ checked program. The last uses an executable built directly from that file.
 saved_path=$PATH
 export PATH="$PWD/build/native/bin:$PATH"
 work=$(mktemp -d)
-mpiexec -n 3 lli examples/llvm-worker.llo
-llvm-as examples/llvm-worker.llo -o "$work/worker.bc"
-opt -O2 "$work/worker.bc" -o "$work/optimized.bc"
-mpiexec -n 5 lli --llvos-broadcast "$work/optimized.bc"
+mpiexec -n 3 llvos-lli examples/llvm-worker.llo
+llvos-as examples/llvm-worker.llo -o "$work/worker.bc"
+llvos-dis "$work/worker.bc" -o "$work/worker.ll"
+llvos-opt -O2 "$work/worker.bc" -o "$work/optimized.bc"
+mpiexec -n 5 llvos-lli --llvos-broadcast "$work/optimized.bc"
 llvos "$work/optimized.bc" -o "$work/worker"
 mpiexec -n 5 "$work/worker"
 export PATH="$saved_path"
@@ -174,11 +175,14 @@ export PATH="$saved_path"
 Each launch prints a bulk sum of **20**. At five ranks, PIDs 0 through 4
 also print 0, 1, 3, 6 and 10. Line order across ranks can vary.
 Ordinary LLVM input uses the configured stock commands. Stock `llvm-dis`,
-`llvm-as` and `opt -O2` preserve the distributed program. The LLVOS
-`opt -O2` also requests optimization of each rank's compute functions at JIT time.
+`llvm-as` and `opt -O2` preserve the distributed program. `llvos-opt -O2`
+also requests optimization of each rank's compute functions at JIT time.
+The default directory leaves the LLVM command names available to LLVM.
+For existing scripts, opt in to [LLVM compatibility aliases](docs/toolchain.md#llvm-compatibility-aliases)
+by prepending `build/native/compat/bin` to `PATH` for that script.
 
-For distributed `lli`, install the matching native tools on the compute
-nodes. With `--llvos-broadcast`, receivers need only `lli` (copy the
+For distributed `llvos-lli`, install the matching native tools on the compute
+nodes. With `--llvos-broadcast`, receivers need only `llvos-lli` (copy the
 dereferenced executable) and `llvos-run` side by side, plus the same
 runtime libraries as a generated executable. Only the rank reading a
 mixed source needs the LLVM assembler and disassembler. See the

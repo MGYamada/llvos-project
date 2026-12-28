@@ -13,8 +13,9 @@ from native import ROOT, check, run
 
 def main(tools, stock):
     cli = tools / "llvos"
-    assembler = tools / "llvm-as"
-    opt = tools / "opt"
+    assembler = tools / "llvos-as"
+    opt = tools / "llvos-opt"
+    compat = tools.parent / "compat/bin"
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
 
@@ -38,9 +39,16 @@ def main(tools, stock):
             run([assembler, path], env=dict(os.environ, LLVOS_PLACEMENT="invalid"))
             policy, program = image(bc)
             check(policy == "0", policy)
+            # Both command spellings accept the same source and bitcode.
+            alias = root / "alias.bc"
+            run([compat / "llvm-as", path, "-o", alias])
+            check(alias.read_bytes() == bc.read_bytes(), "compatibility assembler changed the module")
+            plain = run([stock / "llvm-dis", bc, "-o", "-"])[0]
+            for dis in (tools / "llvos-dis", compat / "llvm-dis"):
+                check(run([dis, bc, "-o", "-"])[0] == plain, dis)
             # Keep a valid LLVM type, byte count and JSON document so
             # admission must actually decode and recheck the stored image.
-            outer, _ = run([stock / "llvm-dis", bc, "-o", "-"])
+            outer = plain
             data = json.loads(program)
             key, kind = ("control", "C") if "control" in data else ("program", "P")
             data[key]["launch"] = dict(placement=None, hostLimit=120,
@@ -59,15 +67,17 @@ def main(tools, stock):
                     check(reason in why and "Reassemble" in why, (name, why))
             reference, _ = run([cli, "--run-ref", src, 3])
             ir, _ = run([cli, "--emit-llvm", src, 3, 1])
-            for first, second in [(stock, stock), (tools, stock), (stock, tools), (tools, tools)]:
-                expected = "2" if tools in (first, second) else "0"
+            standard = stock / "opt"
+            for first, second in [(standard, standard), (opt, standard), (standard, opt),
+                                  (opt, opt), (compat / "opt", standard)]:
+                expected = "0" if first == second == standard else "2"
                 text, temp = root / "roundtrip.ll", root / "roundtrip.bc"
                 stage, final = root / "stage.bc", root / "final.bc"
-                run([first / "opt", "-O2", bc, "-o", stage])
+                run([first, "-O2", bc, "-o", stage])
                 run([stock / "llvm-dis", stage, "-o", text])
                 run([stock / "llvm-as", text, "-o", temp])
-                check(image(temp) == ("2" if first == tools else "0", program), name)
-                run([second / "opt", "-O2", temp, "-o", final])
+                check(image(temp) == ("0" if first == standard else "2", program), name)
+                run([second, "-O2", temp, "-o", final])
                 run([stock / "opt", "-passes=verify", "-disable-output", final])
                 check(image(final) == (expected, program), (first, second))
                 checked, _ = run([cli, "--check", final, "--json"])

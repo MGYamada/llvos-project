@@ -18,6 +18,7 @@ struct Options {
     bool unsupported = false;
 };
 
+std::string llvmTool(const std::string &command);
 Options options(const Args &args, const std::string &tool);
 void requireSupported(const Options &opts);
 fs::path driver();

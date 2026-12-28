@@ -112,7 +112,7 @@ apt-get update
 apt-get install -y --no-install-recommends libxml2 zlib1g libstdc++6 libc++abi1-19
 mkdir -p /opt/llvos/build/deps/mpi
 tar -xzf /tmp/mpi.tar.gz -C /opt/llvos/build/deps/mpi
-for compiler in lean leanc lake llvos mpicc llvm-as llvm-dis opt lli; do
+for compiler in lean leanc lake llvos llvos-as llvos-dis llvos-opt llvos-lli mpicc llvm-as llvm-dis opt lli; do
     if command -v "$compiler"; then exit 1; fi
 done
 GUEST

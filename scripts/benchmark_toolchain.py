@@ -55,22 +55,23 @@ def measure(args):
         host.write_text(source.read_text().split("define llo ")[0])
         bc, optimized = root / "host.bc", root / "host-o2.bc"
 
-        def pipeline(directory):
+        def pipeline(assembler, optimizer, interpreter):
             start = time.perf_counter_ns()
-            assemble = call([directory / "llvm-as", host, "-o", bc])[0]
-            optimize = call([directory / "opt", "-O2", bc, "-o", optimized])[0]
-            execute = call([directory / "lli", optimized], expected=10)[0]
+            assemble = call([assembler, host, "-o", bc])[0]
+            optimize = call([optimizer, "-O2", bc, "-o", optimized])[0]
+            execute = call([interpreter, optimized], expected=10)[0]
             return dict(wall_ms=(time.perf_counter_ns() - start) / 1e6,
                         assemble_ms=assemble, optimize_ms=optimize, execute_ms=execute)
 
-        sample("llvm", lambda: pipeline(stock))
-        sample("llvos_cli", lambda: pipeline(tools))
+        optimizer, interpreter = tools / "llvos-opt", tools / "llvos-lli"
+        sample("llvm", lambda: pipeline(stock / "llvm-as", stock / "opt", stock / "lli"))
+        sample("llvos_cli", lambda: pipeline(tools / "llvos-as", optimizer, interpreter))
         module, binary = root / "program.bc", root / "program"
         baseline = args.baseline or root / "default"
         if not args.baseline:
             call([tools / "llvos", source, "-o", baseline])
         meta["baseline_sha256"] = hashlib.sha256(baseline.read_bytes()).hexdigest()
-        call([tools / "opt", "-O2", source, "-o", module])
+        call([optimizer, "-O2", source, "-o", module])
         call([tools / "llvos", module, "-o", binary])
         reference = rows(call([tools / "llvos", "--run-ref", source, ranks])[1])
 
@@ -88,10 +89,10 @@ def measure(args):
             return dict(wall_ms=elapsed, ranks=phases)
 
         sample("embedded_default", lambda: launch([baseline], not args.baseline))
-        sample("source", lambda: launch([tools / "lli", source]))
-        sample("source_broadcast", lambda: launch([tools / "lli", "--llvos-broadcast", source]))
-        sample("bc_o2", lambda: launch([tools / "lli", module]))
-        sample("bc_o2_broadcast", lambda: launch([tools / "lli", "--llvos-broadcast", module]))
+        sample("source", lambda: launch([interpreter, source]))
+        sample("source_broadcast", lambda: launch([interpreter, "--llvos-broadcast", source]))
+        sample("bc_o2", lambda: launch([interpreter, module]))
+        sample("bc_o2_broadcast", lambda: launch([interpreter, "--llvos-broadcast", module]))
         sample("embedded_o2", lambda: launch([binary]))
     return record
 

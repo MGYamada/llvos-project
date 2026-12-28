@@ -296,9 +296,13 @@ class Campaign:
         check(len(set(hashes.values())) == 1, hashes)
         return hashes
 
+    def executable(self, key):
+        # Preserve the suite 5 capture key so earlier jobs still replay.
+        return self.work / ("llvos-lli" if key == "lli" else key)
+
     def prepare(self, name, key, probe, delivery):
         src = self.out / (key + ".llo")
-        binary = self.work / key
+        binary = self.executable(key)
         if key in self.report["binaries"]:
             return binary
         src.write_text(source(name))
@@ -307,11 +311,11 @@ class Campaign:
         program = self.work / src.name
         if delivery:
             bc = self.work / (key + ".bc")
-            execute(self.leader, BUILD / "bin/opt", "-O2", program, "-o", bc)
+            execute(self.leader, BUILD / "bin/llvos-opt", "-O2", program, "-o", bc)
             identity["bitcode"] = digest(self.guests[0], bc)
             if delivery != "deployed":
                 runner = self.work / "llvos-run"
-                execute(self.leader, "cp", BUILD / "bin/llvos-driver", binary)
+                execute(self.leader, "cp", "-L", BUILD / "bin/llvos-lli", binary)
                 execute(self.leader, "cp", BUILD / "bin/llvos-run", runner)
                 identity["runner"] = self.transfer(runner)
                 identity["sha256"] = self.transfer(binary)
@@ -390,7 +394,7 @@ class Campaign:
             env["LLVOS_TEST_SWAP"] = 1
         start = time.monotonic()
         codes, out, err = launch(self.guests, slots, exe, env, self.empty, self.limit, arguments)
-        job = dict(label=label, name=name, binary=exe.name, probe=probe, plain=plain,
+        job = dict(label=label, name=name, binary=key, probe=probe, plain=plain,
                    slots=slots, codes=codes, stdout=out, stderr=err, policy=settings,
                    seconds=round(time.monotonic() - start, 3), veto=veto, fault=fault)
         if delivery:
@@ -646,7 +650,7 @@ class Campaign:
             remaining[key] -= 1
             if not self.replaying and remaining[key] == 0:
                 for guest in self.guests:
-                    execute(guest.name, "unlink", self.work / key)
+                    execute(guest.name, "unlink", self.executable(key))
                     if key == "lli":
                         execute(guest.name, "unlink", self.work / "llvos-run")
         failures = damaged(COMPILER, self.out, BASE_ENV)

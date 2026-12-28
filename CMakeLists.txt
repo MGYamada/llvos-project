@@ -123,7 +123,7 @@ list(JOIN flags "\n" link_file)
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/llvos.link" CONTENT "${link_file}\n")
 message(STATUS "LLVM ${LLVM_VERSION}, MPI ${MPI_C_VERSION}, CPU memory")
 
-# Keep ordinary LLVM tools independent of MPI. Only the distributed lli
+# Keep ordinary LLVM tools independent of MPI. Only distributed execution
 # path enters the MPI launcher. Both use the same checked image reader.
 set(tool_bin "${CMAKE_BINARY_DIR}/bin")
 file(MAKE_DIRECTORY "${tool_bin}")
@@ -142,7 +142,8 @@ foreach(target llvos_command llvos-driver llvos_tool)
   target_compile_definitions(${target} PRIVATE LLVOS_LINK_CONFIG="${CMAKE_BINARY_DIR}/llvos.link")
 endforeach()
 target_compile_definitions(llvos_command PRIVATE LLVOS_LLVM_BIN="${LLVM_BINDIR}")
-target_compile_definitions(llvos-driver PRIVATE LLVOS_CLI="${CMAKE_SOURCE_DIR}/.lake/build/bin/llvos")
+target_compile_definitions(llvos-driver PRIVATE LLVOS_CLI="${CMAKE_SOURCE_DIR}/.lake/build/bin/llvos"
+  LLVOS_VERSION="${PROJECT_VERSION}" LLVOS_LLVM_VERSION="${LLVM_VERSION}")
 set(driver_flags ${flags})
 list(REMOVE_ITEM driver_flags "$<TARGET_FILE:llvos_runtime>" ${MPI_C_LIBRARIES} ${mpi_link_flags})
 list(POP_FRONT driver_flags leanc)
@@ -161,9 +162,24 @@ add_custom_command(OUTPUT "${tool_bin}/llvos-run"
     $<TARGET_OBJECTS:llvos_input> ${lean_archives}
   COMMAND_EXPAND_LISTS VERBATIM)
 add_custom_target(llvos_tools ALL DEPENDS llvos-driver "${tool_bin}/llvos-tool" "${tool_bin}/llvos-run")
-foreach(tool llvos llvm-as llvm-dis opt lli)
+foreach(tool llvos llvos-as llvos-dis llvos-opt llvos-lli)
   add_custom_command(TARGET llvos_tools POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E create_symlink llvos-driver "${tool_bin}/${tool}" VERBATIM)
+endforeach()
+
+# Only an explicit PATH selection should shadow the system LLVM tools.
+set(compat_bin "${CMAKE_BINARY_DIR}/compat/bin")
+file(MAKE_DIRECTORY "${compat_bin}")
+foreach(tool llvm-as llvm-dis opt lli)
+  # Remove only the links made by older builds in this build tree.
+  if(IS_SYMLINK "${tool_bin}/${tool}")
+    file(READ_SYMLINK "${tool_bin}/${tool}" old_target)
+    if(old_target STREQUAL "llvos-driver")
+      file(REMOVE "${tool_bin}/${tool}")
+    endif()
+  endif()
+  add_custom_command(TARGET llvos_tools POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E create_symlink ../../bin/llvos-driver "${compat_bin}/${tool}" VERBATIM)
 endforeach()
 
 include(CTest)

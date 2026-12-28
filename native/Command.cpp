@@ -10,6 +10,16 @@
 
 namespace llvos::cli {
 
+// The driver and the linked reader receive the same argv[0]. Use the
+// original spelling for LLVOS diagnostics and the LLVM spelling for dispatch.
+std::string llvmTool(const std::string &command) {
+    if (command == "llvos-as") return "llvm-as";
+    if (command == "llvos-dis") return "llvm-dis";
+    if (command == "llvos-opt") return "opt";
+    if (command == "llvos-lli") return "lli";
+    return command;
+}
+
 // The pair can be copied together to a compute node with a different
 // filesystem layout. Never look up the runner on the user's PATH.
 fs::path driver() {
@@ -40,7 +50,7 @@ fs::path driver() {
     std::error_code ec;
     if (fs::equivalent(path, driver().parent_path() / "llvos-driver", ec))
         throw std::runtime_error("recursive LLVM tool selection: " + path.string());
-    if (args.front().find('/') != std::string::npos) args.front() = path.string();
+    args.front() = args.front().find('/') == std::string::npos ? tool : path.string();
     execute(path, std::move(args));
 }
 
@@ -104,7 +114,7 @@ void requireSupported(const Options &opts) {
         throw std::runtime_error("choose either --llvos-broadcast or --llvos-per-rank");
     if (opts.unsupported || opts.passthrough)
         throw std::runtime_error("unsupported arguments for a distributed program; "
-                                 "use llvm-as, opt -O2 or lli [--llvos-broadcast|--llvos-per-rank] FILE");
+                                 "use llvos-as, llvos-opt -O2 or llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE");
 }
 
 [[noreturn]] void launch(const Options &opts, const std::string &file) {
@@ -113,7 +123,7 @@ void requireSupported(const Options &opts) {
         throw std::runtime_error("--llvos-per-rank requires a file. Use --llvos-broadcast - for stdin");
     setenv("LLVOS_LINK_CONFIG", LLVOS_LINK_CONFIG, 0);
     const auto mode = opts.broadcast ? "--llvos-broadcast" : opts.perRank ? "--llvos-per-rank" : "--stdin";
-    execute(driver().parent_path() / "llvos-run", {"lli", mode, file});
+    execute(driver().parent_path() / "llvos-run", {"llvos-lli", mode, file});
 }
 
 } // namespace llvos::cli

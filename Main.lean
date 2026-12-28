@@ -22,7 +22,7 @@ private def usage := version ++ "\n\n" ++
   "  llvos --emit-llvm FILE.llo SIZE RANK\n\n" ++
   "Plain LLVM IR accepts either .ll or .llo. Run its @main directly.\n" ++
   "Native tools also accept distributed .bc for checking, replay and linking.\n" ++
-  "Run with mpiexec -n SIZE lli [--llvos-broadcast|--llvos-per-rank] FILE.\n" ++
+  "Run with mpiexec -n SIZE llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE.\n" ++
   "For define llo @boot(), use mpirun -np SIZE (MPI standard 5.0).\n" ++
   "Use the same LLVOS_PLACEMENT, LLVOS_HOST_LIMIT_BYTES and LLVOS_WINDOW_DISABLE\n" ++
   "for launch, reference execution, inspection and replay.\n" ++

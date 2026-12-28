@@ -37,7 +37,7 @@ void checkResult(lean_object *result, bool stored) {
     if (lean_obj_tag(result) == 0) {
         std::string error(lean_string_cstr(lean_ctor_get(result, 0)));
         lean_dec_ref(result);
-        if (stored) error = "invalid LLVOS image: " + error + ". Reassemble the source with LLVOS llvm-as";
+        if (stored) error = "invalid LLVOS image: " + error + ". Reassemble the source with llvos-as";
         throw std::runtime_error(error);
     }
 }

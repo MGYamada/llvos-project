@@ -13,7 +13,7 @@ constexpr std::string_view magic = "LLVOS|";
 
 [[noreturn]] void invalid(const std::string &reason) {
     throw std::runtime_error("invalid LLVOS bitcode: " + reason +
-                             ". Reassemble the source with LLVOS llvm-as");
+                             ". Reassemble the source with llvos-as");
 }
 
 std::string pack(const Program &program) {

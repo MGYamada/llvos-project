@@ -1,7 +1,8 @@
-"""Run the same unmodified tool invocations with both PATH selections."""
+"""Check LLVOS command identity, PATH isolation and opt-in LLVM CLI parity."""
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,10 +12,15 @@ from native import check
 
 
 def main(tools, stock):
+    compat = tools.parent / "compat/bin"
+    names = {"llvm-as": "llvos-as", "llvm-dis": "llvos-dis", "opt": "llvos-opt", "lli": "llvos-lli"}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        for name in ("llvm-as", "llvm-dis", "opt", "lli"):
-            check(not (stock / name).samefile(tools / name), f"recursive baseline: {name}")
+        for name, command in names.items():
+            check(not os.path.lexists(tools / name), f"stale LLVM alias: {name}")
+            check(shutil.which(name, path=f"{tools}:{stock}") == str(stock / name), name)
+            check((compat / name).samefile(tools / command), f"unexpected compatibility tool: {name}")
+            check(not (stock / name).samefile(compat / name), f"recursive baseline: {name}")
 
         def invoke(directory, args, data):
             # The program has to see both the caller's argv and stdin.
@@ -24,15 +30,23 @@ def main(tools, stock):
 
         def compare(*args, data=b"", success=True):
             expected = invoke(stock, args, data)
-            actual = invoke(tools, args, data)
+            actual = invoke(compat, args, data)
             check((expected[0] == 0) == success, (args, expected[0], expected[2]))
             check(actual == expected, (args, data[:80], expected[0], actual[0],
                                        expected[1][:160], actual[1][:160], expected[2], actual[2]))
+            if args[1:] not in [("--help",), ("--version",)]:
+                named = invoke(tools, [names[args[0]], *args[1:]], data)
+                check(named == expected, (args, "prefixed command", named[0], named[2]))
             return actual[1]
 
-        for name in ("llvm-as", "llvm-dis", "opt", "lli"):
+        for name, command in names.items():
             for flag in ("--help", "--version"):
                 compare(name, flag)
+                status, out, err = invoke(tools, [command, flag], b"")
+                check(status == 0 and not err and out.startswith(b"LLVOS ") and
+                      command.encode() in out and b"LLVM 23.1.7" in out, (command, flag, out, err))
+                if flag == "--help" and name == "lli":
+                    check(b"--llvos-broadcast" in out and b"--llvos-per-rank" in out, out)
         src = root / 'input "quoted".llo'
         for case in [*MODULES, *INVALID]:
             src.write_text(case)
@@ -47,11 +61,12 @@ def main(tools, stock):
             compare("opt", "-passes=instcombine", "-S", data=bc)
             compare("lli", "-", data=bc)
         src.write_text(HELLO)
-        for directory in (stock, tools):
+        for directory in (stock, compat, tools):
             plain = root / "default.ll"
             plain.write_text(HELLO)
             dest = plain.with_suffix(".bc")
-            check(invoke(directory, ["llvm-as", plain.name], b"") == (0, b"", b""), directory)
+            command = "llvos-as" if directory == tools else "llvm-as"
+            check(invoke(directory, [command, plain.name], b"") == (0, b"", b""), directory)
             result = dest.read_bytes()
             if directory == stock:
                 default = result
@@ -60,6 +75,7 @@ def main(tools, stock):
             dest.unlink()
         compare("llvm-as", src.name, "-o", "host.bc")
         compare("lli", "--jit-kind=orc", "host.bc")
+        compare("lli", "host.bc", "--version", success=False)
         compare("lli", "host.bc", "-x", "--llvos-broadcast", success=False)
         compare("lli", "missing.bc", success=False)
         compare("opt", "-passes=unknown-pass", "host.bc", success=False)
@@ -68,7 +84,7 @@ def main(tools, stock):
         src.write_text("declare i32 @getchar()\ndefine i32 @main() {\n"
                        "  %v = call i32 @getchar()\n  ret i32 %v\n}\n")
         compare("lli", src.name, data=b"x", success=False)
-        for directory in (stock, tools):
+        for directory in (stock, compat):
             result = invoke(directory, ["sh", "-ec",
                             "opt -passes=instcombine host.bc -o - | llc -filetype=obj -o out.o -"], b"")
             check(result == (0, b"", b""), result)

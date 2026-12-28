@@ -53,7 +53,7 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
 * [CTest](../CMakeLists.txt) must run all 22 required suites, including
   [Lake, CMake and CLI version agreement](../tests/version.py),
   [LLVM reader and host parity](../tests/llvm_input.py),
-  [same-name CLI parity](../tests/llvm_cli.py),
+  [LLVOS command identity, PATH isolation and optional LLVM aliases](../tests/llvm_cli.py),
   [distributed bitcode interoperability](../tests/distributed_bitcode.py),
   [direct and broadcast JIT execution](../tests/lli_distributed.py),
   [worker import, 120 generated integer graphs and ABI 7 replay](../tests/llvm_worker.py),
@@ -99,8 +99,9 @@ python3 -B scripts/benchmark_toolchain.py --llvm "$("$LLVM_CONFIG" --bindir)" \
 ```
 
 The [benchmark](../scripts/benchmark_toolchain.py) runs the ordinary
-worker prefix through the stock and LLVOS commands, then checks the full
-program against the reference on three local ranks. It compares a
+worker prefix through stock LLVM and through `llvos-as`, `llvos-opt`
+and `llvos-lli`. It checks the full program against the reference on
+three local ranks. It compares a
 source-linked launcher, source and optimized bitcode with both input
 modes, and an O2 executable. Pass `--baseline /path/to/old-worker`
 to use an earlier executable linked from the same example. Such a binary

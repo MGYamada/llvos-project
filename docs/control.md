@@ -8,7 +8,7 @@ point determines how a module runs.
 | Ordinary LLVM text, including a library | LLVM 23.1.7 assembler and verifier | Link the module's own `@main` for the host |
 | LLO with `define llo @boot()` | Lean process, ownership and protocol checks | Lean reference or a distributed MPI executable |
 | Both LLVM definitions and an LLO entry | LLVM checks the ordinary portion. Lean also checks imported workers and `@boot`. | The distributed entry runs, even with a function named `@main` |
-| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical ABI 8 image and derives the shared-memory requirements. | Reference execution, direct MPI `lli` or a linked launcher |
+| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical ABI 8 image and derives the shared-memory requirements. | Reference execution, MPI with `llvos-lli` or a linked launcher |
 
 For the native build, the same input selection applies to `--check`,
 `--run-ref`, rank IR inspection, replay and executable generation. A
