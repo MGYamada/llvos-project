@@ -45,11 +45,16 @@ fs::path driver() {
     throw std::system_error(errno, std::generic_category(), "cannot execute " + path.string());
 }
 
-[[noreturn]] void stock(Args args, const std::string &tool) {
+fs::path stockPath(const std::string &tool) {
     const auto path = fs::path(LLVOS_LLVM_BIN) / tool;
     std::error_code ec;
     if (fs::equivalent(path, driver().parent_path() / "llvos-driver", ec))
         throw std::runtime_error("recursive LLVM tool selection: " + path.string());
+    return path;
+}
+
+[[noreturn]] void stock(Args args, const std::string &tool) {
+    const auto path = stockPath(tool);
     args.front() = args.front().find('/') == std::string::npos ? tool : path.string();
     execute(path, std::move(args));
 }
@@ -114,6 +119,7 @@ Options options(const Args &args, const std::string &tool) {
                 arg == "-entry-function" || arg == "-jit-kind" || arg == "-mtriple" ||
                 arg == "-mcpu" || arg == "-march" || arg == "-data-layout") {
                 if (++i == args.size()) result.passthrough = true;
+                else if (tool == "opt") result.unsupported.back() += "=" + args[i];
             }
         }
     }

@@ -39,7 +39,8 @@ def main(tools, stock):
                     # Unsupported flags must fail before touching the output,
                     # even if stock opt could optimize the container itself.
                     for flags in (["-O3"], ["-passes=instcombine"], ["--passes", "instcombine"],
-                                  ["-p", "instcombine"], ["-strip-debug"]):
+                                  ["-p", "instcombine"], ["-strip-debug"], ["-time-passes=false"],
+                                  ["-unroll-count=3"], ["-mtriple", "aarch64-unknown-linux-gnu"]):
                         p = subprocess.run([opt, *flags, *args, "-o", "-"], input=stdin,
                                            capture_output=True, timeout=20)
                         check(p.returncode == 1 and not p.stdout and

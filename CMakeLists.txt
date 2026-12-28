@@ -133,23 +133,6 @@ add_executable(llvos-driver native/Driver.cpp $<TARGET_OBJECTS:llvos_command>)
 set_target_properties(llvos-driver PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${tool_bin}")
 add_library(llvos_tool OBJECT native/Tool.cpp)
 add_library(llvos_run OBJECT native/Run.cpp)
-
-# An unknown opt flag fails before LLVM opens stdin. Record the configured
-# optimizer's option names once so the reader can preserve that behavior
-# without adding LLVM dependencies or a second option parser to the driver.
-execute_process(COMMAND "${LLVM_BINDIR}/opt" --help-list-hidden
-  OUTPUT_VARIABLE opt_help COMMAND_ERROR_IS_FATAL ANY)
-string(REGEX MATCHALL "\n  --?[A-Za-z0-9_.-]+" opt_flags "${opt_help}")
-list(TRANSFORM opt_flags REPLACE "^\n  --?" "-")
-if(NOT "-O3" IN_LIST opt_flags OR NOT "-passes" IN_LIST opt_flags)
-  message(FATAL_ERROR "Cannot read option names from ${LLVM_BINDIR}/opt --help-list-hidden")
-endif()
-list(REMOVE_DUPLICATES opt_flags)
-list(SORT opt_flags)
-list(JOIN opt_flags "\",\n\"" opt_flags)
-file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/llvos_opt_flags.inc" CONTENT "\"@opt_flags@\",\n" @ONLY)
-target_include_directories(llvos_tool PRIVATE "${CMAKE_BINARY_DIR}")
-
 foreach(target llvos_input llvos_command llvos-driver llvos_tool llvos_run)
   target_compile_features(${target} PRIVATE cxx_std_17)
   target_compile_options(${target} PRIVATE -Wall -Wextra)

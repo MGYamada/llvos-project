@@ -2,26 +2,35 @@
 #include "Command.hpp"
 #include "Detection.hpp"
 #include "ToolInput.hpp"
-#include <algorithm>
+#include <llvm/Support/Program.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
-#include <iterator>
+#include <optional>
 #include <stdexcept>
-#include <string_view>
 #include <system_error>
 #include <unistd.h>
 
 using namespace llvos::cli;
 
 namespace {
-// Only consult this table for implicit stdin. LLVM still parses the original
-// arguments and produces its own diagnostics for an unknown option.
-bool unknownOptFlag(std::string_view arg) {
-    static constexpr std::string_view flags[] = {
-#include "llvos_opt_flags.inc"
-    };
-    return !std::binary_search(std::begin(flags), std::end(flags), arg.substr(0, arg.find('=')));
+// LLVM parses option names and values before --print-passes exits. Check
+// only the unrecognized flags, with no input, output path or diagnostics.
+// On rejection the real invocation reports the error with the original argv.
+bool optRejects(const Args &flags) {
+    const auto opt = stockPath("opt").string();
+    std::vector<llvm::StringRef> probe{opt, "--print-passes"};
+    for (llvm::StringRef flag : flags) {
+        // Plugins may register their own options. Never load them twice.
+        const auto name = flag.split('=').first;
+        if (name == "-load" || name == "-load-pass-plugin" || name == "-x86-lvi-load-opt-plugin")
+            return false;
+        probe.push_back(flag);
+    }
+    const std::optional<llvm::StringRef> discard = llvm::StringRef();
+    const int status = llvm::sys::ExecuteAndWait(opt, probe, std::nullopt, {discard, discard, discard});
+    if (status < 0) throw std::runtime_error("cannot check arguments with " + opt);
+    return status != 0;
 }
 
 // Rewind a consumed pipe (including arbitrary binary input) or supply LLVM
@@ -61,10 +70,9 @@ int main(int argc, char **argv) {
         if (tool != "llvm-as" && tool != "opt" && tool != "lli")
             throw std::runtime_error("unknown tool");
         const auto opts = options(args, tool);
-        if (tool == "opt" && !opts.input &&
-            std::any_of(opts.unsupported.begin(), opts.unsupported.end(), unknownOptFlag))
-            stock(std::move(args), tool);
         file = opts.input ? args[opts.input] : "-";
+        if (tool == "opt" && file == "-" && !opts.unsupported.empty() && optRejects(opts.unsupported))
+            stock(std::move(args), tool);
         std::string bytes;
         try {
             bytes = llvos::readInput(file);

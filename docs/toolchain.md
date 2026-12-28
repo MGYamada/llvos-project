@@ -105,6 +105,12 @@ The `-p` spelling and a separate pipeline argument also work, for example
 on stdout and describes the distributed choices on stderr. The alias
 `opt --print-passes` preserves LLVM's output on both streams.
 
+For stdin, LLVOS asks the configured `opt` to check unfamiliar options
+before reading the stream. An invalid value such as `--time-passes=bad`
+gets LLVM's diagnostic even while the writer keeps the pipe open. This
+extra check skips commands that load plugins, which can define options
+of their own. Use stock `opt` for pipelines that require plugins.
+
 ## Running on multiple ranks
 
 Use matching tool builds and compatible MPI 5.0 and system libraries on

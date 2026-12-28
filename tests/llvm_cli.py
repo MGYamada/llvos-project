@@ -77,7 +77,8 @@ def main(tools, stock):
         compare("llvm-as", src.name, "-o", "host.bc")
         host = (root / "host.bc").read_bytes()
         for flags in (["-O3"], ["-passes=instcombine"], ["--passes", "instcombine"],
-                      ["-p", "instcombine"], ["-strip-debug"]):
+                      ["-p", "instcombine"], ["-strip-debug"], ["--time-passes=false"],
+                      ["--unroll-count=3"]):
             compare("opt", *flags, "host.bc", "-o", "-")
             compare("opt", *flags, "-", "-o", "-", data=host)
             compare("opt", *flags, "-o", "-", data=host)
@@ -97,10 +98,15 @@ def main(tools, stock):
                         else:
                             check(b"distributed" in p.stderr and b"-O2" in p.stderr and
                                   b"-passes=verify" in p.stderr, p.stderr)
-                for flags in (["-o"], ["-passes"], ["-O4"], ["-O3", "--no-such-option"]):
+                for flags in (["-o"], ["-passes"], ["-O4"], ["-O3", "--no-such-option"],
+                              ["--time-passes=invalid"], ["-O3", "--verify-each=bad"],
+                              ["--unroll-count=bad"], ["--unroll-count"],
+                              ["--debug-pass-manager=invalid"], ["--time-passes=invalid", "-"]):
+                    expected = invoke(stock, [stock / "opt", *flags], b"")
                     p = subprocess.run([directory / tool, *flags], stdin=reader,
                                        capture_output=True, timeout=10)
-                    check(p.returncode == 1 and not p.stdout and p.stderr, (tool, flags, p))
+                    check(expected[0] == 1 and (p.returncode, p.stdout, p.stderr) == expected,
+                          (tool, flags, p, expected))
         finally:
             os.close(reader)
             os.close(writer)
