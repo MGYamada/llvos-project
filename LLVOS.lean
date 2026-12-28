@@ -3,6 +3,7 @@ module
 public import LLVOS.Specialize
 public import LLVOS.Launcher
 public import LLVOS.Input
+public import LLVOS.Toolchain
 public import LLVOS.Control.Reference
 public import LLVOS.Control.Replay
 public import LLVOS.Control.Linear

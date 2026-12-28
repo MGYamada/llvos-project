@@ -50,9 +50,12 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
 * The positive build uses `mpicc`, `mpicxx` and `mpiexec` from `MPI_ROOT`,
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
-* [CTest](../CMakeLists.txt) must run all nineteen required suites, including
+* [CTest](../CMakeLists.txt) must run all 22 required suites, including
   [Lake, CMake and CLI version agreement](../tests/version.py),
   [LLVM reader and host parity](../tests/llvm_input.py),
+  [same-name CLI parity](../tests/llvm_cli.py),
+  [distributed bitcode interoperability](../tests/distributed_bitcode.py),
+  [direct and broadcast JIT execution](../tests/lli_distributed.py),
   [worker import, 120 generated integer graphs and ABI 7 replay](../tests/llvm_worker.py),
   [control flow, loan transfers, choices and replay](../tests/control.py),
   [placement and resource admission](../tests/launch.py),
@@ -80,6 +83,37 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   and 3 ranks. If Lean lacks LLVM output, `leanc` emits the worker bitcode
   from Lean-generated C.
 
+## Toolchain measurements
+
+The native job records `build/ci/toolchain-timing.json` and prints it
+in the job log. The Linux builder records `builds/NAME/toolchain-timing.json`
+under the private VM root. Its revision field is the SHA-256 of the
+source archive, checked against the tracked files at the recorded Git
+revision. No latency threshold is used. To repeat on a shared LLVM build,
+with `LLVM_CONFIG` set to the matching `llvm-config`, run
+
+```sh
+python3 -B scripts/benchmark_toolchain.py --llvm "$("$LLVM_CONFIG" --bindir)" \
+  --mpiexec "$(command -v mpiexec)" --revision "$(git rev-parse HEAD)" \
+  --linking shared > build/native/toolchain-timing.json
+```
+
+The [benchmark](../scripts/benchmark_toolchain.py) runs the ordinary
+worker prefix through the stock and LLVOS commands, then checks the full
+program against the reference on three local ranks. It compares a
+source-linked launcher, source and optimized bitcode with both input
+modes, and an O2 executable. Pass `--baseline /path/to/old-worker`
+to use an earlier executable linked from the same example. Such a binary
+may lack phase instrumentation. The report retains the first run, five
+repetitions, their median and range, and per-rank timings on new builds.
+
+Wall time includes command dispatch, MPI startup and shutdown. Rank
+timings start inside the common launcher. They cover input and checking,
+initial distribution, admission, specialization and JIT, and calculation.
+The driver can buffer input before MPI starts. The readiness vote and
+shutdown are outside the five rank timers. Ranks run concurrently, so
+their elapsed times should not be summed.
+
 ## Proofs
 
 ```sh
@@ -106,7 +140,7 @@ without downloading Mathlib.
 ## Private VM qualification
 
 Use a trusted Apple Silicon Mac with the [two-guest prerequisites](multihost.md#build-and-replay)
-and a running Apple container service. Suite 4 also uses LLVM 23.1.7 on
+and a running Apple container service. Suite 5 also uses LLVM 23.1.7 on
 the Mac to check and replay the imported worker. Set `LLVM_CONFIG` if
 the [reader](control.md#ordinary-modules) cannot find it. From a fresh clone, run
 `bash scripts/ci.sh vm`. The job runs the Linux tests, captures cross-host
@@ -140,7 +174,8 @@ a trusted **private** mirror on `main`. Use a dedicated `llvos-vm` runner and
 restrict access to the `vm-qualification` environment. Keep self-hosted
 runners off the public repository, following
 [GitHub's runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
-For [v0.1.2](v0.1.2-release-notes.md#upgrade-and-verification), require
-successful single-host jobs and a fresh [82-job suite 4 campaign](multihost.md#candidate-campaign)
-on the same final `main` revision. Earlier captures remain useful for
-replay testing.
+For the distributed toolchain, require successful single-host jobs and a
+fresh [87-job suite 5 campaign](multihost.md#distributed-input-delivery)
+on the same revision. [v0.1.2](v0.1.2-release-notes.md#upgrade-and-verification)
+used the [82-job suite 4 campaign](multihost.md#candidate-campaign).
+Earlier captures remain useful for replay testing.

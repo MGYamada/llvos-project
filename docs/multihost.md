@@ -17,7 +17,7 @@ below also works during development.
 The opt-in [driver](../scripts/test-apple-mpi.sh) uses the Apple `container`
 CLI on an Apple Silicon Mac. The tested configuration used version 1.6.1,
 Lean 4.36.0, Python 3.9 or later and two Debian trixie ARM64 guests.
-For suite 4, install LLVM 23.1.7 on the Mac as well. The host imports
+For suites 4 and 5, install LLVM 23.1.7 on the Mac as well. The host imports
 the mixed LLVM worker for reference execution and offline replay. The
 driver checks that example before building the guests. Allow
 eight virtual CPUs, 10 GiB of guest memory and about 20 GiB of free disk.
@@ -28,7 +28,8 @@ archive hashes, pins the Debian image index, and uses the project's
 On a Mac with spare memory and limited disk space, set
 `LLVOS_VM_TMPFS=1` before running the driver or `bash scripts/ci.sh vm`.
 This allocates 12 GiB to the builder and 3 GiB to the worker. The builder
-unpacks the toolchains and builds under a memory-backed `/opt`. The
+unpacks the toolchains and builds under a memory-backed `/opt`. Test
+executables use a separate memory-backed `/testwork`. The
 container service, guest transfers, download cache and private evidence
 still need disk space. Both modes use the same builds and checks.
 
@@ -81,6 +82,28 @@ Both guests use `FI_PROVIDER=tcp` and `FI_TCP_IFACE=eth0`. A large
 startup broadcast failed locally on the default MPICH path in this VM.
 The test sets `MPIR_CVAR_CH4_CMA_ENABLE=0` on both guests. Shared Windows
 remain enabled. This setting is specific to this test environment.
+
+## Distributed input delivery
+
+[Suite 5](../tests/multihost.py) keeps all 82 suite 4 jobs and adds five
+2+1 jobs for [the mixed worker](../examples/llvm-worker.llo). Only the
+first guest has the input. The test installs identical copies of the
+`lli` driver and its sibling `llvos-run` on separate root disks. It
+checks that each requested input path is absent on the second guest.
+
+* `lli --llvos-broadcast` runs the source and then an O2 bitcode file.
+  Both jobs must reproduce the reference output and four trace families.
+* A missing file and a readable module with an invalid JIT policy each
+  produce one rank-zero diagnostic and exit 2 within the job timeout.
+  These jobs must have empty stdout and no trace files.
+* A separate job runs a launcher linked from the optimized bitcode.
+  The executable carries its own image and JIT policy.
+
+For a cluster without shared storage, install the two executables and
+their [runtime dependencies](toolchain.md#running-on-multiple-ranks) at
+matching paths. Ensure rank zero can read the input. With a shared
+filesystem use `lli --llvos-per-rank FILE` to require a readable copy
+on every host and coordinate any lookup failure.
 
 ## Recording another allocation
 

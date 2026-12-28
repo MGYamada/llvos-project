@@ -14,7 +14,7 @@ public:
     ~Jit();
     bool live() const { return engine != nullptr; }
     bool dispose();
-    Entry prepare(const std::string &ir);
+    Entry prepare(const std::string &ir, bool o2, int rank);
 };
 
 } // namespace llvos

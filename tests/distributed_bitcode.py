@@ -1,0 +1,162 @@
+"""Single-module LLVOS image preservation across unmodified LLVM tools."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from native import ROOT, check, run
+
+
+def main(tools, stock):
+    cli = tools / "llvos"
+    assembler = tools / "llvm-as"
+    opt = tools / "opt"
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+
+        def image(path):
+            ir, _ = run([stock / "llvm-dis", path, "-o", "-"])
+            check("@llvm.used =" in ir, ir[:500])
+            payload = re.search(r'c"LLVOS\|1\|([PC])\|([02])\|(\d+)\|([^"]+)"', ir)
+            check(payload, ir[:500])
+            kind, policy, length, text = payload.groups()
+            body = re.sub(r'\\([0-9A-Fa-f]{2})', lambda m: chr(int(m.group(1), 16)), text)
+            check(len(body.encode()) == int(length), length)
+            decoded = json.loads(body)
+            check(("control" if kind == "C" else "program") in decoded, kind)
+            return policy, body
+
+        for name in ("control", "llvm-worker"):
+            src = ROOT / f"examples/{name}.llo"
+            path = root / "mixed input.ll"
+            path.write_bytes(src.read_bytes())
+            bc = root / "mixed input.bc"
+            run([assembler, path], env=dict(os.environ, LLVOS_PLACEMENT="invalid"))
+            policy, program = image(bc)
+            check(policy == "0", policy)
+            # Keep a valid LLVM type, byte count and JSON document so
+            # admission must actually decode and recheck the stored image.
+            outer, _ = run([stock / "llvm-dis", bc, "-o", "-"])
+            data = json.loads(program)
+            key, kind = ("control", "C") if "control" in data else ("program", "P")
+            data[key]["launch"] = dict(placement=None, hostLimit=120,
+                                       windows=dict(messages=True, shared=True, rma=True))
+            configured = json.dumps(data, sort_keys=True, separators=(",", ":"))
+            for body, reason in [(configured, "launch options"), (program + " ", "noncanonical")]:
+                payload = f"LLVOS|1|{kind}|0|{len(body.encode())}|{body}"
+                escaped = payload.replace('"', r'\22')
+                value = f'[{len(payload.encode())} x i8] c"{escaped}"'
+                injected = root / "injected.ll"
+                injected.write_text(re.sub(r'\[\d+ x i8\] c"LLVOS\|[^"]*"', lambda _: value, outer))
+                invalid = root / "injected.bc"
+                run([stock / "llvm-as", injected, "-o", invalid])
+                for command in ([cli, "--check", invalid], [opt, "-O2", invalid, "-disable-output"]):
+                    _, why = run(command, success=False)
+                    check(reason in why and "Reassemble" in why, (name, why))
+            reference, _ = run([cli, "--run-ref", src, 3])
+            ir, _ = run([cli, "--emit-llvm", src, 3, 1])
+            for first, second in [(stock, stock), (tools, stock), (stock, tools), (tools, tools)]:
+                expected = "2" if tools in (first, second) else "0"
+                text, temp = root / "roundtrip.ll", root / "roundtrip.bc"
+                stage, final = root / "stage.bc", root / "final.bc"
+                run([first / "opt", "-O2", bc, "-o", stage])
+                run([stock / "llvm-dis", stage, "-o", text])
+                run([stock / "llvm-as", text, "-o", temp])
+                check(image(temp) == ("2" if first == tools else "0", program), name)
+                run([second / "opt", "-O2", temp, "-o", final])
+                run([stock / "opt", "-passes=verify", "-disable-output", final])
+                check(image(final) == (expected, program), (first, second))
+                checked, _ = run([cli, "--check", final, "--json"])
+                check(json.loads(checked)["status"] == "accepted", checked)
+                for file in (text, final):
+                    result, _ = run([cli, "--run-ref", file, 3])
+                    check(result == reference, result)
+                generated, _ = run([cli, "--emit-llvm", final, 3, 1])
+                check(generated == ir, "projection changed")
+            raw = subprocess.check_output([assembler, "-o", "-"], input=src.read_bytes(), timeout=20)
+            streamed = subprocess.check_output([opt, "-O2", "-", "-o", "-"], input=raw, timeout=20)
+            pipe = root / "no-extension"
+            pipe.write_bytes(streamed)
+            check(image(pipe) == ("2", program), "binary pipe changed the image")
+            run([opt, "-O2", src, "-o", temp])
+            check(image(temp) == ("2", program), "opt from source")
+            run([opt, "-S", "-O2", bc, "-o", text])
+            check(run([cli, "--run-ref", text, 3])[0] == reference, "textual opt output")
+            run([assembler, text, "-o", temp])
+            check(image(temp) == ("2", program), "LLVOS reassembly changed the JIT policy")
+
+        original, _ = run([stock / "llvm-dis", bc, "-o", "-"])
+        kept = root / "retained.ll"
+        kept.write_text(original.replace("[1 x ptr] [ptr @__llvos_program]",
+                                         "[2 x ptr] [ptr @__llvos_program, ptr @keep]") +
+                        "\n@keep = private constant i64 6\n")
+        run([opt, "-O2", kept, "-o", temp])
+        check(image(temp) == ("2", program), "unexpected change to checked program")
+        preserved = run([stock / "llvm-dis", temp, "-o", "-"])[0]
+        check("ptr @keep" in preserved and "@keep = private constant i64 6" in preserved, kept)
+        # Split the first source marker across a driver's 64 KiB read boundary.
+        padded = root / "padded.llo"
+        source = src.read_bytes()
+        padded.write_bytes(b";" + b" " * (65533 - source.index(b"llo @boot")) + b"\n" + source)
+        run([assembler, padded, "-o", temp])
+        check(image(temp) == ("0", program), padded)
+
+        # All of these damaged inputs are still valid LLVM, including a
+        # callable main. None may be mistaken for an ordinary host program.
+        bad = root / "damaged.ll"
+        cases = [
+            (original.replace("LLVOS|1", "LLVOS|9"), "container version"),
+            (original.replace("LLVOS|", "BLVOS|"), "signature"),
+            (original.replace("|P|0|", "|C|0|"), "program kind"),
+            (original.replace("|P|0|", "|P|9|"), "policy"),
+            (re.sub(r"\|P\|0\|\d", "|P|0|0", original), "length"),
+            (original.replace("version\\22:8", "version\\22:7"), "version 7"),
+            (original.replace("private constant", "private global"), "constant"),
+            (original.replace("__llvos_program", "renamed_global"), "constant"),
+            (original.replace(", section \"__DATA,__llvos\"", ""), "constant"),
+            (re.sub(r"@llvm.used = .*", "", original), "llvm.used"),
+        ]
+        for changed, reason in cases:
+            check(changed != original, reason)
+            bad.write_text(changed + "\ndefine i32 @main() { ret i32 0 }\n")
+            run([stock / "llvm-as", bad, "-o", temp])
+            for command in ([cli, "--check", temp], [cli, temp, "-o", root / "bad"],
+                            [opt, "-O2", temp, "-o", root / "bad"]):
+                _, err = run(command, success=False)
+                check(reason in err and not (root / "bad").exists(), (reason, err))
+
+        before = bc.read_bytes()
+        for command in ([cli, bc, "-o", bc], [opt, "-O2", bc, "-o", bc]):
+            run(command, success=False)
+            check(bc.read_bytes() == before, "overwrote input")
+        alias = padded.with_suffix(".bc")
+        alias.symlink_to(padded)
+        content = padded.read_bytes()
+        run([assembler, padded], success=False)
+        check(padded.read_bytes() == content, "overwrote input through implicit output")
+        truncated = root / "truncated.bc"
+        truncated.write_bytes(before[:-4])
+        _, err = run([cli, "--check", truncated], success=False)
+        check("bitcode" in err.lower(), err)
+        run([stock / "llvm-link", bc, bc, "-o", temp])
+        _, err = run([cli, "--check", temp], success=False)
+        check("multiple distributed programs" in err, err)
+
+        # Unmarked bitcode also works with the original host linker.
+        host = root / "host.ll"
+        host.write_text("define i32 @main() { ret i32 17 }\n")
+        run([stock / "llvm-as", host, "-o", temp])
+        run([cli, temp, "-o", root / "host"])
+        run([root / "host"], success=False, expected_exit=17)
+        _, err = run([assembler, ROOT / "tests/invalid/partial-cotangent.llo", "-o", temp],
+                     success=False)
+        check("line 10" in err and "close %second" in err, err)
+        print("Checked full-program round trips, policies, pipe I/O, host linking and malformed images")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())

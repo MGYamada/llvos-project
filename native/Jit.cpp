@@ -6,6 +6,7 @@
 #include <llvm-c/Transforms/PassBuilder.h>
 #include <string_view>
 #include <cstdio>
+#include <cstdlib>
 
 namespace llvos {
 
@@ -20,15 +21,20 @@ static void check(LLVMErrorRef error) {
     if (error) throw std::runtime_error(describe(error));
 }
 
-// Keep the optimization pipeline off the orchestration code. Only span
-// loops need worker inlining and target-specific vectorization.
-static void optimizeRanges(LLVMModuleRef module) {
-    std::vector<LLVMValueRef> loops;
+// Only the generated kernels may be optimized. In particular do not run
+// a whole-module O2 pipeline over the MPI callbacks or control graph.
+static bool kernel(LLVMValueRef f, bool o2) {
+    const std::string_view name(LLVMGetValueName(f));
+    return name.find("range") == 0 || name.find("stencil") == 0 ||
+           (o2 && (name.find("worker") == 0 || name.find("edge") == 0));
+}
+
+static void optimize(LLVMModuleRef module, bool o2) {
+    bool found = false;
     for (auto f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
-        const std::string_view name(LLVMGetValueName(f));
-        if (name.find("range") == 0 || name.find("stencil") == 0) loops.push_back(f);
+        if (kernel(f, o2)) { found = true; break; }
     }
-    if (loops.empty()) return;
+    if (!found) return;
 
     LLVMTargetRef target;
     const auto triple = LLVMGetTarget(module);
@@ -47,12 +53,14 @@ static void optimizeRanges(LLVMModuleRef module) {
     if (!machine) throw std::runtime_error("cannot create range optimization target");
     auto options = LLVMCreatePassBuilderOptions();
     auto failure = LLVMRunPasses(module, "always-inline", machine, options);
-    for (auto loop : loops) {
-        if (failure) break;
-        failure = LLVMRunPassesOnFunction(loop,
-            "instcombine<no-verify-fixpoint>,simplifycfg,loop-simplify,loop-vectorize,"
-            "instcombine<no-verify-fixpoint>,simplifycfg",
-            machine, options);
+    const char *pipeline = o2 ?
+        "function-simplification<O2>,loop-simplify,loop-vectorize,slp-vectorizer,"
+        "instcombine<no-verify-fixpoint>,simplifycfg" :
+        "instcombine<no-verify-fixpoint>,simplifycfg,loop-simplify,loop-vectorize,"
+        "instcombine<no-verify-fixpoint>,simplifycfg";
+    // Inlining can remove internal workers. Enumerate live functions afterwards.
+    for (auto f = LLVMGetFirstFunction(module); f && !failure; f = LLVMGetNextFunction(f)) {
+        if (kernel(f, o2)) failure = LLVMRunPassesOnFunction(f, pipeline, machine, options);
     }
     LLVMDisposePassBuilderOptions(options);
     LLVMDisposeTargetMachine(machine);
@@ -72,7 +80,19 @@ bool Jit::dispose() {
     return true;
 }
 
-Entry Jit::prepare(const std::string &ir) {
+static void dump(LLVMModuleRef module, int rank, const char *phase) {
+    const char *dir = std::getenv("LLVOS_JIT_DUMP");
+    if (!dir || !*dir) return;
+    auto path = std::string(dir) + "/rank-" + std::to_string(rank) + "." + phase + ".ll";
+    char *error = nullptr;
+    if (LLVMPrintModuleToFile(module, path.c_str(), &error)) {
+        const std::string reason(error);
+        LLVMDisposeMessage(error);
+        throw std::runtime_error("cannot write " + path + ": " + reason);
+    }
+}
+
+Entry Jit::prepare(const std::string &ir, bool o2, int rank) {
     if (LLVMInitializeNativeTarget() || LLVMInitializeNativeAsmPrinter())
         throw std::runtime_error("failed to initialize the native LLVM target");
     check(LLVMOrcCreateLLJIT(&engine, nullptr));
@@ -96,7 +116,16 @@ Entry Jit::prepare(const std::string &ir) {
     }
     LLVMDisposeMessage(message);
     try {
-        optimizeRanges(module);
+        dump(module, rank, "before");
+        optimize(module, o2);
+        message = nullptr;
+        if (LLVMVerifyModule(module, LLVMReturnStatusAction, &message)) {
+            const std::string reason(message);
+            LLVMDisposeMessage(message);
+            throw std::runtime_error("invalid optimized module: " + reason);
+        }
+        LLVMDisposeMessage(message);
+        dump(module, rank, "after");
     } catch (...) {
         LLVMDisposeModule(module);
         LLVMContextDispose(context);

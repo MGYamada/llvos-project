@@ -49,6 +49,7 @@ reject_incompatible_mpi() {
 
 native() {
     local mpi="${MPI_ROOT:-$PWD/build/deps/mpi}"
+    local linking=shared
     lake build
     lake test
     python3 -B tests/diagnostics.py
@@ -57,9 +58,12 @@ native() {
     export PATH="$mpi/bin:$PATH"
     LLVM_CONFIG="${LLVM_CONFIG:-$(command -v llvm-config || command -v llvm-config-23)}"
     export LLVM_CONFIG
+    echo "LLVM configuration $LLVM_CONFIG"
+    "$LLVM_CONFIG" --version --bindir
     for tool in mpiexec mpicc mpicxx; do
         [[ -x "$mpi/bin/$tool" ]] || fail "Missing $mpi/bin/$tool"
     done
+    "$mpi/bin/mpiexec" --version
     cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
         -DLLVM_CONFIG="$LLVM_CONFIG" -DLLVOS_STATIC_LLVM="${LLVOS_STATIC_LLVM:-OFF}" \
         -DMPI_C_COMPILER="$mpi/bin/mpicc" -DMPIEXEC_EXECUTABLE="$mpi/bin/mpiexec"
@@ -68,6 +72,11 @@ native() {
     python3 -B scripts/check_ctest.py build/ci/ctest.xml
     python3 -B scripts/test_qualification.py
     bash concept/test.sh
+    if [[ "${LLVOS_STATIC_LLVM:-OFF}" == ON ]]; then linking=static; fi
+    python3 -B scripts/benchmark_toolchain.py --llvm "$("$LLVM_CONFIG" --bindir)" \
+        --mpiexec "$mpi/bin/mpiexec" --revision "$revision" --linking "$linking" \
+        > build/ci/toolchain-timing.json
+    cat build/ci/toolchain-timing.json
 }
 
 proofs() {

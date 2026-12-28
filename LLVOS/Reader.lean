@@ -98,6 +98,17 @@ def check (bytes : ByteArray) : IO (Except Diagnostic Unit) := do
   IO.FS.withTempDir fun dir => do
     return (← assemble t bytes dir false).map (fun _ => ())
 
+def disassemble (bytes : ByteArray) : IO (Except Diagnostic ByteArray) := do
+  let t ← tools
+  IO.FS.withTempDir fun dir => do
+    let bc := dir / "input.bc"
+    let ir := dir / "output.ll"
+    IO.FS.writeBinFile bc bytes
+    let r ← invoke (t.bin / "llvm-dis") #[bc.toString, "-o", ir.toString]
+    if r.exitCode != 0 then
+      return .error <| diagnostic .syntaxError (r.stderr.replace bc.toString "<input>").trimAscii.toString
+    return .ok (← IO.FS.readBinFile ir)
+
 /-- Parse mixed modules with the same verifier. Only the canonicalized
     function bodies used as workers enter the subset importer. -/
 def canonical (text : String) (fallback : Option Diagnostic := none) : IO (Except Diagnostic String) := do

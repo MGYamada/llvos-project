@@ -1,0 +1,145 @@
+#include "Bitcode.hpp"
+#include "Detection.hpp"
+#include <llvm-c/Analysis.h>
+#include <llvm-c/IRReader.h>
+#include <stdexcept>
+
+namespace llvos {
+namespace {
+
+constexpr auto name = programName;
+constexpr auto section = programSection;
+constexpr std::string_view magic = "LLVOS|";
+
+[[noreturn]] void invalid(const std::string &reason) {
+    throw std::runtime_error("invalid LLVOS bitcode: " + reason +
+                             ". Reassemble the source with LLVOS llvm-as");
+}
+
+std::string pack(const Program &program) {
+    const char kind = program.image.compare(0, 11, "{\"control\":") == 0 ? 'C' : 'P';
+    return "LLVOS|1|" + std::string(1, kind) + (program.o2 ? "|2|" : "|0|") +
+           std::to_string(program.image.size()) + "|" + program.image;
+}
+
+Program unpack(std::string_view bytes) {
+    auto field = [&]() {
+        const auto end = bytes.find('|');
+        if (end == bytes.npos) invalid("truncated header");
+        auto part = bytes.substr(0, end);
+        bytes.remove_prefix(end + 1);
+        return part;
+    };
+    if (field() != "LLVOS") invalid("missing signature");
+    if (field() != "1") invalid("unsupported container version");
+    const auto kind = field(), policy = field(), size = field();
+    if (policy != "0" && policy != "2") invalid("unknown JIT policy");
+    if (size != std::to_string(bytes.size()) || bytes.empty()) invalid("wrong image length");
+    if (bytes.find('\0') != bytes.npos) invalid("embedded zero byte");
+    Program program{std::string(bytes), policy == "2"};
+    if (kind != (bytes.substr(0, 11) == "{\"control\":" ? "C" : "P"))
+        invalid("wrong program kind");
+    return program;
+}
+
+std::string take(char *message) {
+    if (!message) return "invalid LLVM module";
+    std::string result(message);
+    LLVMDisposeMessage(message);
+    return result;
+}
+
+} // namespace
+
+Bitcode::~Bitcode() {
+    if (module) LLVMDisposeModule(module);
+    if (context) LLVMContextDispose(context);
+}
+
+void Bitcode::verify() const {
+    char *message = nullptr;
+    if (LLVMVerifyModule(module, LLVMReturnStatusAction, &message)) invalid(take(message));
+    LLVMDisposeMessage(message);
+}
+
+std::optional<Program> Bitcode::read(const std::string &bytes) {
+    if (!mightBeModule(bytes)) return {};
+    context = LLVMContextCreate();
+    auto buffer = LLVMCreateMemoryBufferWithMemoryRange(bytes.c_str(), bytes.size(), "<input>", 1);
+    char *message = nullptr;
+    const bool failed = LLVMParseIRInContext2(context, buffer, &module, &message);
+    LLVMDisposeMemoryBuffer(buffer);
+    if (failed) {
+        if (bytes.find(name) != bytes.npos && (bytes.find(section) != bytes.npos ||
+            (bitcodeMagic(bytes) && bytes.find("llvm.used") != bytes.npos)))
+            invalid(take(message));
+        LLVMDisposeMessage(message);
+        return {};
+    }
+    std::optional<Program> result;
+    for (auto g = LLVMGetFirstGlobal(module); g; g = LLVMGetNextGlobal(g)) {
+        const auto init = LLVMGetInitializer(g);
+        std::string_view data;
+        if (init && LLVMIsConstantString(init)) {
+            size_t length = 0;
+            const char *p = LLVMGetAsString(init, &length);
+            data = {p, length};
+        }
+        const char *placement = LLVMGetSection(g);
+        const bool tagged = placement && std::string_view(placement) == section;
+        const bool named = g == LLVMGetNamedGlobal(module, name);
+        const bool marked = data.substr(0, magic.size()) == magic;
+        // Two independent markers distinguish a malformed LLVOS module
+        // from an ordinary LLVM global that shares just one marker.
+        if (int(tagged) + int(named) + int(marked) < 2) continue;
+        if (carrier) invalid("multiple distributed programs in one module");
+        if (!tagged || !named || !LLVMIsGlobalConstant(g) || LLVMIsThreadLocal(g) ||
+            LLVMGetLinkage(g) != LLVMPrivateLinkage || data.empty())
+            invalid("malformed program constant");
+        carrier = g;
+        result = unpack(data);
+    }
+    if (!carrier) return {};
+    verify();
+    const auto used = LLVMGetNamedGlobal(module, "llvm.used");
+    const auto refs = used ? LLVMGetInitializer(used) : nullptr;
+    if (refs && LLVMGetLinkage(used) == LLVMAppendingLinkage) {
+        for (int i = 0; i < LLVMGetNumOperands(refs); ++i)
+            if (LLVMGetOperand(refs, i) == carrier) return result;
+    }
+    invalid("missing @llvm.used reference");
+}
+
+void Bitcode::create(const Program &program, const std::string &source) {
+    context = LLVMContextCreate();
+    module = LLVMModuleCreateWithNameInContext("llvos", context);
+    LLVMSetSourceFileName(module, source.data(), source.size());
+    const auto data = pack(program);
+    const auto init = LLVMConstStringInContext2(context, data.data(), data.size(), 1);
+    carrier = LLVMAddGlobal(module, LLVMTypeOf(init), name);
+    LLVMSetInitializer(carrier, init);
+    LLVMSetGlobalConstant(carrier, 1);
+    LLVMSetLinkage(carrier, LLVMPrivateLinkage);
+    LLVMSetSection(carrier, section);
+    auto refs = LLVMConstArray2(LLVMPointerTypeInContext(context, 0), &carrier, 1);
+    auto used = LLVMAddGlobal(module, LLVMTypeOf(refs), "llvm.used");
+    LLVMSetInitializer(used, refs);
+    LLVMSetLinkage(used, LLVMAppendingLinkage);
+    LLVMSetSection(used, "llvm.metadata");
+    verify();
+}
+
+void Bitcode::setO2(const Program &program) {
+    const auto data = pack(program);
+    const auto value = LLVMConstStringInContext2(context, data.data(), data.size(), 1);
+    if (LLVMTypeOf(value) != LLVMTypeOf(LLVMGetInitializer(carrier)))
+        invalid("changed image length");
+    LLVMSetInitializer(carrier, value);
+    verify();
+}
+
+std::string Bitcode::ir() const {
+    return take(LLVMPrintModuleToString(module));
+}
+
+} // namespace llvos

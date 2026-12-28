@@ -1,0 +1,119 @@
+#include "Command.hpp"
+#include <cerrno>
+#include <cstdlib>
+#include <stdexcept>
+#include <system_error>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+namespace llvos::cli {
+
+// The pair can be copied together to a compute node with a different
+// filesystem layout. Never look up the runner on the user's PATH.
+fs::path driver() {
+#ifdef __APPLE__
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> path(size);
+    if (_NSGetExecutablePath(path.data(), &size)) throw std::runtime_error("cannot locate LLVOS tools");
+    return fs::canonical(path.data());
+#else
+    return fs::canonical("/proc/self/exe");
+#endif
+}
+
+[[noreturn]] void execute(const fs::path &path, Args args) {
+    std::error_code ec;
+    if (fs::equivalent(path, driver(), ec))
+        throw std::runtime_error("recursive LLVM tool selection: " + path.string());
+    std::vector<char *> argv;
+    for (auto &s : args) argv.push_back(s.data());
+    argv.push_back(nullptr);
+    execv(path.c_str(), argv.data());
+    throw std::system_error(errno, std::generic_category(), "cannot execute " + path.string());
+}
+
+[[noreturn]] void stock(Args args, const std::string &tool) {
+    const auto path = fs::path(LLVOS_LLVM_BIN) / tool;
+    std::error_code ec;
+    if (fs::equivalent(path, driver().parent_path() / "llvos-driver", ec))
+        throw std::runtime_error("recursive LLVM tool selection: " + path.string());
+    if (args.front().find('/') != std::string::npos) args.front() = path.string();
+    execute(path, std::move(args));
+}
+
+// This is not a second LLVM option parser. Only intercept unambiguous
+// single-input invocations. Let LLVM handle informational flags, response
+// files, other tool modes, diagnostics and the complete ordinary CLI.
+Options options(const Args &args, const std::string &tool) {
+    Options result;
+    bool positional = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+        auto arg = args[i];
+        if (!positional && arg == "--") { positional = true; continue; }
+        if (!positional && !arg.empty() && arg.front() == '@') {
+            result.passthrough = true;
+            break;
+        }
+        if (positional || arg.size() < 2 || arg.front() != '-') {
+            if (result.input) result.passthrough = true;
+            result.input = i;
+            if (tool == "lli") {
+                // Everything after the input belongs to the user's main.
+                if (i + 1 != args.size()) result.unsupported = true;
+                break;
+            }
+            continue;
+        }
+        if (arg[1] == '-') arg.erase(0, 1);
+        if (arg == "-llvos-broadcast" && tool == "lli") {
+            result.broadcast = true;
+        } else if (arg == "-llvos-per-rank" && tool == "lli") {
+            result.perRank = true;
+        } else if (arg == "-o" && tool != "lli" && i + 1 < args.size()) {
+            result.output = args[++i];
+        } else if (arg.compare(0, 3, "-o=") == 0 && tool != "lli") {
+            result.output = arg.substr(3);
+        } else if (tool == "opt" && (arg == "-O2" || arg == "-passes=default<O2>")) {
+            result.o2 = true;
+        } else if ((tool == "opt" && (arg == "-S" || arg == "-passes=verify")) ||
+                   (tool == "lli" && arg == "-jit-kind=orc") ||
+                   (tool != "lli" && (arg == "-disable-output" || arg == "-f")) ||
+                   (tool == "llvm-as" && arg == "-module-hash")) {
+            continue;
+        } else if (arg == "-help" || arg == "-h" || arg == "-version" ||
+                   arg.compare(0, 5, "-help") == 0 || arg == "-print-passes") {
+            result.passthrough = true;
+            break;
+        } else {
+            // Do not consume an option value as an input file.
+            if (arg == "-passes" || arg == "-load" || arg == "-load-pass-plugin" ||
+                arg == "-entry-function" || arg == "-jit-kind" || arg == "-mtriple" ||
+                arg == "-mcpu" || arg == "-march" || arg == "-data-layout") ++i;
+            result.unsupported = true;
+        }
+    }
+    if (result.unsupported && !result.input) result.passthrough = true;
+    return result;
+}
+
+void requireSupported(const Options &opts) {
+    if (opts.broadcast && opts.perRank)
+        throw std::runtime_error("choose either --llvos-broadcast or --llvos-per-rank");
+    if (opts.unsupported || opts.passthrough)
+        throw std::runtime_error("unsupported arguments for a distributed program; "
+                                 "use llvm-as, opt -O2 or lli [--llvos-broadcast|--llvos-per-rank] FILE");
+}
+
+[[noreturn]] void launch(const Options &opts, const std::string &file) {
+    requireSupported(opts);
+    if (opts.perRank && file == "-")
+        throw std::runtime_error("--llvos-per-rank requires a file. Use --llvos-broadcast - for stdin");
+    setenv("LLVOS_LINK_CONFIG", LLVOS_LINK_CONFIG, 0);
+    const auto mode = opts.broadcast ? "--llvos-broadcast" : opts.perRank ? "--llvos-per-rank" : "--stdin";
+    execute(driver().parent_path() / "llvos-run", {"lli", mode, file});
+}
+
+} // namespace llvos::cli
