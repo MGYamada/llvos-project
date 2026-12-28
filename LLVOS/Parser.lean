@@ -138,14 +138,16 @@ private def calculation (env : Registers) (dst : String) (rhs : List String) :
     let ty ← scalarType ty
     unless ty.isFloat do throw <| diagnostic .typeMismatch "sqrt requires f32 or f64"
     return (.sqrt ty (← operand env ty x), ty)
-  | ["fcmp", "olt", ty, x, ",", y] =>
-    let ty ← scalarType ty
-    unless ty.isFloat do throw <| diagnostic .typeMismatch "fcmp olt needs f32 or f64 operands"
-    return (.olt ty (← operand env ty x) (← operand env ty y), .i64)
   | ["fcmp", pred, ty, x, ",", y] =>
-    let hint := if pred == "ogt" then s!"Swap the operands and use 'fcmp olt {ty} {y}, {x}'"
-      else "LLO workers support 'fcmp olt TYPE VALUE, VALUE'"
-    throw <| diagnostic .invalidArgument s!"unsupported fcmp predicate '{pred}'" [x, y] (some hint)
+    -- Only diagnose LLO predicates here. An integer-signature LLVM
+    -- worker can still contain a comparison of float or double literals.
+    let ty ← scalarType ty
+    unless ty.isFloat do throw <| diagnostic .typeMismatch s!"fcmp {pred} needs f32 or f64 operands"
+    unless pred == "olt" do
+      let hint := if pred == "ogt" then s!"Swap the operands and use 'fcmp olt {ty} {y}, {x}'"
+        else "LLO workers support 'fcmp olt TYPE VALUE, VALUE'"
+      throw <| diagnostic .invalidArgument s!"unsupported fcmp predicate '{pred}'" [x, y] (some hint)
+    return (.olt ty (← operand env ty x) (← operand env ty y), .i64)
   | [op, ty, x, ",", y] =>
     let name := ty
     let ty ← scalarType ty
@@ -159,6 +161,9 @@ private def calculation (env : Registers) (dst : String) (rhs : List String) :
       throw <| diagnostic .typeMismatch s!"{op} requires i64, got {ty}" []
         (some "Use i64 operands or a floating operation such as 'fadd', 'fsub', 'fmul' or 'fdiv'")
     let step := Calculation.binary intOp (← operand env ty x) (← operand env ty y)
+    -- A call returning a literal is inlined as an alias. The source
+    -- count must still be written as a literal, even for such a call.
+    if intOp == .lshr && y.startsWith "%" then throw <| shiftError dst op name x y 64
     step.checkShift.mapError fun _ => shiftError dst op name x y 64
     return (step, ty)
   | [op, src, x, "to", dst] =>
