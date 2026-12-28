@@ -2,6 +2,7 @@ module
 
 public import LLVOS.Control.Reference
 public import LLVOS.Control.Specialize
+public import LLVOS.Control.Template
 public import LLVOS.Host.VerifyTrace
 
 public section
@@ -31,11 +32,15 @@ def Mode.recordedGraph (mode : Mode) (directory : System.FilePath) : IO Bool := 
     let marker := "{\"control\":".toUTF8
     return (← h.read marker.size.toUSize) == marker
 
-private def family (p : Checked) (n : Nat) (dir : System.FilePath)
+private def images (p : Checked) (invocation : Option Invocation) : List (Nat × String) :=
+  if let some i := invocation then [(Template.version, i.encode)]
+  else
+    let current := [(CheckedProgram.imageVersion, p.code.encode)]
+    if p.needsV9 then current else current ++ [(8, p.code.encodeAt 8)]
+
+private def family (accepted : List (Nat × String)) (n : Nat) (dir : System.FilePath)
     (kind : RankTrace.Kind) (veto := false) : IO (Family n) :=
-  let current := [(CheckedProgram.imageVersion, p.code.encode)]
-  let images := if p.needsV9 then current else current ++ [(8, p.code.encodeAt 8)]
-  RankTrace.readImages images n kind dir veto
+  RankTrace.readImages accepted n kind dir veto
 
 private def same (x y : Family n) : IO Unit := do
   unless x.id == y.id do throw (IO.userError "traces belong to different runs")
@@ -129,24 +134,27 @@ private def activeLife (run : Reference.Run) (f : Family n) : IO (Active run f) 
   let proof ← IO.ofExcept (Lifetime.certify run.path .success f.domains streams f.id.version)
   return ⟨⟨{f with events := streams}, proof⟩, events.down, fun r => by simp [streams, rows]⟩
 
-private def veto (p : Checked) (n : Nat) (directory : System.FilePath) (hosts : Bool) : IO String := do
+private def veto (p : Checked) (accepted : List (Nat × String)) (n : Nat)
+    (directory : System.FilePath) (hosts : Bool) : IO String := do
   -- Preparation can fail before placement or any branch was evaluated.
   let base := p.program
   let policy := if p.code.usesShared then some {base.policy with discover? := some true} else base.launch?
   let empty ← IO.ofExcept ({base with ops := #[], launch? := policy} : Program).check
-  let f ← family p n directory .lifetime
+  let f ← family accepted n directory .lifetime
   let lifetime ← life empty f .rejected
   let files ← directory.readDir
   for kind in [RankTrace.Kind.window, .protocol] do
-    if files.any (·.fileName.endsWith kind.suffix) then same f (← family p n directory kind true)
-  if hosts then discard <| IO.ofExcept (Host.attach lifetime (← family p n directory .host))
+    if files.any (·.fileName.endsWith kind.suffix) then same f (← family accepted n directory kind true)
+  if hosts then discard <| IO.ofExcept (Host.attach lifetime (← family accepted n directory .host))
   return s!"verified coordinated rejection on {n} ranks, {n} finalizations"
 
-def verify (p : Checked) (n : Nat) (directory : System.FilePath) (mode : Mode) : IO String := do
+def verify (p : Checked) (n : Nat) (directory : System.FilePath) (mode : Mode)
+    (invocation : Option Invocation := none) : IO String := do
+  let accepted := images p invocation
   if mode == .rejected || mode == .hostsRejected then
-    return ← veto p n directory (mode == .hostsRejected)
+    return ← veto p accepted n directory (mode == .hostsRejected)
+  let f ← family accepted n directory mode.first
   let run ← IO.ofExcept (Reference.run p n)
-  let f ← family p n directory mode.first
   -- Recheck the prospective storage budget for every feasible branch.
   discard <| IO.ofExcept (project p n 0 f.domains)
   if mode == .lifetime then
@@ -157,14 +165,14 @@ def verify (p : Checked) (n : Nat) (directory : System.FilePath) (mode : Mode) :
     return s!"verified {n} ranks on the selected path"
   let matched ← IO.ofExcept (protocol run f)
   if mode == .protocol then return s!"verified control and process protocol on {n} ranks"
-  let w ← family p n directory .window
+  let w ← family accepted n directory .window
   let evidence ← IO.ofExcept (Window.Native.certify run.path w.domains w.events w.id.version)
   let linked ← CombinedTrace.combine matched.data ⟨w.id, w.domains, w.events, evidence⟩
   if mode == .both then return s!"verified both protocols on {n} ranks, control path matched"
-  let l ← family p n directory .lifetime
+  let l ← family accepted n directory .lifetime
   let full ← CombinedTrace.withLifetime linked (← activeLife run l).data
   if mode == .hosts then
-    let attached ← IO.ofExcept (Host.attach full.lifetime (← family p n directory .host))
+    let attached ← IO.ofExcept (Host.attach full.lifetime (← family accepted n directory .host))
     discard <| IO.ofExcept (Host.checkAccess attached.placement.hosts w.events)
   return s!"verified both protocols and lifetimes on {n} ranks, control path matched"
 

@@ -107,6 +107,20 @@ def main(tools, stock, mpi):
             check("verified" in report, report)
             return rows(out)
 
+        # Clang's -O2 describes the producer of the worker. The distributed
+        # JIT policy must still be independently selectable and replayable.
+        fixture = ROOT / "tests/fixtures/clang"
+        twice = root / "twice.llo"
+        plain, fast = root / "twice.bc", root / "twice-o2.bc"
+        for ir in ("linux.ll", "macos-o0.ll"):
+            twice.write_text((fixture / ir).read_text() + (fixture / "boot.llo").read_text())
+            run([assembler, twice, "-o", plain], env=env)
+            run([opt, "-O2", plain, "-o", fast], env=env)
+            for program, o2 in [(twice, False), (plain, False), (fast, True)]:
+                actual = compare(twice, 3, [lli, "--llvos-broadcast", program], o2, replay=program)
+                check([actual[i % 3, i][0][1] for i in range(5)] == [0, 2, 4, 6, 8], actual)
+                check(actual[0, 0][1:] == [(4, 20), (5, 0), (6, 2**64 - 2)], actual)
+
         src = examples / "llvm-worker.llo"
         bc, optimized = root / "plain.bc", root / "o2.bc"
         run([assembler, src, "-o", bc], env=env)
@@ -205,10 +219,14 @@ def main(tools, stock, mpi):
             shutil.copyfile(tools / target, remote / target)
             (remote / target).chmod(0o755)
         missing = root / "missing"
+        # A standalone pair must also work on the node that reads mixed
+        # source. Its parent is not an SDK, even if a namesake file exists.
+        (root / "llvos.llvm").write_text(f"{missing}\ncc\n")
+        pair_env = {k: v for k, v in env.items() if k != "LLVM_CONFIG"}
         for file in (src, large):
-            args = [mpi, "-n", 1, lli, "--llvos-broadcast", file, ":", "-n", 2, "env",
+            args = [mpi, "-n", 1, remote / "llvos-lli", "--llvos-broadcast", file, ":", "-n", 2, "env",
                     "LLVM_CONFIG=/missing", remote / "llvos-lli", "--llvos-broadcast", missing]
-            out, err = run(args, cwd=empty, env=env)
+            out, err = run(args, cwd=empty, env=pair_env)
             ref, _ = run([cli, "--run-ref", file, 3], env=env)
             check(not err and rows(ref) == rows(out), (out[:350], err))
 
@@ -217,6 +235,8 @@ def main(tools, stock, mpi):
             check(not out and err.count(reason) == 1, (command, out, err))
             return err
 
+        refuse(["-n", 3, "env", "LLVM_CONFIG=/missing", remote / "llvos-lli",
+                "--llvos-broadcast", src], "Set LLVM_CONFIG")
         for flag in ([], ["--llvos-broadcast"]):
             refuse(["-n", 3, lli, *flag, ROOT / "tests/invalid/partial-cotangent.llo"], "close %second")
         refuse(["-n", 3, lli, "--llvos-broadcast", missing], "cannot open input")

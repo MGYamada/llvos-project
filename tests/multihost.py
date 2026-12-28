@@ -26,7 +26,8 @@ BUILD = PROJECT / "build/native"
 LAYOUTS = [(1,), (2,), (1, 1), (2, 1)]
 TRACES = ("WINDOW", "PROTOCOL", "LIFETIME", "HOST")
 PROBES = {"window": "mpi", "protocol": "protocol", "lifetime": "lifetime", "fp": "protocol"}
-SUITE = 5
+SUITE = 6
+JIT_KEYS = ("lli", "profile-lli")
 POLICIES = {
     "moved": {"LLVOS_PLACEMENT": "2,2,0,2,2", "LLVOS_HOST_LIMIT_BYTES": "40"},
     "decision": {"LLVOS_PLACEMENT": "3,0,2,3,0"},
@@ -298,7 +299,7 @@ class Campaign:
 
     def executable(self, key):
         # Preserve the suite 5 capture key so earlier jobs still replay.
-        return self.work / ("llvos-lli" if key == "lli" else key)
+        return self.work / ("llvos-lli" if key in JIT_KEYS else key)
 
     def prepare(self, name, key, probe, delivery):
         src = self.out / (key + ".llo")
@@ -337,14 +338,16 @@ class Campaign:
         return binary
 
     def job(self, key, name, slots, probe, veto=None, fault=None, plain=False, policy=None,
-            delivery=None):
+            delivery=None, length=None):
         settings = POLICIES[policy] if policy else {}
         label = "-".join(filter(None, (key, "+".join(map(str, slots)), veto, fault,
-                                      "plain" if plain else None, policy, delivery)))
+                                      "plain" if plain else None, policy, delivery,
+                                      f"N{length}" if length is not None else None)))
         if self.replaying:
             stored = self.report["jobs"][self.checked]
             check(stored.get("policy", {}) == settings, f"wrong launch policy in {label}")
             check(stored.get("delivery") == delivery, f"wrong delivery in {label}")
+            check(stored.get("length") == length, f"wrong boot argument in {label}")
             check((stored["label"], stored["name"], stored["binary"], tuple(stored["slots"]),
                    stored["probe"], stored["veto"], stored["fault"], stored["plain"]) ==
                   (label, name, key, slots, probe, veto, fault, plain), label)
@@ -354,8 +357,8 @@ class Campaign:
             self.checked += 1
             return
         exe = self.prepare(name, key, probe, delivery)
-        arguments = []
-        if key == "lli":
+        arguments = [] if length is None else [f"--llvos-arg=N={length}"]
+        if key in JIT_KEYS:
             suffix = {"source": ".llo", "bitcode": ".bc", "missing": ".missing",
                       "corrupt": ".corrupt.bc"}[delivery]
             path = self.work / (key + suffix)
@@ -369,7 +372,7 @@ class Campaign:
                 execute(self.leader, "test", "!", "-e", path)
             else:
                 execute(self.leader, "test", "-f", path)
-            arguments = ["--llvos-broadcast", path]
+            arguments = ["--llvos-broadcast", *arguments, path]
         capture = self.out / label
         capture.mkdir()
         target = self.work / label
@@ -399,6 +402,8 @@ class Campaign:
                    seconds=round(time.monotonic() - start, 3), veto=veto, fault=fault)
         if delivery:
             job["delivery"] = delivery
+        if length is not None:
+            job["length"] = length
         self.report["jobs"].append(job)
         self.save()
         check(codes == [2 if veto else 0] + [0] * len(slots), job)
@@ -433,7 +438,7 @@ class Campaign:
               "inconsistent binary hashes")
         check(hashlib.sha256(src.read_bytes()).hexdigest() == identity["source"], src)
         check(job["codes"] == [2 if veto else 0] + [0] * len(slots), job)
-        if job["binary"] == "lli":
+        if job["binary"] in JIT_KEYS:
             runner = identity["runner"]
             check(set(runner) == set(digests) and len(set(runner.values())) == 1, runner)
             if veto == "input":
@@ -452,7 +457,8 @@ class Campaign:
             job["verification"] = "PMPI lifetime calls unchanged with all LLVOS recorders off"
             print(f"{label}  {job['verification']}", flush=True)
             return
-        multi = [COMPILER, "--check-multihost-traces", src, n, capture]
+        args = [f"--llvos-arg=N={job['length']}"] if "length" in job else []
+        multi = [COMPILER, "--check-multihost-traces", src, n, capture, *args]
         env = dict(BASE_ENV, **job.get("policy", {}))
         if veto:
             reason = {"forced": "cannot reach all owners", "budget": "needs 80 arena bytes",
@@ -461,7 +467,7 @@ class Campaign:
             check(out == "" and reason in err, job)
             report, _ = run(multi + ["--rejected"], env=env)
         else:
-            reference, _ = run([COMPILER, "--run-ref", src, n], env=env)
+            reference, _ = run([COMPILER, "--run-ref", src, n, *args], env=env)
             check(rows(out) == rows(reference) and not err, (job, reference))
             job["reference"] = reference
             if fault:
@@ -475,7 +481,7 @@ class Campaign:
                     for r in range(n):
                         check(lines(capture, r, "pmpi")[-2:] == ["finalize", "finalized"], r)
             elif len(slots) == 1:
-                report, _ = run([COMPILER, "--check-traces", src, n, capture, "--lifetime"], env=env)
+                report, _ = run([COMPILER, "--check-traces", src, n, capture, "--lifetime", *args], env=env)
                 _, message = run(multi, success=False, env=env)
                 check("at least two distinct hosts" in message, message)
             else:
@@ -501,6 +507,11 @@ class Campaign:
             if name == "llvm-worker":
                 check(rows(out) == {(0, 0): [(0, 0), (4, 20)], (1, 1): [(0, 1)],
                                     (2, 2): [(0, 3)]}, out)
+            if name == "profile":
+                values = [(3, "f0x40a544ec3a9a7344"), (5, "f0x40b37d82b2245ead")]
+                check(rows(out) == {(0, 0): values[:job["length"] // 256]}, out)
+                header = json.loads(lines(capture, 0, "llvproto")[2])
+                check(header["binding"]["value"] == job["length"], label)
             if name == "placed":
                 expected = {(rank, pid): [(9, rank)] for pid, rank in enumerate([2, 2, 0, 2, 2])}
                 expected[2, 0].insert(0, (5, 10))
@@ -545,6 +556,8 @@ class Campaign:
             check(c["flow-sync"] == syncs, c)
         if name == "llvm-worker":
             check(c["messages"] == 1, c)
+        if name == "profile":
+            check(c["get"] + c["messages"] > 0, c)
         if name == "feedback":
             check(c["root"] == 2 and c["reduce"] == 4, c)
         if name in ("cotangent", "reversed", "shared-add"):
@@ -638,6 +651,10 @@ class Campaign:
                 jobs.append(("lli", "llvm-worker", (2, 1), None,
                              dict(delivery=delivery, veto="input" if delivery in ("missing", "corrupt") else None)))
             jobs.append(("from-bc", "llvm-worker", (2, 1), None, dict(delivery="deployed")))
+        if suite >= 6:
+            for key, delivery in [("profile-lli", "bitcode"), ("profile-deployed", "deployed")]:
+                for length in (256, 512):
+                    jobs.append((key, "profile", (2, 1), None, dict(delivery=delivery, length=length)))
         return jobs
 
     def run(self):
@@ -651,7 +668,7 @@ class Campaign:
             if not self.replaying and remaining[key] == 0:
                 for guest in self.guests:
                     execute(guest.name, "unlink", self.executable(key))
-                    if key == "lli":
+                    if key in JIT_KEYS:
                         execute(guest.name, "unlink", self.work / "llvos-run")
         failures = damaged(COMPILER, self.out, BASE_ENV)
         if self.replaying:

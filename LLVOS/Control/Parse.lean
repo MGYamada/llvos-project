@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.Control.Check
+public import LLVOS.Control.Template
 public import LLVOS.Mixed
 
 public section
@@ -150,8 +151,33 @@ private def body (b : SSA.Text.Block) (regs labels choices buffers : Names) (pre
   let term ← b.term.check (SSA.Text.terminator regs labels b.term.words)
   return (⟨phis, code, term⟩, steps, transfers)
 
+/-- Introduce the parameter as the first immutable scalar definition.
+    Template.capture removes this temporary definition from the image.
+    Do not make every i64 resource operand a runtime parameter. -/
+private def parameterize (bs : Array SSA.Text.Block) (name : String) :
+    Except Diagnostic (Array SSA.Text.Block) := do
+  for b in bs do
+    if b.name == name then
+      throw <| (diagnostic .duplicateName s!"block label conflicts with @boot parameter {name}" [name]).onLine b.term.number
+    for l in b.body do
+      if !l.words.contains name then continue
+      if (result l.words).any (·.1 == name) then
+        throw <| (diagnostic .duplicateName s!"cannot redefine read-only @boot parameter {name}" [name]).onLine l.number
+      match l.words with
+      | [_, "=", "alloc", _, n, "across", "all"] => if n == name then continue
+      | _ :: "=" :: op :: _ => if SSA.Text.scalar op || op == "phi" then continue
+      | _ => pure ()
+      throw <| (diagnostic .invalidArgument s!"unsupported use of @boot parameter {name}" [name]
+        (some s!"Use '{name}' as the length of 'alloc TYPE {name} across all' or in integer control arithmetic")).onLine l.number
+  return bs.modify 0 fun b =>
+    let init : Line := ⟨b.term.number, [name, "=", "add", "i64", "0", ",", "0"]⟩
+    { b with body := #[init] ++ b.body }
+
 def parse (s : Mixed.Source) : Except Diagnostic Syntax := do
   let bs ← SSA.Text.blocks s.source.boot
+  let bs ← match s.parameter with
+    | some name => parameterize bs name
+    | none => pure bs
   let labels ← SSA.Text.labels bs
   for b in bs do
     if ["%rank", "%size", "%nodes", "%pid", "%index"].contains b.name then

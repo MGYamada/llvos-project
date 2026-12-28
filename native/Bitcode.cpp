@@ -10,6 +10,7 @@ namespace {
 constexpr auto name = programName;
 constexpr auto section = programSection;
 constexpr std::string_view magic = "LLVOS|";
+constexpr auto callTable = "llvos.calls.v1";
 
 [[noreturn]] void invalid(const std::string &reason) {
     throw std::runtime_error("invalid LLVOS bitcode: " + reason +
@@ -17,8 +18,7 @@ constexpr std::string_view magic = "LLVOS|";
 }
 
 std::string pack(const Program &program) {
-    const char kind = program.image.compare(0, 11, "{\"control\":") == 0 ? 'C' : 'P';
-    return "LLVOS|1|" + std::string(1, kind) + (program.o2 ? "|2|" : "|0|") +
+    return "LLVOS|1|" + std::string(program.kind()) + (program.o2 ? "|2|" : "|0|") +
            std::to_string(program.image.size()) + "|" + program.image;
 }
 
@@ -53,7 +53,7 @@ Program unpack(std::string_view bytes) {
     if (bytes.find('\0') != bytes.npos) invalid("embedded zero byte");
     checkDepth(bytes);
     Program program{std::string(bytes), policy == "2"};
-    if (kind != (bytes.substr(0, 11) == "{\"control\":" ? "C" : "P"))
+    if (kind != program.kind())
         invalid("wrong program kind");
     return program;
 }
@@ -126,7 +126,27 @@ std::optional<Program> Bitcode::read(const std::string &bytes) {
     invalid("missing @llvm.used reference");
 }
 
-void Bitcode::create(const Program &program, const std::string &source) {
+// Only the inspection command reads these optional display hints. Invalid
+// metadata must not affect program admission or the unpack framing.
+std::string_view Bitcode::callNotes() const {
+    if (LLVMGetNamedMetadataNumOperands(module, callTable) != 1) return {};
+    LLVMValueRef node = nullptr, value = nullptr;
+    LLVMGetNamedMetadataOperands(module, callTable, &node);
+    if (!node || LLVMGetMDNodeNumOperands(node) != 1) return {};
+    LLVMGetMDNodeOperands(node, &value);
+    if (!value || !LLVMIsAMDString(value)) return {};
+    unsigned count = 0;
+    const char *bytes = LLVMGetMDString(value, &count);
+    if (!bytes || !count) return {};
+    const std::string_view text(bytes, count);
+    for (unsigned char c : text)
+        if (c < ' ' || c > '~') return {};
+    try { checkDepth(text); }
+    catch (const std::runtime_error &) { return {}; }
+    return text;
+}
+
+void Bitcode::create(const Program &program, const std::string &source, const std::string &calls) {
     context = LLVMContextCreate();
     module = LLVMModuleCreateWithNameInContext("llvos", context);
     LLVMSetSourceFileName(module, source.data(), source.size());
@@ -142,6 +162,11 @@ void Bitcode::create(const Program &program, const std::string &source) {
     LLVMSetInitializer(used, refs);
     LLVMSetLinkage(used, LLVMAppendingLinkage);
     LLVMSetSection(used, "llvm.metadata");
+    if (!calls.empty()) {
+        auto text = LLVMMDStringInContext2(context, calls.data(), calls.size());
+        auto node = LLVMMDNodeInContext2(context, &text, 1);
+        LLVMAddNamedMetadataOperand(module, callTable, LLVMMetadataAsValue(context, node));
+    }
     verify();
 }
 

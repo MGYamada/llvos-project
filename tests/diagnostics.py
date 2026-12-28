@@ -17,9 +17,9 @@ def boot(*lines):
     return "\n".join(["system @s = ring 4", "define llo @boot() {", *lines, "ret void", "}"])
 
 
-def report(status, *args):
+def report(status, *args, env=None):
     ok = status == "accepted"
-    out, err = run([CLI, "--check", *args, "--json"], success=ok, expected_exit=0 if ok else 1)
+    out, err = run([CLI, "--check", *args, "--json"], env=env, success=ok, expected_exit=0 if ok else 1)
     check(not err and len(out.splitlines()) == 1, (out, err))
     obj = json.loads(out)
     check(obj["version"] == 1 and obj["status"] == status, obj)
@@ -283,6 +283,46 @@ def cases(path):
     check(out == f"{path}: OK\n" and not err, (out, err))
 
 
+def parameters(path):
+    src = boot("%a = alloc i64 %length across all", "release %a").replace("@boot()", "@boot(i64 %length)")
+    path.write_text(src)
+    text, _ = run([CLI, "--check", path])
+    check("structure only" in text and "unbound i64 %length" in text, text)
+    text, _ = run([CLI, "--check", path, "--json"])
+    check(json.loads(text)["unbound"] == [{"name": "length", "type": "i64"}], text)
+    for n in (1, 2**60 - 1):
+        text, _ = run([CLI, "--check", path, "--json", f"--llvos-arg=length={n}"])
+        check(json.loads(text) == {"version": 1, "status": "accepted", "diagnostics": []}, text)
+    for key, value, reason in [
+            ("N", "5", "invalid-argument"), ("length", "", "invalid-number"),
+            ("length", "-1", "invalid-number"), ("length", "+1", "invalid-number"),
+            ("length", "1.0", "invalid-number"), ("length", "0x10", "invalid-number"),
+            ("length", "0", "invalid-range"), ("length", str(2**60), "invalid-range"),
+            ("length", str(2**128 + 1), "invalid-range")]:
+        d, = report("rejected", path, f"--llvos-arg={key}={value}")
+        check(d["code"] == reason and "--llvos-arg=length=" in d["suggestion"], d)
+    d, = report("rejected", path, "--llvos-arg=length=5", "--llvos-arg=length=5")
+    check(d["code"] == "duplicate-name", d)
+    for old, new, line, reason in [
+            ("i64 %length)", "f64 %length)", 2, "type-mismatch"),
+            ("%length)", "%length, i64 %length)", 2, "duplicate-name"),
+            ("%length)", "%length, i64 %other)", 2, "syntax"),
+            ("%length)", "%size)", 2, "duplicate-name"),
+            ("%length)", "%1)", 2, "invalid-identifier"),
+            ("i64 %length)", ")", 3, "invalid-reference"),
+            ("%length across", "%other across", 3, "invalid-reference"),
+            ("alloc i64", "alloc.shared i64", 3, "invalid-argument"),
+            ("release %a", "%length = add i64 1, 2\nrelease %a", 4, "duplicate-name"),
+            ("release %a", "%x = add i32 %length, 1\nrelease %a", 4, "type-mismatch"),
+            ("release %a", "%x = spawn @identity(i64 %length) on all\nrelease %a", 4, "invalid-argument"),
+            ("release %a", "%w = borrow.window read %a from 0 count %length on 0", 4, "invalid-argument")]:
+        d, = reject(path, src.replace(old, new))
+        check((d["line"], d["code"]) == (line, reason), (old, new, d))
+    path.write_text(boot(ALLOC, "release %a"))
+    d, = report("rejected", path, "--llvos-arg=N=8")
+    check(d["code"] == "invalid-argument", d)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         file = Path(directory) / 'input "1".llo'
@@ -299,4 +339,5 @@ if __name__ == "__main__":
         control_errors(file)
         cases(file)
         floating(file)
+        parameters(file)
     print("Verified --check JSON, source locations, repair hints and plain output")

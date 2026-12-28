@@ -2,6 +2,7 @@
 #include "Command.hpp"
 #include "Detection.hpp"
 #include "ToolInput.hpp"
+#include <llvm-c/Core.h>
 #include <llvm/Support/Program.h>
 #include <cerrno>
 #include <cstdio>
@@ -52,12 +53,19 @@ void supply(const std::string &bytes) {
 }
 
 // Private bridge to the Lake-built llvos. Never send bitcode through a
-// text stream. Only an ASCII dispatch tag and checked JSON cross this edge.
-void unpack() {
+// text stream. Inspection additionally requests a single line of display
+// metadata before the dispatch tag and the complete original image.
+void unpack(bool notes) {
     llvos::Bitcode module;
     const auto data = llvos::readInput("-");
     auto program = module.read(data);
     if (!program) return;
+    if (notes) {
+        auto calls = module.callNotes();
+        if ((!calls.empty() && std::fwrite(calls.data(), 1, calls.size(), stdout) != calls.size()) ||
+            std::putchar('\n') == EOF)
+            throw std::runtime_error("cannot write call table");
+    }
     const auto &image = program->image;
     if (std::putchar(program->o2 ? '2' : '0') == EOF ||
         std::fwrite(image.data(), 1, image.size(), stdout) != image.size() || std::fflush(stdout))
@@ -71,8 +79,15 @@ int main(int argc, char **argv) {
     const auto tool = llvmTool(command);
     std::string file;
     try {
-        if (tool == "llvos-tool" && args.size() == 2 && args[1] == "--unpack") {
-            unpack();
+        if (tool == "llvos-tool" && args.size() == 2 && args[1] == "--llvos-probe") {
+            unsigned major, minor, patch;
+            LLVMGetVersion(&major, &minor, &patch);
+            std::printf("%u.%u.%u\n%s\n", major, minor, patch, stockPath("llvm-as").parent_path().c_str());
+            return std::fflush(stdout) == 0 ? 0 : 1;
+        }
+        if (tool == "llvos-tool" && args.size() == 2 &&
+            (args[1] == "--unpack" || args[1] == "--unpack-with-calls")) {
+            unpack(args[1] == "--unpack-with-calls");
             return 0;
         }
         if (tool != "llvm-as" && tool != "opt" && tool != "lli")
@@ -116,10 +131,10 @@ int main(int argc, char **argv) {
             launch(opts, file);
         }
         if (source) {
-            setenv("LLVOS_LINK_CONFIG", LLVOS_LINK_CONFIG, 0);
-            program = llvos::compileSource(bytes);
+            std::string calls;
+            program = llvos::compileSource(bytes, &calls);
             program->o2 = opts.o2;
-            module.create(*program, file);
+            module.create(*program, file, calls);
         } else if (opts.o2 && !program->o2) {
             program->o2 = true;
             module.setO2(*program);

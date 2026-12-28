@@ -9,35 +9,62 @@ namespace LLVOS
 
 /-- A file is independent of the future MPI world. Never accept a launch
     policy from disk, or silently lower a stored control graph on read. -/
-def Input.ofImage (image : String) : Except String Input := do
+private def Input.ofVersionedImage (image : String) : Except String (Input × Nat) := do
+  if image.startsWith "{\"template\":" then
+    return (.template (← Control.Template.decode image) {}, Control.Template.version)
   if image.startsWith "{\"control\":" then
-    let p ← Control.Checked.decode image
+    let (p, version) ← Control.Checked.decodeVersioned image
     if p.code.launch?.isSome then throw "launch options in stored control image"
-    return .control p
-  let p ← CheckedProgram.decode image
-  unless p.encode == image || p.imageV8 == image do throw "noncanonical LLVOS image"
+    return (.control p, version)
+  let (p, version) ← CheckedProgram.decodeVersioned image
+  unless (if version == 8 then p.imageV8 else p.encode) == image do throw "noncanonical LLVOS image"
   if p.program.launch?.isSome then throw "launch options in stored program image"
-  return .llo p
+  return (.llo p, version)
+
+def Input.ofImage (image : String) : Except String Input :=
+  (Input.ofVersionedImage image).map Prod.fst
 
 def Input.image? : Input → Option (String × Bool)
   | .llo p => some (p.encode, p.program.usesShared)
   | .control p => some (p.code.encode, p.code.usesShared)
+  | .template t _ => some (t.encode, t.usesShared)
   | .llvm _ => none
 
 namespace Toolchain
+
+/-- Advisory call names and source lines live outside the program image.
+    A missing or unrecognized table never affects verification or execution. -/
+abbrev CallNotes := Array (String × Nat)
+
+structure Document where
+  input : Input
+  o2 : Bool := false
+  format : String := "source"
+  abi : Nat := CheckedProgram.imageVersion
+  calls : CallNotes := #[]
+
+private def sourceDocument (text : String) (keepGraph notes : Bool) (nativeBin : Option System.FilePath := none) :
+    IO (Except Diagnostics Document) := do
+  let src ← Mixed.parse text nativeBin
+  return do
+    let s ← src.mapError Diagnostic.single
+    let input ← s.compile keepGraph
+    let abi := if s.parameter.isSome then Control.Template.version else CheckedProgram.imageVersion
+    let calls := if notes then (Mixed.calls s.source.boot).toArray else #[]
+    return { input, abi, calls }
 
 private def isBitcode (bytes : ByteArray) : Bool :=
   let signature := (bytes.extract 0 4).data
   signature == #[0x42, 0x43, 0xc0, 0xde] || signature == #[0xde, 0xc0, 0x17, 0x0b]
 
-private def unpack (bytes : ByteArray) : IO (Except String String) := do
+private def unpack (bytes : ByteArray) (notes : Bool) : IO (Except String String) := do
   let dir := (← Reader.linkConfig).parent.getD "."
   let command := dir / "bin" / "llvos-tool"
   unless ← command.pathExists do
     throw <| IO.userError "missing LLVOS bitcode reader. Run cmake -S . -B build/native and cmake --build build/native"
   let child ← do
     let (stdin, child) ← (← IO.Process.spawn {
-      cmd := command.toString, args := #["--unpack"]
+      cmd := command.toString, args := #[if notes then "--unpack-with-calls" else "--unpack"]
       stdin := .piped, stdout := .piped, stderr := .piped }).takeStdin
     stdin.write bytes
     stdin.flush
@@ -51,12 +78,12 @@ private def unpack (bytes : ByteArray) : IO (Except String String) := do
 
 /-- Both file forms select the same checked input for the linker, reference
     interpreter and replay. Ordinary source still works without native tools. -/
-def read (bytes : ByteArray) (keepGraph := false) (linking := false) :
-    IO (Except Diagnostics (Input × Bool)) := do
+def readDocument (bytes : ByteArray) (keepGraph := false) (linking := false) (notes := false) :
+    IO (Except Diagnostics Document) := do
   let binary := isBitcode bytes
   let text := if binary then none else String.fromUTF8? bytes
   if let some src := text.filter Reader.markers then
-    return (← parseDistributed src keepGraph).map (·, false)
+    return ← sourceDocument src keepGraph notes
   -- LLVM comments may contain arbitrary bytes. Only the ASCII marker
   -- search may use replacement characters. Pass the original bytes on.
   let hasMarker := fun (s : String) =>
@@ -64,14 +91,22 @@ def read (bytes : ByteArray) (keepGraph := false) (linking := false) :
   if binary || hasMarker (match text with
       | some s => s
       | none => String.fromUTF8Lossy bytes) then
-    match ← unpack bytes with
+    match ← unpack bytes notes with
     | .error e => return .error (diagnostic .syntaxError e).single
     | .ok s =>
       if !s.isEmpty then
         return do
-          let p ← (Input.ofImage (s.drop 1).toString).mapError fun e =>
+          -- Only the optional, single-line annotation comes before the
+          -- delimiter. Always pass the entire original image to admission.
+          let extra := if notes then (s.takeWhile (· != '\n')).toString else ""
+          let payload := if notes then (s.dropWhile (· != '\n')).drop 1 else s.toSlice
+          let image := (payload.drop 1).toString
+          let (input, abi) ← (Input.ofVersionedImage image).mapError fun e =>
             (diagnostic .syntaxError s!"invalid LLVOS image: {e}. Reassemble the source").single
-          return (p, s.startsWith "2")
+          let calls := if extra.isEmpty then #[] else
+            ((Lean.Json.parse extra).bind (Lean.fromJson? (α := CallNotes))).toOption.getD #[]
+          let format := if binary then "bitcode" else "ir"
+          return { input, o2 := payload.startsWith "2", abi, calls, format }
   -- llvm-dis can print an invalid module. Check the recovered IR just like text.
   let ir ← if binary then
       match ← Reader.disassemble bytes with
@@ -79,22 +114,31 @@ def read (bytes : ByteArray) (keepGraph := false) (linking := false) :
       | .error d => return .error d.single
     else pure bytes
   -- Reader.link already verifies the input while producing its object.
-  if linking then return .ok (.llvm ir, false)
-  return (← checkHost ir).map (·, false)
+  if linking then return .ok { input := .llvm ir }
+  return (← checkHost ir).map (fun input => { input })
+
+def read (bytes : ByteArray) (keepGraph := false) (linking := false) :
+    IO (Except Diagnostics (Input × Bool)) := do
+  return (← readDocument bytes keepGraph linking).map fun d => (d.input, d.o2)
 
 @[export llvos_is_source]
 def isSource (bytes : ByteArray) : Bool :=
   (distributedSource bytes).isSome
 
-@[export llvos_compile_source]
-def compileSource (text : String) : IO (Except String String) := do
+@[export llvos_compile_document]
+def compileDocument (text bin : String) (notes : Bool) : IO (Except String (String × String)) := do
   try
-    let input ← parseDistributed text
+    let doc ← sourceDocument text false notes (if bin.isEmpty then none else some bin)
     return do
-      let some (image, _) := (← input.mapError toString).image? | throw "missing @boot"
-      return image
+      let d ← doc.mapError toString
+      let some (image, _) := d.input.image? | throw "missing @boot"
+      return (image, if d.calls.isEmpty then "" else (Lean.toJson d.calls).compress)
   catch e =>
     return .error e.toString
+
+@[export llvos_compile_source]
+def compileSource (text : String) : IO (Except String String) := do
+  return (← compileDocument text "" false).map Prod.fst
 
 /-- Derive the shared-memory flag from the checked program on every rank. -/
 @[export llvos_check_image]
@@ -102,6 +146,7 @@ def checkImage (image : String) : Except String Bool := do
   match ← Input.ofImage image with
   | .llo p => return p.program.usesShared
   | .control p => return p.code.usesShared
+  | .template t _ => return t.usesShared
   | .llvm _ => throw "missing @boot"
 
 end Toolchain

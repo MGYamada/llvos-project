@@ -8,9 +8,9 @@ rank that owns PID zero?
 ## Capture and check
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and rebuild the program with adapter ABI 9. Use a fresh private directory
+and rebuild the program with adapter ABI 10. Use a fresh private directory
 visible to all ranks. Files contain the checked image and application values.
-For offline integer replay, the checker accepts complete version 8, 7, 6 and 5 images
+For offline integer replay, the checker accepts complete version 9, 8, 7, 6 and 5 images
 and programs expressible in version 4 or, for Flat and ring layouts,
 version 3. Every rank and trace kind in one run must agree on the image
 revision, run ID and placement. Any floating worker signature or operation
@@ -23,7 +23,9 @@ is PID zero. For `window.sum … on all` the root is the borrowing PID,
 and the result is recorded in the Window stream. Combined replay checks
 the concrete read and every published copy. Dynamic read offsets,
 replicated window sums, extended bulk arguments, square roots and
-imported floating graphs require version 9.
+imported floating graphs require at least version 9. An ABI 10 binding
+records the parameter declaration and value. Pass the same
+[boot argument](toolchain.md#binding-a-boot-parameter) to replay.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol

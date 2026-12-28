@@ -6,9 +6,9 @@ point determines how a module runs.
 | Input | Check | Execution |
 | --- | --- | --- |
 | Ordinary LLVM text, including a library | LLVM 23.1.7 assembler and verifier | Link the module's own `@main` for the host |
-| LLO with `define llo @boot()` | Lean process, ownership and protocol checks | Lean reference or a distributed MPI executable |
+| LLO with `define llo @boot()` or `define llo @boot(i64 %N)` | Lean process, ownership and protocol checks | Lean reference or a distributed MPI executable |
 | Both LLVM definitions and an LLO entry | LLVM checks the ordinary portion. Lean also checks imported workers and `@boot`. | The distributed entry runs, even with a function named `@main` |
-| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical ABI 8 or 9 image and derives the shared-memory requirements. | Reference execution, MPI with `llvos-lli` or a linked launcher |
+| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical ABI 8, 9 or 10 image and derives the shared-memory requirements. | Reference execution, MPI with `llvos-lli` or a linked launcher |
 
 For the native build, the same input selection applies to `--check`,
 `--run-ref`, rank IR inspection, replay and executable generation. A
@@ -80,7 +80,7 @@ The host computes the sum up to 4. The distributed example uses `spawn`
 for the individual PIDs and `launch` for a bulk write. The five values
 are 0, 1, 3, 6 and 10. The window sum is 20.
 
-Keep `system` and `protocol` declarations and the `define llo @boot() {`
+Keep `system` and `protocol` declarations and the `define llo @boot`
 header on their own lines. The [mixed reader](../LLVOS/Mixed.lean)
 replaces extension lines with blank lines and verifies the remaining
 LLVM module. The [importer](../LLVOS/SSA/Inline.lean) reads canonical
@@ -126,6 +126,103 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
   checks widths, definitions, dominance, successors, reachable blocks,
   and the exact incoming edges of each `phi`. It repeats these checks
   on the numeric image before JIT compilation.
+
+### Clang-generated integer workers
+
+The [twice function](../tests/fixtures/clang/twice.c) returns `x + x` as an
+unsigned long on ARM64. Use Clang 23.1.7 to generate the LLVM part, then
+append the [distributed entry](../tests/fixtures/clang/boot.llo). These
+commands start at the repository root after the native build.
+
+```sh
+work=$(mktemp -d)
+llvm_bin=$(head -n 1 build/native/llvos.llvm)
+fixture=tests/fixtures/clang
+"$llvm_bin/clang" -O2 -S -emit-llvm "$fixture/twice.c" -o "$work/twice.ll"
+cat "$work/twice.ll" "$fixture/boot.llo" > "$work/job.llo"
+build/native/bin/llvos --run-ref "$work/job.llo" 3
+build/native/bin/llvos-as "$work/job.llo" -o "$work/job.bc"
+build/native/bin/llvos-opt -O2 "$work/job.bc" -o "$work/fast.bc"
+mpiexec -n 3 build/native/bin/llvos-lli --llvos-broadcast "$work/fast.bc"
+```
+
+You can also pass `-O0` to Clang. Without Clang, use one of the
+[ARM64 fixtures](../tests/fixtures/clang/) for macOS or Linux in place
+of `"$work/twice.ll"` in the `cat` command. The five PIDs at site 0
+return 0, 2, 4, 6 and 8.
+PID 0 prints the Window sum 20 at site 4, followed by 0 and
+18446744073709551614 for the two wraparound cases. Here Clang's `-O2`
+optimizes the input IR and `llvos-opt -O2` selects the distributed JIT policy.
+
+At `-O0`, Clang spills its argument to a local variable. The
+[importer](../LLVOS/SSA/Inline.lean) recognizes one `alloca i64` in a
+single-block `i64 (i64)` function. The address must be used only for
+one plain store of the argument followed by one or more plain `i64`
+loads. Each access must respect the allocation's alignment. The importer
+replaces those loads with the argument before inlining and checking the
+graph. Aliases, other uses of the pointer, `volatile` and `atomic`
+accesses are rejected. This also applies to reachable helpers.
+
+At `-O2`, Clang emits `shl i64 %0, 1` with the [return attribute](https://llvm.org/docs/LangRef.html#parameter-attributes)
+`range(i64 0, -1)`. The upper endpoint is exclusive. Doubling clears the
+low bit, so the all-ones value is impossible. The [importer](../LLVOS/SSA/Attributes.lean)
+checks each return, including those of inlined helpers, against the
+validated numeric graph. It accepts a nonempty `range(i64 0, U)` when
+each returned literal or upper bound for a direct, unflagged constant
+left shift is below `U` in unsigned order. Parameter ranges, unsupported
+return ranges, `nsw` and `nuw` remain outside the subset.
+
+For a fully integer graph the importer recognizes Clang's `ssp`,
+frame pointer, stack protector buffer size, `"no-trapping-math"="true"`
+and target CPU, feature and tuning settings. The checked graph has no
+stack allocations, floating-point operations or target-specific calls.
+The JIT generates code for the executing host. These producer settings
+are not copied into the image.
+
+## Boot parameters
+
+Declare one read-only `i64` input in `define llo @boot(i64 %N) {`.
+The name can be any fresh identifier except `%rank`, `%size`, `%nodes`,
+`%pid` or `%index`. `%N` is uniform across ranks. It is independent of
+both the MPI world size and the number of logical processes.
+Supply `--llvos-arg=N=512` to [execution, inspection and replay](toolchain.md#binding-a-boot-parameter).
+Use ASCII decimal digits in the range 1 through 1152921504606846975
+(2^60 − 1). `@boot()` retains its no-argument interface.
+
+* Use the parameter as the length in `%x = alloc f64 %N across all`
+  or in integer control instructions such as `%more = icmp ult i64 %next, %N`.
+  Several allocations can share the length. `alloc.shared`, `alloc.local`,
+  split positions and window counts still require literals.
+* For a scalar worker input or a dynamic read offset, compute a control
+  register first. For example, `%last = sub i64 %N, 1` can supply the
+  offset of a one-element read from the whole region. Passing the boot
+  parameter directly in these positions is rejected.
+* `llvos --check FILE` without a binding checks structure and reports
+  the [unbound parameter](diagnostics.md#version-1). The checker tracks
+  fixed prefixes and suffixes ending at `N`. It checks the graph at the
+  largest legal extent without allocating the region and records a lower
+  bound for nonempty splits and explicit subranges. A program requiring
+  a parameter-sized region to match an arbitrary fixed length can fail
+  this check. Use the same parameter for matching extents. When a branch
+  depends on the parameter, protocol analysis keeps both outcomes until
+  the value is known. Use [`--inspect`](toolchain.md#inspecting-a-distributed-program)
+  to compare the unbound shape with a concrete rank projection.
+* `llvos --check FILE --llvos-arg=N=512` checks the resulting concrete
+  graph and protocol. This does not execute any loops or predict transport
+  availability. For [profile.llo](../examples/profile.llo), `N=255` fails
+  the minimum size check. `N=257` passes that check, then fails on the
+  second 256-element read before it transfers any data. Earlier output
+  may already be visible.
+
+The [template implementation](../LLVOS/Control/Template.lean) rechecks
+the concrete program for every binding. Lean proves that an admitted
+value fits the scalar register and the signed byte displacement, characterizes
+valid slice lengths and relates a successful binding to the exact graph
+and protocol that passed checking. The [integration test](../tests/boot_args.py)
+separately checks the native MPI agreement, memory limits, output bits
+and replay. Reference execution computes the logical result using local
+memory. Only native launch checks the actual [memory budgets](#memory-budgets)
+and available transports.
 
 ## Boot blocks and runtime values
 
@@ -348,8 +445,12 @@ checks the observed route, data protocol, windows and lifetimes against
 that path. Use `--check-lifetime-trace FILE SIZE DIRECTORY --rejected`
 for a failed preparation vote.
 
-The numeric image and native adapter use ABI 9. The trace envelope remains
-version 1. After checking the graph and rank protocol, the compiler
+The native adapter uses ABI 10. The trace envelope remains version 1.
+For parameterized programs the ABI 10 capture includes the unbound
+template, normalized value and launch policy. Replay requires the same
+name and value even for a parameter that never affects a result.
+Fixed programs still use ABI 9. After checking a fixed graph and its rank
+protocol, the compiler
 [lowers a single return block](../LLVOS/Control/Lower.lean) to the
 straight-line image when all actions have a direct representation.
 It restores `print` at its original position and can pass a replicated

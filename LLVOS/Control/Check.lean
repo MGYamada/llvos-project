@@ -302,7 +302,7 @@ def Checked.program (p : Checked) := p.code.static p.analysis.cfg
 def Checked.needsV9 (p : Checked) : Bool :=
   p.program.needsV9 || p.code.blocks.any fun b => b.actions.any (· matches .readRange ..)
 
-def Checked.decodeGraph (s : String) : Except String Checked := do
+def Checked.decodeGraphVersioned (s : String) : Except String (Checked × Nat) := do
   let json ← Lean.Json.parse s
   let version ← json.getObjValAs? Nat "version"
   unless version == CheckedProgram.imageVersion || version == 8 do
@@ -311,6 +311,9 @@ def Checked.decodeGraph (s : String) : Except String Checked := do
   unless c.encodeAt version == s do throw "noncanonical control image"
   let p ← c.check
   if version == 8 && p.needsV9 then throw "control program requires LLVOS image version 9"
-  return p
+  return (p, version)
+
+def Checked.decodeGraph (s : String) : Except String Checked :=
+  (Checked.decodeGraphVersioned s).map Prod.fst
 
 end LLVOS.Control

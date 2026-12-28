@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime.hpp"
+#include "Program.hpp"
 #include <llvm-c/LLJIT.h>
 
 namespace llvos {
@@ -14,7 +15,8 @@ public:
     ~Jit();
     bool live() const { return engine != nullptr; }
     bool dispose();
-    Entry prepare(const std::string &ir, bool o2, int rank);
+    Entry prepare(const std::string &ir, const Program &program, const World &world,
+                  const std::string &domains);
 };
 
 } // namespace llvos

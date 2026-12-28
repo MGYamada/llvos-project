@@ -29,9 +29,14 @@ already closed. The read on line 10 needs the epoch to commit. Move
 
 | Status | Exit | Meaning |
 | --- | --- | --- |
-| `accepted` | 0 | The program passed. The diagnostic list is empty. |
+| `accepted` | 0 | The requested checks passed. The diagnostic list is empty. Check `unbound` for outstanding inputs. |
 | `rejected` | 1 | The checker found a problem in the program. |
 | `error` | 1 | The checker could not run on the input. Check the invocation or file. |
+
+For `llvos --check examples/profile.llo --json`, a successful structural
+check also includes `"unbound":[{"name":"N","type":"i64"}]`. Append
+`--llvos-arg=N=512` to check that binding. A successful concrete check
+omits `unbound`. Neither check runs the program or reserves memory.
 
 Use `status` and `code` for decisions. The English wording can change.
 Each diagnostic has a one-based `line` or `null` if no location applies,
@@ -76,6 +81,13 @@ straight-line language. Use [`LLVOS.parseInput`](../LLVOS/Input.lean) or
   A valid LLVM function that cannot be replayed as a worker is diagnosed
   at the first `spawn` or `launch` that requests it. Follow any named
   callee in the message to inspect a transitive operation.
+  For a [Clang integer worker](control.md#clang-generated-integer-workers),
+  a return range check reports the promised interval and either an
+  insufficient upper bound or the absence of a supported bound. One
+  unproved return is enough to reject the function, even inside a helper.
+  For an `alloca` diagnostic, check that a single slot receives the
+  original argument once, that every load follows that store, and that
+  no other instruction uses the address.
 * A root-only reduction produces a field on PID 0. Add `on all` to
   `reduce.add i64` for a replicated register. A branch needs an `i1`
   comparison. To display an integer register use `%t = spawn @identity(i64 %x) on 0`
@@ -104,6 +116,12 @@ straight-line language. Use [`LLVOS.parseInput`](../LLVOS/Input.lean) or
 
 ## Distributed tool errors
 
+For installation failures, run [`llvos doctor --json`](toolchain.md#choosing-a-diagnostic-profile)
+on the affected host. Select `--profile runtime` for a bitcode-only node
+or `--profile source` when that node reads mixed source. Check the
+reported path and remedy. Unset stale `LLVOS_LINK_CONFIG` and `LLVM_CONFIG`
+overrides before diagnosing a moved installation.
+
 Start with `llvos --check FILE --json` on the failing input. For a mixed
 source, `llvos-as` and `llvos-lli` use the same worker and ownership
 checks. For example, [partial-cotangent.llo](../tests/invalid/partial-cotangent.llo)
@@ -117,9 +135,13 @@ reports line 10 and suggests `close %second`.
 | Unsupported optimizer option for a distributed program | Use `llvos-opt -O2` for rank-local JIT optimization or `llvos-opt -passes=verify -disable-output` to validate the input. The [pass list](toolchain.md#choosing-optimizer-passes) covers ordinary LLVM IR. |
 | Missing file or failed lookup on only one host | Use `llvos-lli --llvos-broadcast FILE` if rank zero has the input. Use `llvos-lli --llvos-per-rank FILE` to check the local copy on every rank after MPI initialization. |
 | MPI startup timed out in automatic mode | Check other ranks for a failed lookup or ordinary LLVM input. Use the same explicit input mode on every rank. For slow startup, increase `LLVOS_MPI_START_TIMEOUT_SECONDS` from its default of 5. |
-| Expected distributed bitcode or `define llo @boot()` | For ordinary LLVM, drop the LLVOS-specific flag. Use `llvos-lli` for distributed input. If using an alias, check `command -v lli`. |
-| Inconsistent global program or launch options | Check that all ranks use matching binaries, input, JIT policy, trace modes and launch settings. |
+| Expected distributed bitcode or a `define llo @boot` entry | For ordinary LLVM, drop the LLVOS-specific flag. Use `llvos-lli` for distributed input. If using an alias, check `command -v lli`. |
+| Missing, duplicate or unknown `@boot` argument | Pass exactly one `--llvos-arg=NAME=VALUE` using the [declared name](control.md#boot-parameters) without `%`. Omit it for `@boot()`. |
+| Parameter out of range or too small for a slice | Use an unsigned decimal from 1 through 2^60−1 that accommodates the indicated split or window. A later dynamic offset can still fail at runtime. |
+| Inconsistent global program or launch options | Check that all ranks use matching binaries, input, JIT policy, trace modes and launch settings, including the same boot argument even with `--llvos-broadcast`. |
 | Rank preparation failed | Inspect the rank and reason on stderr. Check placement, arena limits and write access to any JIT dump directory. No rank enters the program after a failed readiness vote. |
+| Different JIT policy, world size, rank or program image in `--inspect` | Select the [dump](toolchain.md#inspecting-a-run) from this launch. Use the same input policy, binding and placement settings. An O2 dump requires the O2 input. |
+| Unknown worker name or source line | Older or stripped modules can lack [call metadata](toolchain.md#bitcode-format). Inspect the original source to recover the names and lines. |
 
 The [explicit file modes](toolchain.md#running-on-multiple-ranks) enter
 MPI before looking up the input. An input refusal before image agreement

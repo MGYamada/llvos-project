@@ -50,13 +50,16 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
 * The positive build uses `mpicc`, `mpicxx` and `mpiexec` from `MPI_ROOT`,
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
-* [CTest](../CMakeLists.txt) must run all 22 required suites, including
+* [CTest](../CMakeLists.txt) must run all 25 required suites, including
   [Lake, CMake and CLI version agreement](../tests/version.py),
   [LLVM reader and host parity](../tests/llvm_input.py),
   [LLVOS command identity, PATH isolation and optional LLVM aliases](../tests/llvm_cli.py),
   [distributed bitcode interoperability, optimizer stdin and output preservation](../tests/distributed_bitcode.py),
   [JIT execution, automatic startup timeouts and coordinated input refusals](../tests/lli_distributed.py),
-  [worker import, 120 generated integer graphs and ABI 7 replay](../tests/llvm_worker.py),
+  [boot parameters, bit-exact block sums and replay at multiple sizes](../tests/boot_args.py),
+  [source annotations, rank predictions and observed JIT inlining](../tests/inspection.py),
+  [relocated SDK and runtime installations, dependency diagnostics and linking](../tests/installation.py),
+  [Clang worker import, 120 generated integer graphs and ABI 7 replay](../tests/llvm_worker.py),
   [control flow, loan transfers, choices and replay](../tests/control.py),
   [placement and resource admission](../tests/launch.py),
   [stack use](../tests/shards.py), [stdout failures](../tests/stdout.py),
@@ -65,7 +68,10 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   [Life](../tests/life.py), [shard operations](../tests/shard_ops.py) and
   [Jacobi halos, separate neighbors and in-place leapfrog](../tests/stencil.py). The [same check](../scripts/check_ctest.py)
   reads host and guest CTest XML and rejects missing, duplicate, failed
-  or skipped tests. The native suite replays the [v0.1.0 capture](../tests/fixtures/v0.1.0/)
+  or skipped tests. The worker suite checks [ARM64 IR at `-O0` and `-O2`](../tests/fixtures/clang/)
+  against a compiled C reference, replays one producer's traces with the
+  other producer's bitcode and checks fresh IR when `clang` is installed
+  next to `llvm-as`. The native suite replays the [v0.1.0 capture](../tests/fixtures/v0.1.0/)
   with all three trace families. The floating-point suite replays the
   [v0.1.1 capture](../tests/fixtures/v0.1.1/) and checks intermediate
   fields and both binary64 sums. The [ABI 7 capture](../tests/fixtures/abi7/)
@@ -141,8 +147,8 @@ without downloading Mathlib.
 ## Private VM qualification
 
 Use a trusted Apple Silicon Mac with the [two-guest prerequisites](multihost.md#build-and-replay)
-and a running Apple container service. Suite 5 also uses LLVM 23.1.7 on
-the Mac to check and replay the imported worker. Set `LLVM_CONFIG` if
+and a running Apple container service. Suite 6 also uses LLVM 23.1.7 on
+the Mac to check and replay imported workers. Set `LLVM_CONFIG` if
 the [reader](control.md#ordinary-modules) cannot find it. From a fresh clone, run
 `bash scripts/ci.sh vm`. The job runs the Linux tests, captures cross-host
 MPI executions and replays them offline. The printed run name contains
@@ -175,8 +181,9 @@ a trusted **private** mirror on `main`. Use a dedicated `llvos-vm` runner and
 restrict access to the `vm-qualification` environment. Keep self-hosted
 runners off the public repository, following
 [GitHub's runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
-For [v0.1.3](v0.1.3-release-notes.md#upgrade-and-verification), require successful single-host jobs and a
-fresh [87-job suite 5 campaign](multihost.md#distributed-input-delivery)
-on the same revision. [v0.1.2](v0.1.2-release-notes.md#upgrade-and-verification)
+The current [91-job suite 6 campaign](multihost.md#distributed-input-delivery)
+includes four parameterized runs on two hosts. Run it on the same revision
+as the single-host jobs. [v0.1.3](v0.1.3-release-notes.md#upgrade-and-verification)
+used the 87-job suite 5 campaign. [v0.1.2](v0.1.2-release-notes.md#upgrade-and-verification)
 used the [82-job suite 4 campaign](multihost.md#candidate-campaign).
 Earlier captures remain useful for replay testing.

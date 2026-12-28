@@ -15,6 +15,7 @@ mkdir -m 700 "$setup"
 lake build llvos
 # The host re-imports this mixed module during reference execution and replay.
 .lake/build/bin/llvos --check examples/llvm-worker.llo
+.lake/build/bin/llvos --check examples/profile.llo --llvos-arg=N=512
 
 bash scripts/arm64-tools.sh fetch "$cache" native
 

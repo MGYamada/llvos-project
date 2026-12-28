@@ -43,11 +43,12 @@ bool information(const Args &args, const std::string &command, const std::string
                   "Use -passes=verify to check the program without changing its JIT policy.\n"
                   "The --print-passes list applies to ordinary LLVM IR.");
     else
-        std::puts("Usage: llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE\n"
+        std::puts("Usage: llvos-lli [--llvos-broadcast|--llvos-per-rank] [--llvos-arg=NAME=VALUE] FILE\n"
                   "Run LLVM IR or a distributed program. Use mpiexec for multiple ranks.\n"
                   "For distributed jobs choose the same input mode on every rank.\n"
                   "  --llvos-broadcast  Only rank zero reads FILE or stdin (-).\n"
                   "  --llvos-per-rank   Each rank opens its copy of FILE after MPI starts.\n"
+                  "  --llvos-arg=N=512  Bind @boot(i64 %N) to the same value on each rank.\n"
                   "Automatic mode requires the same readable input on every rank.\n"
                   "LLVOS_MPI_START_TIMEOUT_SECONDS limits automatic MPI startup (default 5).");
     std::printf("For all ordinary LLVM options see %s --help in the configured LLVM installation.\n",
@@ -91,8 +92,8 @@ int main(int argc, char **argv) {
     const auto tool = llvmTool(command);
     try {
         if (tool == "llvos") {
-            setenv("LLVOS_LINK_CONFIG", LLVOS_LINK_CONFIG, 0);
-            execute(LLVOS_CLI, std::move(args));
+            configureReader();
+            execute(driver().parent_path() / "llvos-cli", std::move(args));
         }
         if (information(args, command, tool)) return 0;
         if (tool == "llvm-dis") stock(std::move(args), tool);

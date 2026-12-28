@@ -226,7 +226,10 @@ def known (valid : Nat) (x : SSA.Value) : Bool :=
   | .lit .. => true
   | .reg id => valid.testBit id
 
-def constants (g : SSA.Graph) (rank size nodes : Nat) (rankOnly := false) :
+/-- During structural checking an unbound parameter, and hence every
+    condition depending on it, must stay unknown despite its placeholder. -/
+def constants (g : SSA.Graph) (rank size nodes : Nat) (rankOnly := false)
+    (unbound : Option Nat := none) :
     Nat × Array UInt64 := Id.run do
   let mut valid := if rankOnly then 1 else 7
   let mut values := #[rank.toUInt64, size.toUInt64, nodes.toUInt64] ++
@@ -236,6 +239,7 @@ def constants (g : SSA.Graph) (rank size nodes : Nat) (rankOnly := false) :
     for b in g do
       for (id, e) in b.body do
         if e matches .external .. then continue
+        if unbound == some id then continue
         if !valid.testBit id && e.uses.all (fun x => known valid x.2) then
           values := values.set! id (e.eval values)
           valid := valid ||| (1 <<< id)
@@ -253,8 +257,8 @@ def projection (c : Code) (r : Region) (rank : Nat) : List Turn :=
 /-- At source-check time only rank identities in declarations are known.
     A role must have at least one feasible procedure. At binding time
     every procedure still feasible at the actual launch must be correct. -/
-def possible (c : Code) (r : Region) (rank : Nat) : Bool := Id.run do
-  let facts := constants c.scalar rank 0 0 true
+def possible (c : Code) (r : Region) (rank : Nat) (unbound : Option Nat := none) : Bool := Id.run do
+  let facts := constants c.scalar rank 0 0 true unbound
   let mut states := (Array.replicate (c.blocks.size+1) ([] : List (List Turn))).set!
     r.root [projection c r rank]
   for j in r.root :: r.inside do
@@ -266,13 +270,13 @@ def possible (c : Code) (r : Region) (rank : Nat) : Bool := Id.run do
         unless states[k]!.contains rest do states := states.modify k (rest :: ·)
   return states[r.join]!.contains []
 
-def validate (c : Code) : Except String Unit := do
+def validate (c : Code) (unbound : Option Nat := none) : Except String Unit := do
   for r in ← regions c do
     let named := r.choices.flatMap fun id =>
       let d := c.choices[id]!
       d.owner :: (d.receivers.map Array.toList).getD []
     for rank in named.eraseDups do
-      unless possible c r rank do
+      unless possible c r rank unbound do
         throw s!"rank {rank} has no path matching its execution or receive rights from block {r.root}"
 
 abbrev Facts := Nat × Array UInt64
@@ -431,9 +435,12 @@ end LLVOS.Control.Protocol
 
 namespace LLVOS.Control
 
-def Checked.decode (s : String) : Except String Checked := do
-  let p ← Checked.decodeGraph s
+def Checked.decodeVersioned (s : String) : Except String (Checked × Nat) := do
+  let (p, version) ← Checked.decodeGraphVersioned s
   Protocol.validate p.code
-  return p
+  return (p, version)
+
+def Checked.decode (s : String) : Except String Checked :=
+  (Checked.decodeVersioned s).map Prod.fst
 
 end LLVOS.Control

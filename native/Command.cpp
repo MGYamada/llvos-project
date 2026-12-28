@@ -34,6 +34,12 @@ fs::path driver() {
 #endif
 }
 
+void configureReader() {
+    const auto config = driver().parent_path().parent_path() / "llvos.link";
+    if (setenv("LLVOS_LINK_CONFIG", config.c_str(), 0))
+        throw std::system_error(errno, std::generic_category(), "cannot configure LLVOS reader");
+}
+
 [[noreturn]] void execute(const fs::path &path, Args args) {
     std::error_code ec;
     if (fs::equivalent(path, driver(), ec))
@@ -81,10 +87,16 @@ Options options(const Args &args, const std::string &tool, TakesValue takesValue
             if (result.input) result.passthrough = true;
             result.input = i;
             if (tool == "lli") {
-                // Everything after the input belongs to the user's main.
-                if (i + 1 != args.size()) result.unsupported.emplace_back("program arguments");
+                // Ordinary main receives argv verbatim. For a distributed
+                // invocation validate *all* trailing arguments after MPI
+                // starts, so an extra argument on one rank enters the vote.
+                result.parameters.insert(result.parameters.end(), args.begin() + i + 1, args.end());
                 break;
             }
+            continue;
+        }
+        if (tool == "lli" && (arg == "--llvos-arg" || arg.find("--llvos-arg=") == 0)) {
+            result.parameters.push_back(arg);
             continue;
         }
         if (arg[1] == '-') arg.erase(0, 1);
@@ -160,9 +172,10 @@ void requireSupported(const Options &opts, const std::string &tool) {
     requireSupported(opts, "lli");
     if (opts.perRank && file == "-")
         throw std::runtime_error("--llvos-per-rank requires a file. Use --llvos-broadcast - for stdin");
-    setenv("LLVOS_LINK_CONFIG", LLVOS_LINK_CONFIG, 0);
     const auto mode = opts.broadcast ? "--llvos-broadcast" : opts.perRank ? "--llvos-per-rank" : "--stdin";
-    execute(driver().parent_path() / "llvos-run", {"llvos-lli", mode, file});
+    Args args = {"llvos-lli", mode, file};
+    args.insert(args.end(), opts.parameters.begin(), opts.parameters.end());
+    execute(driver().parent_path() / "llvos-run", std::move(args));
 }
 
 } // namespace llvos::cli

@@ -12,10 +12,12 @@ import LLVOS.Host.VerifyTrace
 import LLVOS.Window.Projection
 import LLVOS.Window.VerifyTrace
 import LLVOS.Specialize
+import LLVOS.SSA.Attributes
 import LLVOS.SSA.Sound
 import LLVOS.Control.Linear
 import LLVOS.Control.Names
 import LLVOS.Control.Replay
+import LLVOS.Control.Template
 
 #print axioms FinSystem.Hom.assoc
 #print axioms FinSystem.emptyIsInitial
@@ -330,6 +332,10 @@ import LLVOS.Control.Replay
 #print axioms LLVOS.SSA.successor
 #print axioms LLVOS.SSA.predecessor
 #print axioms LLVOS.SSA.phi_input
+#print axioms LLVOS.SSA.Inline.returnBound_sound
+#print axioms LLVOS.Control.Parameter.exact
+#print axioms LLVOS.Control.Template.View.valid
+#print axioms LLVOS.Control.Template.bind_exact
 #print axioms LLVOS.Control.Edge.rekey_ticket
 #print axioms LLVOS.Control.Edge.conservation
 #print axioms LLVOS.Control.Edge.join

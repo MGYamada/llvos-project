@@ -132,9 +132,11 @@ private def transfer (syn : Syntax) (idx : SSA.Index) (pred dest : Nat)
     throw <| mismatch label "owner or loan"
   return (result, ⟨dest, moves, drops⟩)
 
-private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : Context) :
-    Except Diagnostic (Verify.State × Array Action) := do
+private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : Context)
+    (parameter : Option String) (initialShape : Shape) :
+    Except Diagnostic (Verify.State × Array Action × Shape) := do
   let mut state : Verify.State := { context := ctx }
+  let mut shape := initialShape
   let mut actions := #[]
   -- Carry the cursor across iterations. Reading the old code array's size
   -- across Verify.step keeps it shared and copies every prefix on append.
@@ -146,6 +148,13 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
       let (id, _) ← (state.context.typedField field .i64).mapError (·.onLine n)
       actions := actions.push (.read id pid)
     | .resource l arg =>
+      let mut l := l
+      if let [dst, "=", "alloc", ty, len, "across", "all"] := l.words then
+        if len.startsWith "%" then
+          unless parameter == some len do
+            throw <| (diagnostic .invalidReference s!"expected a declared @boot parameter for length {len}" [len]).onLine n
+          shape := { shape with regions := shape.regions.insert state.context.next }
+          l := { l with words := [dst, "=", "alloc", ty, toString Parameter.maximum, "across", "all"] }
       if let dst :: "=" :: "borrow.window" :: "read" :: src :: "from" :: offset :: "count" :: len :: rest := l.words then
         if offset.startsWith "%" then
           unless rest.head? == some "on" do
@@ -156,6 +165,7 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
           let v ← l.check (state.context.view src)
           unless 0 < count && count ≤ v.count do
             throw <| (diagnostic .invalidRange s!"window count {count} outside slice of length {v.count}" [src]).onLine n
+          if shape.regions.contains v.region then shape := shape.require (v.first + count) n
           -- Reserve the entire slice until close, even across a back edge.
           state ← Verify.step source state {l with words := [dst, "=", "borrow.window", "read", src] ++ rest}
           let some (.memory (.borrow id w)) := state.code[emitted]? |
@@ -166,6 +176,15 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
           emitted := emitted + 1
           continue
       state ← Verify.step source state l
+      if parameter.isSome then
+        -- Split/merge operations disappear from numeric code. A split
+        -- must still yield two nonempty slices after binding.
+        if let [_, ",", right, "=", "split", _, "at", _] := l.words then
+          let v ← state.context.view right
+          if shape.regions.contains v.region then shape := shape.require (v.first + 1) n
+        if let _ :: "=" :: "borrow.window" :: _ :: _ :: "from" :: _ := l.words then
+          if let some (.memory (.borrow _ w)) := state.code[emitted]? then
+            if shape.regions.contains w.view.region then shape := shape.require w.view.stop n
       if let ["wait", job] := l.words then
         for i in [:state.context.next] do
           let key := Parser.inputName job i
@@ -176,7 +195,7 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
         else if let some x := arg then actions := actions.push (.apply state.code[k] x)
         else actions := actions.push (.resource state.code[k])
       emitted := state.code.size
-  return (state, actions)
+  return (state, actions, shape)
 
 /-- On rejection, replay private-buffer transitions with their source
     positions. Either predecessor can be the one carrying a live buffer. -/
@@ -298,15 +317,16 @@ private def invalidSSA (syn : Syntax) (source : Parser.Source) (msg : String) : 
       return (d.onLine loc.term.number).single
   return d.single
 
-def compile (s : Mixed.Source) : Except Diagnostics Checked := do
+private def compileShape (s : Mixed.Source) : Except Diagnostics (Checked × Shape) := do
   let syn ← (parse s).mapError Diagnostic.single
   let idx ← (SSA.validate syn.graph true).mapError (invalidSSA syn s.source)
   let mut entries := (Array.replicate syn.graph.size (none : Option Context)).set! 0 (some Verify.initial.context)
   let mut blocks : Array Block := Array.replicate syn.graph.size {}
   let mut next := 0
+  let mut shape := {}
   for i in idx.order do
     let some ctx := entries[i]! | throw (diagnostic .resourceState "missing block state").single
-    let (s', actions) ← (visit s.source syn.steps[i]! {ctx with next}).mapError fun d => Id.run do
+    let (s', actions, updated) ← (visit s.source syn.steps[i]! {ctx with next} s.parameter shape).mapError fun d => Id.run do
       if let some l := syn.locations[i]!.body.find? (fun l => d.line == some l.number) then
         if let ["print", "i64", name] := l.words then
           if syn.registers.contains name && ctx.env.lookup name == none then
@@ -314,6 +334,7 @@ def compile (s : Mixed.Source) : Except Diagnostics Checked := do
               (some s!"Use '%job = spawn @identity(i64 {name}) on 0' followed by 'wait %job'")).onLine l.number).single
       return d.single
     next := s'.context.next
+    shape := updated
     let targets := syn.graph[i]!.exit.targets.eraseDups
     if targets.isEmpty then s'.shutdown
     let mut edges := #[]
@@ -328,7 +349,7 @@ def compile (s : Mixed.Source) : Except Diagnostics Checked := do
     blocks := blocks.set! i ⟨actions, edges⟩
   let code : Code := ⟨s.source.system, s.source.workers.map Prod.snd, syn.choices, syn.graph, blocks, none⟩
   let p ← code.check.mapError (locate syn idx code)
-  Protocol.validate p.code |>.mapError (locate syn idx code)
+  Protocol.validate p.code (s.parameter.map fun _ => Parameter.register) |>.mapError (locate syn idx code)
   -- Explicit extracts retain their order even when a resource step
   -- emits several actions. Implicit reads of reduction results have no PID.
   let source : SourceMap := {
@@ -338,6 +359,18 @@ def compile (s : Mixed.Source) : Except Diagnostics Checked := do
       | (line, .read field (some _)) => some ⟨line, field⟩
       | _ => none
   }
-  return { p with source }
+  return ({ p with source }, shape)
+
+/-- Preserve the fixed-graph API without exposing the intermediate shape
+    of a parameterized source as an executable program. -/
+def compile (s : Mixed.Source) : Except Diagnostics Checked := do
+  if s.parameter.isSome then throw (diagnostic .invalidArgument "expected a fixed @boot()").single
+  return (← compileShape s).1
+
+def compileTemplate (s : Mixed.Source) : Except Diagnostics (Template × SourceMap) := do
+  let some name := s.parameter | throw (diagnostic .invalidArgument "missing @boot parameter").single
+  let (p, shape) ← compileShape s
+  let parameter : Parameter := { name := (name.drop 1).toString }
+  return (Template.capture parameter shape p.code, p.source)
 
 end LLVOS.Control.Source

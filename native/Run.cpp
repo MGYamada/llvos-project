@@ -47,10 +47,12 @@ public:
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 3 || (std::string_view(argv[1]) != "--llvos-broadcast" &&
+    if (argc == 2 && std::string_view(argv[1]) == "--llvos-probe")
+        return llvos::probeRuntime();
+    if (argc < 3 || (std::string_view(argv[1]) != "--llvos-broadcast" &&
                       std::string_view(argv[1]) != "--llvos-per-rank" &&
                       std::string_view(argv[1]) != "--stdin")) {
-        std::fprintf(stderr, "Use llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE\n");
+        std::fprintf(stderr, "Use llvos-lli [--llvos-broadcast|--llvos-per-rank] [--llvos-arg=NAME=VALUE] FILE\n");
         return 1;
     }
     const bool broadcast = std::string_view(argv[1]) == "--llvos-broadcast";
@@ -84,9 +86,10 @@ int main(int argc, char **argv) {
         llvos::Bitcode module;
         auto program = module.read(bytes);
         if (!program)
-            throw std::runtime_error("expected distributed bitcode or 'define llo @boot()'. "
+            throw std::runtime_error("expected distributed bitcode or a 'define llo @boot' entry. "
                                      "For ordinary LLVM input use llvos-lli without LLVOS flags");
         return std::move(*program);
     };
-    return llvos::launch(argc, argv, {load, llvos::checkProgram, broadcast, file.c_str()});
+    return llvos::launch(argc, argv, {load, llvos::checkProgram, broadcast, file.c_str(),
+                                     {argv + 3, argv + argc}});
 }

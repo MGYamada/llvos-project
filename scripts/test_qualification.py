@@ -37,17 +37,23 @@ class QualificationTests(unittest.TestCase):
         previous = Campaign.schedule(2)
         floating = Campaign.schedule(3)
         control = Campaign.schedule(4)
+        inputs = Campaign.schedule(5)
         current = Campaign.schedule(SUITE)
-        self.assertEqual(tuple(map(len, (original, previous, floating, control, current))),
-                         (62, 73, 77, 82, 87))
+        self.assertEqual(tuple(map(len, (original, previous, floating, control, inputs, current))),
+                         (62, 73, 77, 82, 87, 91))
         self.assertEqual(previous[:62], original)
         self.assertEqual(floating[:73], previous)
         self.assertEqual(control[:77], floating)
-        self.assertEqual(current[:82], control)
-        self.assertEqual([(key, opts["delivery"], opts.get("veto")) for key, *_, opts in current[82:]],
+        self.assertEqual(inputs[:82], control)
+        self.assertEqual(current[:87], inputs)
+        self.assertEqual([(key, opts["delivery"], opts.get("veto")) for key, *_, opts in inputs[82:]],
                          [("lli", "source", None), ("lli", "bitcode", None),
                           ("lli", "missing", "input"), ("lli", "corrupt", "input"),
                           ("from-bc", "deployed", None)])
+        self.assertEqual(current[87:], [
+            (key, "profile", (2, 1), None, dict(delivery=mode, length=n))
+            for key, mode in (("profile-lli", "bitcode"), ("profile-deployed", "deployed"))
+            for n in (256, 512)])
         self.assertEqual([(name, slots, probe, opts.get("policy"))
                           for _, name, slots, probe, opts in floating[73:]], [
             ("floating", (1, 1), None, None), ("fp-pairs", (1, 1), "fp", None),
