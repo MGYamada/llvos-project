@@ -26,7 +26,7 @@ BUILD = PROJECT / "build/native"
 LAYOUTS = [(1,), (2,), (1, 1), (2, 1)]
 TRACES = ("WINDOW", "PROTOCOL", "LIFETIME", "HOST")
 PROBES = {"window": "mpi", "protocol": "protocol", "lifetime": "lifetime", "fp": "protocol"}
-SUITE = 4
+SUITE = 5
 POLICIES = {
     "moved": {"LLVOS_PLACEMENT": "2,2,0,2,2", "LLVOS_HOST_LIMIT_BYTES": "40"},
     "decision": {"LLVOS_PLACEMENT": "3,0,2,3,0"},
@@ -250,7 +250,7 @@ class Campaign:
             self.out = args.replay.resolve()
             self.report = json.loads((self.out / "report.json").read_text())
             check(self.report.get("complete"), "incomplete campaign")
-            check(self.report.get("suite", 1) in (1, 2, 3, SUITE), "unknown VM suite")
+            check(self.report.get("suite", 1) in range(1, SUITE + 1), "unknown VM suite")
             self.guests = [Guest(**g) for g in self.report["guests"]]
             self.limit = self.report["timeout_seconds"]
             self.checked = 0
@@ -285,13 +285,43 @@ class Campaign:
     def save(self):
         (self.out / "report.json").write_text(json.dumps(self.report, indent=2) + "\n")
 
-    def prepare(self, name, key, probe):
+    def transfer(self, binary):
+        # No common filesystem. Verify both copies after crossing the VM boundary.
+        with tempfile.TemporaryDirectory(dir=self.out) as tmp:
+            transfer = Path(tmp) / binary.name
+            run(["container", "cp", f"{self.leader}:{binary}", transfer], limit=self.limit)
+            run(["container", "cp", transfer, f"{self.guests[1].name}:{binary}"], limit=self.limit)
+            execute(self.guests[1].name, "chmod", "755", binary)
+        hashes = {g.name: digest(g, binary) for g in self.guests}
+        check(len(set(hashes.values())) == 1, hashes)
+        return hashes
+
+    def executable(self, key):
+        # Preserve the suite 5 capture key so earlier jobs still replay.
+        return self.work / ("llvos-lli" if key == "lli" else key)
+
+    def prepare(self, name, key, probe, delivery):
         src = self.out / (key + ".llo")
-        binary = self.work / key
+        binary = self.executable(key)
         if key in self.report["binaries"]:
             return binary
         src.write_text(source(name))
         run(["container", "cp", src, f"{self.leader}:{self.work / src.name}"])
+        identity = dict(source=hashlib.sha256(src.read_bytes()).hexdigest())
+        program = self.work / src.name
+        if delivery:
+            bc = self.work / (key + ".bc")
+            execute(self.leader, BUILD / "bin/llvos-opt", "-O2", program, "-o", bc)
+            identity["bitcode"] = digest(self.guests[0], bc)
+            if delivery != "deployed":
+                runner = self.work / "llvos-run"
+                execute(self.leader, "cp", "-L", BUILD / "bin/llvos-lli", binary)
+                execute(self.leader, "cp", BUILD / "bin/llvos-run", runner)
+                identity["runner"] = self.transfer(runner)
+                identity["sha256"] = self.transfer(binary)
+                self.report["binaries"][key] = identity
+                return binary
+            program = bc
         link = BUILD / "llvos.link"
         if probe:
             obj = PROBES[probe] + "_probe"
@@ -301,26 +331,20 @@ class Campaign:
             (self.out / link.name).write_text("\n".join(flags) + "\n")
             run(["container", "cp", self.out / link.name, f"{self.leader}:{link}"])
         execute(self.leader, "env", f"LLVOS_LINK_CONFIG={link}", PROJECT / ".lake/build/bin/llvos",
-                self.work / src.name, "-o", binary, limit=self.limit)
-        # Neither guest needs to mount a common directory. Execute from
-        # separate root disks, then gather files after every proxy has exited.
-        with tempfile.TemporaryDirectory(dir=self.out) as tmp:
-            transfer = Path(tmp) / key
-            run(["container", "cp", f"{self.leader}:{binary}", transfer], limit=self.limit)
-            run(["container", "cp", transfer, f"{self.guests[1].name}:{binary}"], limit=self.limit)
-            execute(self.guests[1].name, "chmod", "755", binary)
-        digests = {g.name: digest(g, binary) for g in self.guests}
-        check(len(set(digests.values())) == 1, digests)
-        self.report["binaries"][key] = dict(sha256=digests, source=hashlib.sha256(src.read_bytes()).hexdigest())
+                program, "-o", binary, limit=self.limit)
+        identity["sha256"] = self.transfer(binary)
+        self.report["binaries"][key] = identity
         return binary
 
-    def job(self, key, name, slots, probe, veto=None, fault=None, plain=False, policy=None):
+    def job(self, key, name, slots, probe, veto=None, fault=None, plain=False, policy=None,
+            delivery=None):
         settings = POLICIES[policy] if policy else {}
         label = "-".join(filter(None, (key, "+".join(map(str, slots)), veto, fault,
-                                      "plain" if plain else None, policy)))
+                                      "plain" if plain else None, policy, delivery)))
         if self.replaying:
             stored = self.report["jobs"][self.checked]
             check(stored.get("policy", {}) == settings, f"wrong launch policy in {label}")
+            check(stored.get("delivery") == delivery, f"wrong delivery in {label}")
             check((stored["label"], stored["name"], stored["binary"], tuple(stored["slots"]),
                    stored["probe"], stored["veto"], stored["fault"], stored["plain"]) ==
                   (label, name, key, slots, probe, veto, fault, plain), label)
@@ -329,7 +353,23 @@ class Campaign:
             check(copy == stored, f"replay result changed in {label}")
             self.checked += 1
             return
-        exe = self.prepare(name, key, probe)
+        exe = self.prepare(name, key, probe, delivery)
+        arguments = []
+        if key == "lli":
+            suffix = {"source": ".llo", "bitcode": ".bc", "missing": ".missing",
+                      "corrupt": ".corrupt.bc"}[delivery]
+            path = self.work / (key + suffix)
+            if delivery == "corrupt":
+                ir = self.work / "corrupt.ll"
+                execute(self.leader, "/opt/llvm/bin/llvm-dis", self.work / "lli.bc", "-o", ir)
+                execute(self.leader, "sed", "-i", "s/|P|2|/|P|9|/", ir)
+                execute(self.leader, "/opt/llvm/bin/llvm-as", ir, "-o", path)
+            execute(self.guests[1].name, "test", "!", "-e", path)
+            if delivery == "missing":
+                execute(self.leader, "test", "!", "-e", path)
+            else:
+                execute(self.leader, "test", "-f", path)
+            arguments = ["--llvos-broadcast", path]
         capture = self.out / label
         capture.mkdir()
         target = self.work / label
@@ -353,16 +393,18 @@ class Campaign:
         if fault == "partials":
             env["LLVOS_TEST_SWAP"] = 1
         start = time.monotonic()
-        codes, out, err = launch(self.guests, slots, exe, env, self.empty, self.limit)
-        job = dict(label=label, name=name, binary=exe.name, probe=probe, plain=plain,
+        codes, out, err = launch(self.guests, slots, exe, env, self.empty, self.limit, arguments)
+        job = dict(label=label, name=name, binary=key, probe=probe, plain=plain,
                    slots=slots, codes=codes, stdout=out, stderr=err, policy=settings,
                    seconds=round(time.monotonic() - start, 3), veto=veto, fault=fault)
+        if delivery:
+            job["delivery"] = delivery
         self.report["jobs"].append(job)
         self.save()
         check(codes == [2 if veto else 0] + [0] * len(slots), job)
         for guest in self.guests[:len(slots)]:
             check(not execute(guest.name, "ls", "-A1", self.empty), "job wrote to its working directory")
-            extensions = [] if plain else ["llvhost", "llvlife", "llvproto", "llvtrace"]
+            extensions = [] if plain or veto == "input" else ["llvhost", "llvlife", "llvproto", "llvtrace"]
             if probe:
                 extensions.append("pmpi")
             expected = {f"rank-{rank}.{ext}" for rank, g in enumerate(placement) if g == guest
@@ -391,6 +433,14 @@ class Campaign:
               "inconsistent binary hashes")
         check(hashlib.sha256(src.read_bytes()).hexdigest() == identity["source"], src)
         check(job["codes"] == [2 if veto else 0] + [0] * len(slots), job)
+        if job["binary"] == "lli":
+            runner = identity["runner"]
+            check(set(runner) == set(digests) and len(set(runner.values())) == 1, runner)
+            if veto == "input":
+                reason = {"missing": "cannot open input", "corrupt": "unknown JIT policy"}[job["delivery"]]
+                check(not out and err.count(reason) == 1 and not any(capture.iterdir()), job)
+                job["verification"] = "rank zero read failure before image agreement"
+                return
         if job["plain"]:
             baseline = label.removesuffix("-plain")
             traced = next(x for x in self.report["jobs"] if x["label"] == baseline)
@@ -583,6 +633,11 @@ class Campaign:
             add("feedback", (1, 1))
             add("jacobi-f64", (1, 1))
             add("llvm-worker", (2, 1))
+        if suite >= 5:
+            for delivery in ("source", "bitcode", "missing", "corrupt"):
+                jobs.append(("lli", "llvm-worker", (2, 1), None,
+                             dict(delivery=delivery, veto="input" if delivery in ("missing", "corrupt") else None)))
+            jobs.append(("from-bc", "llvm-worker", (2, 1), None, dict(delivery="deployed")))
         return jobs
 
     def run(self):
@@ -595,7 +650,9 @@ class Campaign:
             remaining[key] -= 1
             if not self.replaying and remaining[key] == 0:
                 for guest in self.guests:
-                    execute(guest.name, "unlink", self.work / key)
+                    execute(guest.name, "unlink", self.executable(key))
+                    if key == "lli":
+                        execute(guest.name, "unlink", self.work / "llvos-run")
         failures = damaged(COMPILER, self.out, BASE_ENV)
         if self.replaying:
             check(self.checked == len(self.report["jobs"]), "unexpected jobs")

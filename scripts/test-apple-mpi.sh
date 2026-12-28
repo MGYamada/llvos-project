@@ -44,7 +44,7 @@ trap cleanup EXIT
 # and cannot see files written to a guest-only tmpfs mount.
 builder=(--memory 7G)
 if [[ "${LLVOS_VM_TMPFS:-0}" == 1 ]]; then
-    builder=(--memory 12G --tmpfs /opt)
+    builder=(--memory 12G --tmpfs /opt --tmpfs /testwork)
 fi
 echo "Builder ${builder[*]}"
 container run --rm --detach --name "$a" --cpus 5 "${builder[@]}" --shm-size 384M \
@@ -88,13 +88,21 @@ cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release -DLLVOS_STATIC_LLVM=ON \
     -DLLVM_CONFIG=/opt/llvm/bin/llvm-config -DMPI_C_COMPILER="$(command -v mpicc)" \
     -DMPIEXEC_EXECUTABLE="$(command -v mpiexec)"
 cmake --build build/native -j 4
+# Large, short-lived statically linked test executables would otherwise
+# grow the guest's sparse root disk even after their directories are gone.
+if [[ -d /testwork ]]; then export TMPDIR=/testwork; fi
 export FI_PROVIDER=tcp FI_TCP_IFACE=eth0 MPIR_CVAR_CH4_CMA_ENABLE=0
 ctest --test-dir build/native -V --no-tests=error --output-junit /tmp/ctest.xml
 python3 -B scripts/check_ctest.py /tmp/ctest.xml
+python3 -B scripts/benchmark_toolchain.py --llvm /opt/llvm/bin --mpiexec "$(command -v mpiexec)" \
+    --linking static --revision "$(sha256sum /tmp/project.tar.gz | cut -d' ' -f1)" \
+    > /tmp/toolchain-timing.json
 GUEST
 tail -5 "$setup/build.log"
 container cp "$a:/tmp/ctest.xml" "$setup/ctest.xml"
 chmod 600 "$setup/ctest.xml"
+container cp "$a:/tmp/toolchain-timing.json" "$setup/toolchain-timing.json"
+chmod 600 "$setup/toolchain-timing.json"
 container cp "$a:/tmp/mpi.tar.gz" "$setup/mpi.tar.gz"
 chmod 600 "$setup/mpi.tar.gz"
 container cp "$setup/mpi.tar.gz" "$b:/tmp/mpi.tar.gz"
@@ -104,7 +112,7 @@ apt-get update
 apt-get install -y --no-install-recommends libxml2 zlib1g libstdc++6 libc++abi1-19
 mkdir -p /opt/llvos/build/deps/mpi
 tar -xzf /tmp/mpi.tar.gz -C /opt/llvos/build/deps/mpi
-for compiler in lean leanc lake llvos mpicc; do
+for compiler in lean leanc lake llvos llvos-as llvos-dis llvos-opt llvos-lli mpicc llvm-as llvm-dis opt lli; do
     if command -v "$compiler"; then exit 1; fi
 done
 GUEST

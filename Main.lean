@@ -8,6 +8,7 @@ private def usage := version ++ "\n\n" ++
   "  llvos --version\n" ++
   "  llvos --help\n" ++
   "  llvos FILE.llo [-o OUTPUT]\n" ++
+  "  llvos FILE.bc [-o OUTPUT] (LLVM or LLVOS bitcode, native build)\n" ++
   "  llvos FILE.ll [-o OUTPUT] (host executable, matching LLVM tools)\n" ++
   "  llvos --check FILE.llo [--json]\n" ++
   "  llvos --run-ref FILE.llo SIZE\n" ++
@@ -20,6 +21,8 @@ private def usage := version ++ "\n\n" ++
   "  llvos --check-multihost-traces FILE.llo SIZE DIRECTORY [--rejected]\n" ++
   "  llvos --emit-llvm FILE.llo SIZE RANK\n\n" ++
   "Plain LLVM IR accepts either .ll or .llo. Run its @main directly.\n" ++
+  "Native tools also accept distributed .bc for checking, replay and linking.\n" ++
+  "Run with mpiexec -n SIZE llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE.\n" ++
   "For define llo @boot(), use mpirun -np SIZE (MPI standard 5.0).\n" ++
   "Use the same LLVOS_PLACEMENT, LLVOS_HOST_LIMIT_BYTES and LLVOS_WINDOW_DISABLE\n" ++
   "for launch, reference execution, inspection and replay.\n" ++
@@ -31,7 +34,8 @@ private def number (s : String) : IO Nat :=
   IO.ofExcept (Parser.number s 2147483647)
 
 private def readInput (file : String) (keepGraph := false) : IO Input := do
-  let input ← IO.ofExcept ((← parseBytes (← IO.FS.readBinFile file) keepGraph).mapError (fun e => s!"{file}: {e}"))
+  let (input, _) ← IO.ofExcept ((← Toolchain.read (← IO.FS.readBinFile file) keepGraph).mapError
+    (fun e => s!"{file}: {e}"))
   if let .control p := input then
     return .control { p with source := { p.source with file } }
   return input
@@ -58,7 +62,7 @@ private def checkJson (args : List String) : IO UInt32 := do
   if file == "--json" then return ← report "error" [diagnostic .usageError usage]
   let bytes ← try IO.FS.readBinFile file catch e =>
     return ← report "error" [diagnostic .inputError (toString e)]
-  let parsed ← try parseBytes bytes catch e =>
+  let parsed ← try Toolchain.read bytes catch e =>
     return ← report "error" [diagnostic .inputError (toString e)]
   match parsed with
   | .ok _ => report "accepted" []
@@ -90,11 +94,12 @@ private def replay (file size directory : String) (mode : LLVOS.Control.Replay.M
       | .hostsRejected => Host.verifyRejection p n directory
   printResult result
 
-private def imageSource (image : String) (shared : Bool) : String := Id.run do
+private def imageSource (image : String) (shared o2 : Bool) : String := Id.run do
   -- Embed only compiler-allocated numeric registers and enumerated operations.
   let bytes := image.toUTF8.data.toList.map toString
   return "const char llvos_image[] = {" ++ String.intercalate "," bytes ++
-    ",0};\n" ++ s!"const int llvos_shared = {if shared then 1 else 0};\n"
+    ",0};\n" ++ s!"const int llvos_shared = {if shared then 1 else 0};\n" ++
+    s!"const int llvos_jit_o2 = {if o2 then 1 else 0};\n"
 
 private def link (src output : String) : IO Unit := do
   if src.startsWith "-" then
@@ -103,12 +108,11 @@ private def link (src output : String) : IO Unit := do
     if (← IO.FS.realPath src) == (← IO.FS.realPath output) then
       throw (IO.userError "refusing to overwrite the input program")
   let bytes ← IO.FS.readBinFile src
-  let some text := distributedSource bytes | return ← Reader.link bytes output
-  let input ← IO.ofExcept ((← parseDistributed text).mapError (fun e => s!"{src}: {e}"))
-  let imageText := match input with
-    | .llo p => imageSource p.encode p.program.usesShared
-    | .control p => imageSource p.code.encode p.code.usesShared
-    | .llvm .. => unreachable!
+  let (input, o2) ← IO.ofExcept ((← Toolchain.read bytes (linking := true)).mapError
+    (fun e => s!"{src}: {e}"))
+  if let .llvm ir := input then return ← Reader.link ir output
+  let some (image, shared) := input.image? | unreachable!
+  let imageText := imageSource image shared o2
   let config ← Reader.linkConfig
   unless ← config.pathExists do
     throw (IO.userError "native runtime missing. Run cmake -S . -B build/native and cmake --build build/native")

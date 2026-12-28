@@ -111,7 +111,7 @@ struct World {
     RankTrace hostTrace;
     MPI_Comm shared = MPI_COMM_NULL;
     std::map<int, int> sharedRanks;
-    std::string discoverShared(bool hostLimit);
+    std::string discoverShared(bool hostLimit, bool usesShared);
     void releaseShared();
 };
 

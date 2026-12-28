@@ -101,6 +101,28 @@ straight-line language. Use [`LLVOS.parseInput`](../LLVOS/Input.lean) or
   For a replay mismatch, compare the rank, event, dynamic site and decision
   generation against the [recording guide](control.md#inspection-and-replay).
 
+## Distributed tool errors
+
+Start with `llvos --check FILE --json` on the failing input. For a mixed
+source, `llvos-as` and `llvos-lli` use the same worker and ownership
+checks. For example, [partial-cotangent.llo](../tests/invalid/partial-cotangent.llo)
+reports line 10 and suggests `close %second`.
+
+| Symptom | Recovery |
+| --- | --- |
+| Missing native bitcode reader | Run the [native build](../README.md#build-the-native-compiler-and-runtime). Keep `bin/llvos-tool` alongside the configured build's `llvos.link` directory. |
+| Invalid LLVOS bitcode, unsupported version, missing `@llvm.used`, bad policy or noncanonical image | Reassemble the original source with `llvos-as`. Verify with `llvos --check`. Stock LLVM can validate the outer module without checking its program. |
+| Multiple distributed programs | Supply one whole module containing the boot entry and its workers. |
+| Missing file or failed lookup on only one host | Use `llvos-lli --llvos-broadcast FILE` if rank zero has the input. Use `llvos-lli --llvos-per-rank FILE` to check the local copy on every rank after MPI initialization. |
+| Expected distributed bitcode or `define llo @boot()` | For ordinary LLVM, drop the LLVOS-specific flag. Use `llvos-lli` for distributed input. If using an alias, check `command -v lli`. |
+| Inconsistent global program or launch options | Check that all ranks use matching binaries, input, JIT policy, trace modes and launch settings. |
+| Rank preparation failed | Inspect the rank and reason on stderr. Check placement, arena limits and write access to any JIT dump directory. No rank enters the program after a failed readiness vote. |
+
+The [explicit file modes](toolchain.md#running-on-multiple-ranks) enter
+MPI before looking up the input. An input refusal before image agreement
+has no replayable rank capture. A readiness refusal after agreement can
+be checked with the existing `--rejected` replay where applicable.
+
 ## Codes
 
 | Code | Meaning |

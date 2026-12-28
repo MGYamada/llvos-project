@@ -8,6 +8,14 @@ point determines how a module runs.
 | Ordinary LLVM text, including a library | LLVM 23.1.7 assembler and verifier | Link the module's own `@main` for the host |
 | LLO with `define llo @boot()` | Lean process, ownership and protocol checks | Lean reference or a distributed MPI executable |
 | Both LLVM definitions and an LLO entry | LLVM checks the ordinary portion. Lean also checks imported workers and `@boot`. | The distributed entry runs, even with a function named `@main` |
+| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical ABI 8 image and derives the shared-memory requirements. | Reference execution, MPI with `llvos-lli` or a linked launcher |
+
+For the native build, the same input selection applies to `--check`,
+`--run-ref`, rank IR inspection, replay and executable generation. A
+stored single-block program retains its recorded representation. The
+container version and JIT policy live outside the image compared by replay.
+Whole-program bitcode currently contains one distributed entry. Linking
+several distributed modules or distributed object files is outside this scope.
 
 ## Ordinary modules
 
@@ -33,11 +41,14 @@ llvos "$work/example.llo" -o "$work/example"
 The [reader](../LLVOS/Reader.lean) sends the original bytes to `llvm-as`,
 including metadata, attributes, target information, comments and line
 endings. Quoted names, strings, comments and ordinary functions called
-`@boot` or `@identity` have their LLVM meaning. For plain input
+`@boot` or `@identity` have their LLVM meaning. For ordinary textual input
 `--emit-llvm` returns the verified original bytes. Its numeric arguments
 are part of the common CLI. Every valid textual module for the pinned
 LLVM reader is in scope. A discrepancy is a compatibility bug.
 [The differential tests](../tests/llvm_input.py) exercise a finite corpus.
+For ordinary bitcode the native build uses `llvm-dis` to recover the IR
+and verifies it with the same assembler before reporting success or
+emitting IR. Linking performs that verification during object generation.
 
 Host compilation uses `llc -filetype=obj -relocation-model=pic` on the
 verified bitcode and the system linker driver. It adds no LLVOS or MPI

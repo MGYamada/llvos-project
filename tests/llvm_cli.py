@@ -1,0 +1,100 @@
+"""Check LLVOS command identity, PATH isolation and opt-in LLVM CLI parity."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from llvm_input import HELLO, INVALID, MODULES
+from native import check
+
+
+def main(tools, stock):
+    compat = tools.parent / "compat/bin"
+    names = {"llvm-as": "llvos-as", "llvm-dis": "llvos-dis", "opt": "llvos-opt", "lli": "llvos-lli"}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name, command in names.items():
+            check(not os.path.lexists(tools / name), f"stale LLVM alias: {name}")
+            check(shutil.which(name, path=f"{tools}:{stock}") == str(stock / name), name)
+            check((compat / name).samefile(tools / command), f"unexpected compatibility tool: {name}")
+            check(not (stock / name).samefile(compat / name), f"recursive baseline: {name}")
+
+        def invoke(directory, args, data):
+            # The program has to see both the caller's argv and stdin.
+            env = dict(os.environ, PATH=f"{directory}:{stock}:" + os.environ["PATH"])
+            p = subprocess.run(args, cwd=root, env=env, input=data, capture_output=True, timeout=20)
+            return p.returncode, p.stdout, p.stderr
+
+        def compare(*args, data=b"", success=True):
+            expected = invoke(stock, args, data)
+            actual = invoke(compat, args, data)
+            check((expected[0] == 0) == success, (args, expected[0], expected[2]))
+            check(actual == expected, (args, data[:80], expected[0], actual[0],
+                                       expected[1][:160], actual[1][:160], expected[2], actual[2]))
+            if args[1:] not in [("--help",), ("--version",)]:
+                named = invoke(tools, [names[args[0]], *args[1:]], data)
+                check(named == expected, (args, "prefixed command", named[0], named[2]))
+            return actual[1]
+
+        for name, command in names.items():
+            for flag in ("--help", "--version"):
+                compare(name, flag)
+                status, out, err = invoke(tools, [command, flag], b"")
+                check(status == 0 and not err and out.startswith(b"LLVOS ") and
+                      command.encode() in out and b"LLVM 23.1.7" in out, (command, flag, out, err))
+                if flag == "--help" and name == "lli":
+                    check(b"--llvos-broadcast" in out and b"--llvos-per-rank" in out, out)
+        src = root / 'input "quoted".llo'
+        for case in [*MODULES, *INVALID]:
+            src.write_text(case)
+            compare("llvm-as", src.name, "-o", "-", success=case not in INVALID)
+        for data in (b"; legacy \xff\r\ndefine i32 @main() { ret i32 0 }\r\n",
+                     b"@__llvos_program = global i32 42\ndefine i32 @main() { ret i32 0 }\n",
+                     b'@x = constant [6 x i8] c"hello\\00"\n' + HELLO.encode()):
+            bc = compare("llvm-as", "-", "-o", "-", data=data)
+            compare("llvm-as", "-o", "-", data=data)
+            compare("llvm-dis", "-", "-o", "-", data=bc)
+            compare("opt", "-O2", "-", "-o", "-", data=bc)
+            compare("opt", "-passes=instcombine", "-S", data=bc)
+            compare("lli", "-", data=bc)
+        src.write_text(HELLO)
+        for directory in (stock, compat, tools):
+            plain = root / "default.ll"
+            plain.write_text(HELLO)
+            dest = plain.with_suffix(".bc")
+            command = "llvos-as" if directory == tools else "llvm-as"
+            check(invoke(directory, [command, plain.name], b"") == (0, b"", b""), directory)
+            result = dest.read_bytes()
+            if directory == stock:
+                default = result
+            else:
+                check(result == default and result, "implicit llvm-as output changed")
+            dest.unlink()
+        compare("llvm-as", src.name, "-o", "host.bc")
+        compare("lli", "--jit-kind=orc", "host.bc")
+        compare("lli", "host.bc", "--version", success=False)
+        compare("lli", "host.bc", "-x", "--llvos-broadcast", success=False)
+        compare("lli", "missing.bc", success=False)
+        compare("opt", "-passes=unknown-pass", "host.bc", success=False)
+        compare("llvm-dis", "-", "-o", "-", data=b"not bitcode", success=False)
+        compare("llvm-as", "-", "-o", "-", data=INVALID[0].encode(), success=False)
+        src.write_text("declare i32 @getchar()\ndefine i32 @main() {\n"
+                       "  %v = call i32 @getchar()\n  ret i32 %v\n}\n")
+        compare("lli", src.name, data=b"x", success=False)
+        for directory in (stock, compat):
+            result = invoke(directory, ["sh", "-ec",
+                            "opt -passes=instcombine host.bc -o - | llc -filetype=obj -o out.o -"], b"")
+            check(result == (0, b"", b""), result)
+            obj = (root / "out.o").read_bytes()
+            if directory == stock:
+                baseline = obj
+            else:
+                check(baseline == obj and obj, "ordinary object pipeline changed")
+        print("LLVM CLI parity: diagnostics, raw bytes, pipes, tool options, argv and program stdin")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())

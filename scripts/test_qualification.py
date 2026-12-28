@@ -36,18 +36,25 @@ class QualificationTests(unittest.TestCase):
         original = Campaign.schedule(1)
         previous = Campaign.schedule(2)
         floating = Campaign.schedule(3)
+        control = Campaign.schedule(4)
         current = Campaign.schedule(SUITE)
-        self.assertEqual((len(original), len(previous), len(floating), len(current)), (62, 73, 77, 82))
+        self.assertEqual(tuple(map(len, (original, previous, floating, control, current))),
+                         (62, 73, 77, 82, 87))
         self.assertEqual(previous[:62], original)
         self.assertEqual(floating[:73], previous)
-        self.assertEqual(current[:77], floating)
+        self.assertEqual(control[:77], floating)
+        self.assertEqual(current[:82], control)
+        self.assertEqual([(key, opts["delivery"], opts.get("veto")) for key, *_, opts in current[82:]],
+                         [("lli", "source", None), ("lli", "bitcode", None),
+                          ("lli", "missing", "input"), ("lli", "corrupt", "input"),
+                          ("from-bc", "deployed", None)])
         self.assertEqual([(name, slots, probe, opts.get("policy"))
                           for _, name, slots, probe, opts in floating[73:]], [
             ("floating", (1, 1), None, None), ("fp-pairs", (1, 1), "fp", None),
             ("floating", (2, 1), None, None), ("fp-pairs", (2, 1), "fp", "parity"),
         ])
         self.assertEqual([(name, slots, probe, opts.get("policy"))
-                          for _, name, slots, probe, opts in current[77:]], [
+                          for _, name, slots, probe, opts in control[77:]], [
             ("decision", (2, 2), None, "decision"), ("subgroup", (2, 2), None, None),
             ("feedback", (1, 1), None, None), ("jacobi-f64", (1, 1), None, None),
             ("llvm-worker", (2, 1), None, None),

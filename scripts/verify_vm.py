@@ -84,9 +84,22 @@ def verify(root, name):
               "examples", "concept", ":!proofs"]
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", *inputs]).decode()
     files = compare_archive(setup / "project.tar.gz", {p: Path(p) for p in tracked.split("\0") if p})
+    timing = json.loads((setup / "toolchain-timing.json").read_text())
+    meta = timing["environment"]
+    require(meta["revision"] == digest((setup / "project.tar.gz").read_bytes()) and
+            meta["linking"] == "static" and meta["llvm"] == "23.1.7" and
+            meta["ranks"] == 3 and meta["samples"] == 5 and
+            meta["sha256"] == digest(Path("examples/llvm-worker.llo").read_bytes()),
+            "Wrong Linux benchmark inputs")
+    require(set(timing["series"]) == {"llvm", "llvos_cli", "embedded_default", "source",
+            "source_broadcast", "bc_o2", "bc_o2_broadcast", "embedded_o2"} and
+            all("first" in series and len(series["repetitions"]) == meta["samples"]
+                for series in timing["series"].values()), "Incomplete Linux measurements")
     report = json.loads((campaign / "report.json").read_text())
-    require(report["complete"] and report.get("suite") == 4 and len(report["jobs"]) == 82,
-            "Expected all 82 jobs from VM suite 4")
+    require(report["complete"] and report.get("suite") == 5 and len(report["jobs"]) == 87,
+            "Expected all 87 jobs from VM suite 5")
+    require([job.get("delivery") for job in report["jobs"][82:]] ==
+            ["source", "bitcode", "missing", "corrupt", "deployed"], "Missing distributed toolchain jobs")
     with tarfile.open(setup / "mpi.tar.gz") as bundle:
         for path in ("lib/libmpi.so.12", "bin/hydra_pmi_proxy"):
             require(digest(bundle.extractfile(path).read()) == report[path], f"Wrong {path}")
@@ -98,7 +111,8 @@ def verify(root, name):
     captured = {str(p.relative_to(campaign.parent)): p for p in campaign.rglob("*") if p.is_file()}
     entries = compare_archive(capture, captured, private=True)
     summary = summarize(report)
-    versions = {job["mpi"] for job in report["jobs"] if not job["plain"]}
+    summary["median_ms"] = {label: series["median_ms"] for label, series in timing["series"].items()}
+    versions = {job["mpi"] for job in report["jobs"] if not job["plain"] and job["veto"] != "input"}
     require(len(versions) == 1, "Expected one MPI implementation across all traced jobs")
     summary.update(revision=revision, suite=report["suite"], ctest=suites,
                    project_files=files, capture_files=entries,

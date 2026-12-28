@@ -33,8 +33,7 @@ def parseDistributed (text : String) (keepGraph := false) : IO (Except Diagnosti
 
 /-- LLVM comments and quoted byte strings need not be UTF-8. Preserve the
     input verbatim through verification, code generation and IR output. -/
-def parseBytes (bytes : ByteArray) (keepGraph := false) : IO (Except Diagnostics Input) := do
-  if let some text := distributedSource bytes then return ← parseDistributed text keepGraph
+def checkHost (bytes : ByteArray) : IO (Except Diagnostics Input) := do
   match ← Reader.check bytes with
   | .ok () => return .ok (.llvm bytes)
   | .error d =>
@@ -44,6 +43,10 @@ def parseBytes (bytes : ByteArray) (keepGraph := false) : IO (Except Diagnostics
       if let .error err := Parser.parseWithReturn text then
         if err.reason.startsWith "missing 'ret " then return .error err.single
     return .error d.single
+
+def parseBytes (bytes : ByteArray) (keepGraph := false) : IO (Except Diagnostics Input) := do
+  if let some text := distributedSource bytes then return ← parseDistributed text keepGraph
+  checkHost bytes
 
 def parseInput (text : String) : IO (Except Diagnostics Input) := parseBytes text.toUTF8
 

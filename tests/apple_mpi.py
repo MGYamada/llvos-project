@@ -47,7 +47,7 @@ def proxy_command(line, index, leader):
     return [program, *args]
 
 
-def launch(guests, slots, executable, env, workdir, limit=60):
+def launch(guests, slots, executable, env, workdir, limit=60, arguments=()):
     """Use Hydra's manual bootstrap. Bound the MPI job in each VM and on the host."""
     check(0 < len(slots) <= len(guests) and all(n > 0 for n in slots), slots)
     leader = guests[0]
@@ -56,7 +56,7 @@ def launch(guests, slots, executable, env, workdir, limit=60):
                "-iface", "eth0", "-hosts", hosts, "-n", sum(slots), "-wdir", workdir]
     for key, value in {**OFI, **env}.items():
         command.extend(["-genv", key, value])
-    command.append(executable)
+    command.extend([executable, *arguments])
 
     jobs = []
     deadline = time.monotonic() + limit + 10

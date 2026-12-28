@@ -18,6 +18,12 @@ if(NOT LLVM_VERSION STREQUAL "23.1.7")
 endif()
 llvm_config(LLVM_INCLUDES --includedir)
 llvm_config(LLVM_BINDIR --bindir)
+foreach(tool llvm-as llvm-dis opt lli)
+  if(NOT EXISTS "${LLVM_BINDIR}/${tool}")
+    message(FATAL_ERROR "Missing ${LLVM_BINDIR}/${tool}. Set LLVM_CONFIG to a complete LLVM 23.1.7 toolchain")
+  endif()
+endforeach()
+message(STATUS "LLVM tools: ${LLVM_BINDIR}")
 # The CLI also works before CMake when llvm-config is on PATH. Keep the
 # host toolchain separate from the MPI/Lean linker command.
 set(host_cc "${CMAKE_C_COMPILER}")
@@ -57,12 +63,15 @@ find_program(LEAN lean REQUIRED)
 execute_process(COMMAND "${LEAN}" --print-prefix WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   OUTPUT_VARIABLE LEAN_PREFIX OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 set(LEAN_BUILD "${CMAKE_SOURCE_DIR}/.lake/build/lib")
+set(lean_archives "${LEAN_BUILD}/libllvos_LLVOS.a" "${LEAN_BUILD}/libllvos_FinSystem.a"
+  "${LEAN_BUILD}/libllvos_CoTangent.a")
 add_custom_target(llvos ALL
   COMMAND "${LAKE}" build llvos LLVOS:static FinSystem:static CoTangent:static
+  BYPRODUCTS ${lean_archives}
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" VERBATIM)
 
 add_library(llvos_runtime STATIC
-  native/Launch.cpp native/Jit.cpp native/Runtime.cpp native/Control.cpp
+  native/EmbeddedMain.cpp native/DefaultPolicy.c native/Launch.cpp native/Jit.cpp native/Runtime.cpp native/Control.cpp
   native/Memory.cpp native/Mpi.cpp native/RankTrace.cpp)
 target_compile_features(llvos_runtime PRIVATE cxx_std_17)
 target_compile_options(llvos_runtime PRIVATE -Wall -Wextra)
@@ -74,8 +83,7 @@ set(native_libs ${llvm_libraries} ${MPI_C_LIBRARIES})
 # unrelated library on the launcher's build host cannot win a -l lookup.
 separate_arguments(mpi_link_flags UNIX_COMMAND "${MPI_C_LINK_FLAGS}")
 set(flags "${LEAN_PREFIX}/bin/leanc" "$<TARGET_FILE:llvos_runtime>"
-  "${LEAN_BUILD}/libllvos_LLVOS.a" "${LEAN_BUILD}/libllvos_FinSystem.a"
-  "${LEAN_BUILD}/libllvos_CoTangent.a" "-linitialize_minimal" ${native_libs} ${mpi_link_flags})
+  ${lean_archives} "-linitialize_minimal" ${native_libs} ${mpi_link_flags})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   # Use one glibc for the startup objects and the MPI dependencies. ORC's
   # ELF registration also needs the GCC unwinder for whole .eh_frame sections.
@@ -115,6 +123,65 @@ list(JOIN flags "\n" link_file)
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/llvos.link" CONTENT "${link_file}\n")
 message(STATUS "LLVM ${LLVM_VERSION}, MPI ${MPI_C_VERSION}, CPU memory")
 
+# Keep ordinary LLVM tools independent of MPI. Only distributed execution
+# path enters the MPI launcher. Both use the same checked image reader.
+set(tool_bin "${CMAKE_BINARY_DIR}/bin")
+file(MAKE_DIRECTORY "${tool_bin}")
+add_library(llvos_input OBJECT native/Bitcode.cpp native/ToolInput.cpp)
+add_library(llvos_command OBJECT native/Command.cpp)
+add_executable(llvos-driver native/Driver.cpp $<TARGET_OBJECTS:llvos_command>)
+set_target_properties(llvos-driver PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${tool_bin}")
+add_library(llvos_tool OBJECT native/Tool.cpp)
+add_library(llvos_run OBJECT native/Run.cpp)
+foreach(target llvos_input llvos_command llvos-driver llvos_tool llvos_run)
+  target_compile_features(${target} PRIVATE cxx_std_17)
+  target_compile_options(${target} PRIVATE -Wall -Wextra)
+  target_include_directories(${target} SYSTEM PRIVATE "${LLVM_INCLUDES}" "${LEAN_PREFIX}/include")
+endforeach()
+foreach(target llvos_command llvos-driver llvos_tool)
+  target_compile_definitions(${target} PRIVATE LLVOS_LINK_CONFIG="${CMAKE_BINARY_DIR}/llvos.link")
+endforeach()
+target_compile_definitions(llvos_command PRIVATE LLVOS_LLVM_BIN="${LLVM_BINDIR}")
+target_compile_definitions(llvos-driver PRIVATE LLVOS_CLI="${CMAKE_SOURCE_DIR}/.lake/build/bin/llvos"
+  LLVOS_VERSION="${PROJECT_VERSION}" LLVOS_LLVM_VERSION="${LLVM_VERSION}")
+set(driver_flags ${flags})
+list(REMOVE_ITEM driver_flags "$<TARGET_FILE:llvos_runtime>" ${MPI_C_LIBRARIES} ${mpi_link_flags})
+list(POP_FRONT driver_flags leanc)
+add_custom_command(OUTPUT "${tool_bin}/llvos-tool"
+  COMMAND "${leanc}" $<TARGET_OBJECTS:llvos_tool> $<TARGET_OBJECTS:llvos_command>
+    $<TARGET_OBJECTS:llvos_input> ${driver_flags} -o "${tool_bin}/llvos-tool"
+  DEPENDS llvos llvos_command llvos_tool llvos_input $<TARGET_OBJECTS:llvos_tool>
+    $<TARGET_OBJECTS:llvos_command> $<TARGET_OBJECTS:llvos_input> ${lean_archives}
+  COMMAND_EXPAND_LISTS VERBATIM)
+set(run_flags ${flags})
+list(POP_FRONT run_flags)
+add_custom_command(OUTPUT "${tool_bin}/llvos-run"
+  COMMAND "${leanc}" $<TARGET_OBJECTS:llvos_run> $<TARGET_OBJECTS:llvos_input>
+    ${run_flags} -o "${tool_bin}/llvos-run"
+  DEPENDS llvos llvos_runtime llvos_run llvos_input $<TARGET_OBJECTS:llvos_run>
+    $<TARGET_OBJECTS:llvos_input> ${lean_archives}
+  COMMAND_EXPAND_LISTS VERBATIM)
+add_custom_target(llvos_tools ALL DEPENDS llvos-driver "${tool_bin}/llvos-tool" "${tool_bin}/llvos-run")
+foreach(tool llvos llvos-as llvos-dis llvos-opt llvos-lli)
+  add_custom_command(TARGET llvos_tools POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E create_symlink llvos-driver "${tool_bin}/${tool}" VERBATIM)
+endforeach()
+
+# Only an explicit PATH selection should shadow the system LLVM tools.
+set(compat_bin "${CMAKE_BINARY_DIR}/compat/bin")
+file(MAKE_DIRECTORY "${compat_bin}")
+foreach(tool llvm-as llvm-dis opt lli)
+  # Remove only the links made by older builds in this build tree.
+  if(IS_SYMLINK "${tool_bin}/${tool}")
+    file(READ_SYMLINK "${tool_bin}/${tool}" old_target)
+    if(old_target STREQUAL "llvos-driver")
+      file(REMOVE "${tool_bin}/${tool}")
+    endif()
+  endif()
+  add_custom_command(TARGET llvos_tools POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E create_symlink ../../bin/llvos-driver "${compat_bin}/${tool}" VERBATIM)
+endforeach()
+
 include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -124,6 +191,15 @@ if(BUILD_TESTING)
   add_test(NAME llvm_input COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/llvm_input.py" "${CMAKE_BINARY_DIR}/llvos.link"
     "${LLVM_BINDIR}" "${host_cc}")
+  foreach(suite llvm_cli distributed_bitcode)
+    add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}")
+    set_tests_properties(${suite} PROPERTIES TIMEOUT 180)
+  endforeach()
+  add_test(NAME lli_distributed COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/lli_distributed.py" "${tool_bin}" "${LLVM_BINDIR}"
+    "${MPIEXEC_EXECUTABLE}")
+  set_tests_properties(lli_distributed PROPERTIES TIMEOUT 360)
   add_test(NAME llvm_worker COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/llvm_worker.py" "${MPIEXEC_EXECUTABLE}"
     "${CMAKE_BINARY_DIR}/llvos.link" "${LLVM_BINDIR}/llvm-as")
