@@ -63,38 +63,42 @@ def index (g : Graph) : Except String Index := do
   return ⟨preds, dom, order⟩
 
 structure Definition where
-  bits : Nat
+  ty : Ty
   block : Nat
   position : Nat
   deriving Inhabited
 
 abbrev Defs := Array (Option Definition)
 
-def define (defs : Defs) (id bits block position : Nat) : Except String Defs := do
-  unless validWidth bits do throw s!"invalid integer width {bits}"
+def define (defs : Defs) (id : Nat) (ty : Ty) (block position : Nat) : Except String Defs := do
+  match ty with
+  | .int bits => unless validWidth bits do throw s!"invalid integer width {bits}"
+  | .fp t => unless t.isFloat do throw "invalid floating-point format"
   unless defs[id]? matches some none do throw s!"duplicate or invalid register {id}"
-  return defs.set! id (some ⟨bits, block, position⟩)
+  return defs.set! id (some ⟨ty, block, position⟩)
 
-def infer (g : Graph) (args : Nat) : Except String Defs := do
+def infer (g : Graph) (args : Nat) (input := ScalarType.i64) : Except String Defs := do
   let mut defs : Defs := Array.replicate (registers g args) none
-  for i in [:args] do defs ← define defs i 64 0 0
+  for i in [:args] do defs ← define defs i (.ofScalar input) 0 0
   for b in g, i in [:g.size] do
-    for p in b.phis do defs ← define defs p.dst p.bits i 0
-    for (id, e) in b.body, k in [1:b.body.size+1] do defs ← define defs id e.width i k
+    for p in b.phis do defs ← define defs p.dst p.ty i 0
+    for (id, e) in b.body, k in [1:b.body.size+1] do defs ← define defs id e.ty i k
   return defs
 
-def available (defs : Defs) (idx : Index) (block pos bits : Nat) : Value → Bool
-  | .lit v => validWidth bits && v ≤ mask bits
+def available (defs : Defs) (idx : Index) (block pos : Nat) (ty : Ty) : Value → Bool
+  | .lit v => match ty with
+    | .int bits => validWidth bits && v ≤ mask bits
+    | .fp t => t.isFloat && t.valid v
   | .reg i =>
     match defs[i]?.join with
     | none => false
-    | some d => d.bits == bits &&
+    | some d => d.ty == ty &&
         (if d.block == block then d.position < pos else idx.dominates d.block block)
 
-def use (defs : Defs) (idx : Index) (block pos bits : Nat) (v : Value) :
+def use (defs : Defs) (idx : Index) (block pos : Nat) (ty : Ty) (v : Value) :
     Except String Unit := do
-  unless available defs idx block pos bits v do
-    throw s!"invalid i{bits} operand {repr v} in block {block} (type or dominance)"
+  unless available defs idx block pos ty v do
+    throw s!"invalid {ty} operand {repr v} in block {block} (type or dominance)"
 
 def legal (boot : Bool) : Expr → Bool
   | .binary op b _ y =>
@@ -104,30 +108,36 @@ def legal (boot : Bool) : Expr → Bool
       | .reg .. => false
     else true
   | .cast op b d _ => if op == .trunc then d < b else b < d
+  | .fp _ ty .. | .sqrt ty .. | .fcmp _ ty .. | .fpSelect ty .. => !boot && ty.isFloat
+  | .fpCast src dst _ => !boot && dst.isFloat && src != dst
   | .external _ => boot
   | _ => true
 
 def phiOK (g : Graph) (idx : Index) (defs : Defs) (i : Nat) (p : Phi) : Bool :=
   !p.inputs.isEmpty && (p.inputs.toList.map Prod.fst).mergeSort == idx.preds[i]!.mergeSort &&
     p.inputs.all fun (j, v) =>
-      available defs idx j (g[j]!.body.size + 1) p.bits v &&
+      available defs idx j (g[j]!.body.size + 1) p.ty v &&
       (p.inputs.find? (·.1 == j)).map Prod.snd == some v
 
 def phisOK (g : Graph) (idx : Index) (defs : Defs) : Bool :=
   g.toList.zipIdx.all fun (b, i) => b.phis.all (phiOK g idx defs i)
 
-def operands (g : Graph) (idx : Index) (defs : Defs) (boot : Bool) : Except String Unit := do
+def operands (g : Graph) (idx : Index) (defs : Defs) (boot : Bool)
+    (output := ScalarType.i64) : Except String Unit := do
   for b in g, i in [:g.size] do
+    if boot && b.phis.any (fun p => p.ty matches .fp ..) then
+      throw "floating-point phi outside a worker"
     for (_, e) in b.body, k in [1:b.body.size+1] do
       unless legal boot e do
         let reason := match e with
           | .binary op bits _ (.reg _) => s!"{repr op} requires a literal shift count in 0..{bits-1}"
           | .binary op bits _ (.lit n) => s!"{repr op} shift count {n} is outside 0..{bits-1}"
           | .cast .. => "invalid cast"
-          | _ => "invalid external operation"
+          | .external .. => "invalid external operation"
+          | _ => "invalid floating-point operation"
         throw s!"{reason} in block {i}, instruction {k}"
-      for (bits, v) in e.uses do use defs idx i k bits v
-    for (bits, v) in b.exit.uses do use defs idx i (b.body.size+1) bits v
+      for (ty, v) in e.uses do use defs idx i k ty v
+    for (ty, v) in b.exit.usesFor output do use defs idx i (b.body.size+1) ty v
     match b.exit with
     | .ret v => unless v.isNone == boot do throw s!"invalid return type in block {i}"
     | .switch bits _ _ cases =>
@@ -136,11 +146,12 @@ def operands (g : Graph) (idx : Index) (defs : Defs) (boot : Bool) : Except Stri
     | _ => pure ()
 
 /-- The same admission is used when decoding a saved graph. -/
-def validate (g : Graph) (boot := false) : Except String Index := do
+def validate (g : Graph) (boot := false) (input := ScalarType.i64) (output := ScalarType.i64) :
+    Except String Index := do
   let idx ← index g
-  let defs ← infer g (if boot then 3 else 1)
+  let defs ← infer g (if boot then 3 else 1) input
   unless phisOK g idx defs do throw "phi inputs must match predecessor edges, types and dominance"
-  operands g idx defs boot
+  operands g idx defs boot output
   return idx
 
 end LLVOS.SSA

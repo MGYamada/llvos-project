@@ -68,6 +68,13 @@ def workers(c, assembler):
             case(ty, literal, bits)
             case(ty, "f0x" + bits, bits)
         case(ty, "f0x" + nan, nan, singleton=True)
+        inf = "7f800000" if ty == "f32" else "7ff0000000000000"
+        for literal, bits in [("0.0", "0"*width), ("-0.0", "8".ljust(width, "0")),
+                              ("-1.0", canonical), ("f0x" + neginf, canonical),
+                              ("f0x" + inf, inf), ("f0x" + nan, canonical),
+                              (tiny, "1a3504f3" if ty == "f32" else "1e60000000000000"),
+                              ("2.0", "3fb504f3" if ty == "f32" else "3ff6a09e667f3bcd")]:
+            case(ty, literal, bits, f"sqrt {ty} %x")
         case(ty, tiny, "2".zfill(width), f"fadd {ty} %x, %x")
         case(ty, "-" + tiny, "8".ljust(width, "0"), f"fdiv {ty} %x, 2.0")
         case(ty, "1.0", third, f"fdiv {ty} %x, 3.0")
@@ -98,8 +105,133 @@ def workers(c, assembler):
     check(workers and all(body.count("fcmp uno") <= 1 for body in workers), ir)
     check(any(body.count("fadd double") == 33 and body.count("fcmp uno") == 1
               for body in workers), ir)
+    for ty in ("f32", "f64"):
+        check(ir.count(f"@llvm.sqrt.{ty}(") == 9, ir)
     for op in ("fadd", "fsub", "fmul", "fdiv", "uitofp", "fpext", "fptrunc"):
         check(f" {op} " in ir, f"missing {op} in worker IR")
+
+
+def float_helpers(c):
+    def reject(text, reason):
+        path = c.root / "bad-worker.llo"
+        path.write_text(text)
+        report, _ = run([c.compiler, "--check", path, "--json"], env=c.env, success=False)
+        check(reason in report, report)
+
+    source = (ROOT / "examples/sqrt-loop.llo").read_text()
+    image = c.build("roots", source)
+    for n, opts in [(1, {}), (3, {}), (4, {"LLVOS_PLACEMENT": "2,0,3,0,2"})]:
+        out, _, _ = c.launch(image, n, **opts)
+        by_pid = {pid: v for (_, pid), v in rows(out).items()}
+        check(by_pid == {0: [(0, "f0x4000000000000000")], 2: [(4, "f0x40320e8a294caf76")]}, out)
+    for old, new, reason in [
+            ("fsub double", "fsub fast double", "fast"),
+            ("fcmp olt", "fcmp nnan olt", "nnan"),
+            ("@llvm.sqrt.", "@llvm.sin.", "without a local definition"),
+            ("call double @root", "call double @sixteenth", "recursive"),
+            ("@sixteenth(double %x) {", '@sixteenth(double %x) "denormal-fp-math"="positive-zero" {',
+             "unsupported function attribute")]:
+        reject(source.replace(old, new), reason)
+
+    # An LLO forward call, an identity helper and an unused arithmetic
+    # result. None of the moves may quiet a signaling NaN.
+    simple = """system @s = ring 1
+define f32 @outer(f32 %x) {
+  %z = call f32 @mag(f32 %x)
+  %c = call f32 @copy(f32 %z)
+  ret f32 %c
+}
+define f32 @copy(f32 %x) {
+  %unused = sqrt f32 %x
+  ret f32 %x
+}
+define f32 @mag(f32 %x) {
+  %m = fmul f32 %x, %x
+  %r = sqrt f32 %m
+  ret f32 %r
+}
+define llo @boot() {
+  %t = spawn @outer(f32 -3.0) on 0
+  wait %t
+  %s = spawn @copy(f32 f0xffa01234) on 0
+  wait %s
+  ret void
+}
+"""
+    out, _, _ = c.launch(c.build("forward", simple), 2)
+    check(rows(out) == {(0, 0): [(0, "f0x40400000"), (1, "f0xffa01234")]}, out)
+    reject(simple.replace("call f32 @mag", "call f32 @outer"), "recursive")
+    reject(simple.replace("call f32 @mag", "call f64 @mag"), "expected")
+    reject(simple.replace("sqrt f32", "sqrt i64"), "requires f32 or f64")
+    reject(simple.replace("call f32 @mag", "call f32 @missing"), "@missing")
+
+    defs = ["system @s = ring 1"]
+    calls = ["define llo @boot() {"]
+    expected = []
+
+    def sample(fn, ty, value, bits):
+        k = len(expected)
+        calls.extend([f"  %t{k} = spawn @{fn}({ty} {value}) on 0", f"  wait %t{k}"])
+        expected.append((k, "f0x" + bits))
+
+    for t, ty, snan, qnan, canonical, tiny, inf, negzero in [
+            ("float", "f32", "ffa01234", "ffc01234", "7fc00000", "1a3504f3", "7f800000", "80000000"),
+            ("double", "f64", "fff0000000001234", "fff8000000001234", "7ff8000000000000",
+             "1e60000000000000", "7ff0000000000000", "8000000000000000")]:
+        defs.append(f"""declare {t} @llvm.sqrt.{ty}({t})
+define {t} @sqrt{ty}({t} %x) {{
+  %v = call {t} @llvm.sqrt.{ty}({t} %x)
+  ret {t} %v
+}}
+define {t} @choose{ty}({t} %x) {{
+entry:
+  %unordered = fcmp uno {t} %x, 0.0
+  br i1 %unordered, label %copy, label %compute
+copy:
+  %eq = fcmp oeq {t} %x, %x
+  %y = select i1 %eq, {t} f0x{qnan}, {t} %x
+  ret {t} %y
+compute:
+  %z = call {t} @sqrt{ty}({t} %x)
+  ret {t} %z
+}}
+define {t} @phi{ty}({t} %x) {{
+entry:
+  %v = call {t} @choose{ty}({t} %x)
+  %c = fcmp ogt {t} %x, 0.0
+  %p = select i1 %c, {t} f0x{snan}, {t} %v
+  ret {t} %p
+}}
+define {t} @literal{ty}({t} %x) {{
+  ret {t} f0x{qnan}
+}}""")
+        for value, bits in [("f0x"+snan, canonical), ("f0x"+qnan, canonical), ("-1.0", canonical),
+                            ("-0.0", negzero), ("0.0", "0"*len(inf)), ("f0x"+inf, inf),
+                            ("f0x"+"1".zfill(len(inf)), tiny)]:
+            sample("sqrt"+ty, ty, value, bits)
+        for value, bits in [("f0x"+snan, snan), ("-1.0", canonical), ("-0.0", negzero), ("1.0", snan)]:
+            sample("phi"+ty, ty, value, bits)
+        sample("literal"+ty, ty, "0.0", qnan)
+    defs.append("""define double @convert(i64 %x) {
+  %v = uitofp i64 %x to double
+  %lo = fptrunc double %v to float
+  %y = fpext float %lo to double
+  ret double %y
+}""")
+    sample("convert", "i64", str(2**53 + 2**29 + 1), "4340000000000000")
+    image = c.build("float-phi", "\n".join([*defs, *calls, "ret void", "}"]))
+    ir, _ = run([c.compiler, "--emit-llvm", image[0], 1, 0], env=c.env)
+    workers = re.findall(r"define internal i64 @worker\d+\(.*?\n\}", ir, re.S)
+    check(workers and all(body.count(" = select i1 %normalize,") <= 1 for body in workers), ir)
+    check("phi i1" in ir and "@choose" not in ir, ir)
+    tools = Path(c.env["LLVOS_LINK_CONFIG"]).parent / "bin"
+    bc, exe = c.root / "float-phi.bc", c.root / "float-o2"
+    run([tools / "llvos-opt", "-O2", image[0], "-o", bc], env=c.env)
+    run([c.compiler, bc, "-o", exe], env=c.env)
+    for program in (image, (bc, exe)):
+        out, _, _ = c.launch(program, 2)
+        check(rows(out) == {(0, 0): expected}, (out, expected))
+    print("Floating helpers, bounded loop, select, phi and NaN payloads passed", flush=True)
 
 
 def events(capture, rank, kind):
@@ -563,6 +695,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="llvos-fp-") as tmp:
         campaign = Campaign(Path(tmp), *map(Path, sys.argv[1:3]))
         workers(campaign, sys.argv[3])
+        float_helpers(campaign)
         dots(campaign)
         exchange(campaign)
         identity_image(campaign)

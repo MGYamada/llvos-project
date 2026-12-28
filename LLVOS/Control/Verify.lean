@@ -272,10 +272,10 @@ private def invalidSSA (syn : Syntax) (source : Parser.Source) (msg : String) : 
     unless b.exit.uses.all (fun x => SSA.available defs idx i (k+1) x.1 x.2) do
       if let .branch (.reg id) .. := b.exit then
         if let some defn := defs[id]?.join then
-          if defn.bits != 1 then
+          if defn.ty != .int 1 then
             let name := loc.term.words[2]!
-            return ((diagnostic .typeMismatch s!"branch condition {name} is an i{defn.bits} register, expected i1" [name]
-              (some s!"Compare it first with '%cond = icmp ne i{defn.bits} {name}, 0', then use 'br i1 %cond'")).onLine loc.term.number).single
+            return ((diagnostic .typeMismatch s!"branch condition {name} is an {defn.ty} register, expected i1" [name]
+              (some s!"Compare it first with '%cond = icmp ne {defn.ty} {name}, 0', then use 'br i1 %cond'")).onLine loc.term.number).single
       return (d.onLine loc.term.number).single
   return d.single
 

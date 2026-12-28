@@ -435,6 +435,7 @@ theorem CheckedProgram.recheck (p : CheckedProgram) : p.program.check = .ok p :=
     split <;> simp_all
 
 def Program.needsV9 (p : Program) : Bool := Id.run do
+  if p.workers.any Worker.needsV9 then return true
   let mut windowResult := false
   for op in p.ops do
     if windowResult && (op matches .broadcast ..) then return true

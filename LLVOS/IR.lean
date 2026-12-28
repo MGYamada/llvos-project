@@ -106,6 +106,7 @@ inductive Operand where
 inductive Calculation where
   | binary (op : Binary) (lhs rhs : Operand)
   | fp (op : FPOp) (ty : ScalarType) (lhs rhs : Operand)
+  | sqrt (ty : ScalarType) (arg : Operand)
   | olt (ty : ScalarType) (lhs rhs : Operand)
   | cast (src dst : ScalarType) (arg : Operand)
   deriving DecidableEq, Repr
@@ -117,6 +118,7 @@ instance : ToJson Calculation where
     | .binary op a b => Json.mkObj [("op", toJson op), ("lhs", toJson a), ("rhs", toJson b)]
     | .fp op t a b => Json.mkObj [("fp", toJson op), ("ty", toJson t),
         ("lhs", toJson a), ("rhs", toJson b)]
+    | .sqrt t arg => Json.mkObj [("sqrt", toJson t), ("arg", toJson arg)]
     | .olt t a b => Json.mkObj [("olt", toJson t), ("lhs", toJson a), ("rhs", toJson b)]
     | .cast s t arg => Json.mkObj [("src", toJson s), ("dst", toJson t), ("arg", toJson arg)]
 
@@ -131,6 +133,8 @@ instance : FromJson Calculation where
       return .fp (← j.getObjValAs? FPOp "fp") (← j.getObjValAs? ScalarType "ty")
         (← j.getObjValAs? Operand "lhs") (← j.getObjValAs? Operand "rhs")
     | false, false, true =>
+      if fields.contains "sqrt" then
+        return .sqrt (← j.getObjValAs? ScalarType "sqrt") (← j.getObjValAs? Operand "arg")
       return .cast (← j.getObjValAs? ScalarType "src") (← j.getObjValAs? ScalarType "dst")
         (← j.getObjValAs? Operand "arg")
     | false, false, false =>
@@ -154,6 +158,17 @@ structure Worker where
   /-- A second argument supplies the element at the stencil index. -/
   center : Bool := false
   deriving DecidableEq, Repr
+
+def Worker.needsV9 (w : Worker) : Bool :=
+  w.body.any (· matches .sqrt ..) ||
+  w.graph?.any fun g => w.input.isFloat || w.output.isFloat || g.any fun b =>
+    b.phis.any (fun p => p.ty matches .fp ..) ||
+    b.body.any fun (_, e) => e matches .fp .. | .sqrt .. | .fpCast .. | .fcmp .. | .fpSelect ..
+
+def Worker.usesSqrt (w : Worker) (t : ScalarType) : Bool :=
+  w.body.any (fun c => match c with | .sqrt ty _ => ty == t | _ => false) ||
+  w.graph?.any fun g => g.any fun b => b.body.any fun (_, e) =>
+    match e with | .sqrt ty _ => ty == t | _ => false
 
 /-- The runtime uses the same cutoff for range and stencil callbacks. -/
 def Worker.inlineLimit : Nat := 32

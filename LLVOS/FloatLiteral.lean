@@ -56,4 +56,24 @@ public def floatLiteral (ty : ScalarType) (s : String) : Except Diagnostic UInt6
       (some s!"Use a representable {ty} value or specify the intended bits with 'f0x' and {width} hexadecimal digits")
   return if negative then bits ||| (if single then 0x80000000 else 0x8000000000000000) else bits
 
+/-- LLVM 23 prints infinities and NaNs symbolically. The printed payload
+    excludes the quiet bit. Decode the original word without a host float. -/
+public def llvmFloatLiteral (ty : ScalarType) (s : String) : Except Diagnostic UInt64 := do
+  let (neg, magnitude) := sign s
+  let inf : UInt64 := if ty == .f32 then 0x7f800000 else 0x7ff0000000000000
+  let q : UInt64 := if ty == .f32 then 0x400000 else 0x8000000000000
+  let signBit : UInt64 := if ty == .f32 then 0x80000000 else 0x8000000000000000
+  let base := if neg then inf ||| signBit else inf
+  if magnitude == "inf" then return base
+  if magnitude == "qnan" then return base ||| q
+  if magnitude.startsWith "nan(0x" || magnitude.startsWith "snan(0x" then
+    let signaling := magnitude.startsWith "s"
+    let digits := ((magnitude.drop (if signaling then 7 else 6)).dropEnd 1).toString
+    let some payload := hexBits? digits digits.length |
+      throw <| diagnostic .invalidNumber "invalid LLVM NaN payload"
+    unless magnitude.endsWith ")" && digits.length ≤ 13 && payload < q && payload != 0 do
+      throw <| diagnostic .invalidNumber "invalid LLVM NaN payload"
+    return base ||| payload ||| (if signaling then 0 else q)
+  floatLiteral ty s
+
 end LLVOS.Parser

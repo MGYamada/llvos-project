@@ -27,11 +27,19 @@ private def canonicalLines (ir : String) : Array Line := Id.run do
     let mut words := #[]
     let mut word := ""
     let mut quoted := false
+    let mut payload := false
     for c in line.toList do
       if c == '"' then
         quoted := !quoted
         word := word.push c
       else if quoted then word := word.push c
+      else if payload then
+        word := word.push c
+        if c == ')' then payload := false
+      else if c == '(' && ["+nan", "-nan", "+snan", "-snan"].contains word then
+        -- A symbolic NaN and its payload form one operand.
+        payload := true
+        word := word.push c
       else if c == ';' then break
       else if c.isWhitespace || "(),={}[]".contains c then
         if !word.isEmpty then words := words.push word

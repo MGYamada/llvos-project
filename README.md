@@ -91,7 +91,8 @@ launch, exchanging one word in each direction across each remote boundary.
 ## Use LLVM input and runtime control
 
 Use the same compiler to verify an LLVM library, link a host entry point
-or reuse an integer worker. The following commands only need the Lake
+or reuse an integer or [floating worker](examples/sqrt-loop.llo).
+The following commands only need the Lake
 build, LLVM 23.1.7 tools and the system C linker driver.
 
 ```sh
@@ -101,6 +102,7 @@ llvos --check hello.ll
 llvos hello.ll -o hello
 ./hello
 llvos --run-ref examples/llvm-worker.llo 3
+llvos --run-ref examples/sqrt-loop.llo 3
 ```
 
 [control.llo](examples/control.llo) chooses which task writes a region and

@@ -351,7 +351,16 @@ private def testCheckedProgram : IO Unit := do
   invalidGraph #[⟨#[], #[], .ret none⟩] "return type"
   invalidGraph #[⟨#[], #[(1, .external 64)], .ret (some (.reg 1))⟩] "external operation"
   invalidGraph #[⟨#[], #[(1, .cast .trunc 64 8 (.reg 0))], .ret (some (.reg 1))⟩] "type or dominance"
-  invalidGraph #[⟨#[], #[], .jump 1⟩, ⟨#[⟨1, 64, #[]⟩], #[], .ret (some (.reg 1))⟩] "phi inputs"
+  invalidGraph #[⟨#[], #[], .jump 1⟩, ⟨#[⟨1, .int 64, #[]⟩], #[], .ret (some (.reg 1))⟩] "phi inputs"
+  invalidGraph #[⟨#[], #[(1, .sqrt .f64 (.reg 0))], .ret (some (.reg 1))⟩] "type or dominance"
+  invalidGraph #[⟨#[], #[(1, .fpCast .i64 .f64 (.reg 0)), (2, .binary .add 64 (.reg 1) (.lit 1))],
+    .ret (some (.reg 2))⟩] "type or dominance"
+  invalidGraph #[⟨#[], #[(1, .fpSelect .f32 (.lit 1) (.lit 0) (.lit 0x100000000))],
+    .ret (some (.reg 0))⟩] "type or dominance"
+  let typed := graphWorker #[⟨#[], #[(1, .sqrt .f64 (.reg 0))], .ret (some (.reg 1))⟩]
+  let sqrtProgram : Program := ⟨.flat, #[{typed with input := .f64, output := .f64}], #[], none⟩
+  discard <| IO.ofExcept (CheckedProgram.decode (wireImage sqrtProgram))
+  rejects (CheckedProgram.decode (wireImage sqrtProgram 8)) "requires LLVOS image version 9"
   let returning := graphWorker #[⟨#[], #[], .ret (some (.reg 0))⟩]
   checkBad ⟨.flat, #[{ returning with body := Worker.square.body }], #[], none⟩ "ambiguous worker"
   -- Raw numeric images and the FFI must enforce the same types as source
@@ -364,6 +373,7 @@ private def testCheckedProgram : IO Unit := do
   badWorker (.fp .mul .i64 (.lit 0) (.lit 1)) "type mismatch"
   badWorker (.fp .add .f64 (.reg 0) (.lit 0)) "type mismatch"
   badWorker (.fp .sub .f32 (.reg 0) (.lit 0x100000000)) "nonzero upper bits"
+  badWorker (.sqrt .i64 (.reg 0)) "type mismatch"
   badWorker (.cast .f32 .i64 (.reg 0)) "invalid cast"
   badWorker (.cast .f32 .f32 (.reg 0)) "invalid cast"
   badWorker (.cast .i64 .f32 (.reg 0)) "type mismatch"
@@ -1252,7 +1262,7 @@ private def testControl : IO Unit := do
   discard <| IO.ofExcept (SSA.validate spin)
   rejects (SSA.run spin 0 3) "instruction limit"
   let swap : Array SSA.Phi :=
-    #[⟨0, 64, #[(1, .reg 1)]⟩, ⟨1, 64, #[(1, .reg 0)]⟩]
+    #[⟨0, .int 64, #[(1, .reg 1)]⟩, ⟨1, .int 64, #[(1, .reg 0)]⟩]
   ensure ((← IO.ofExcept (SSA.enter swap 1 #[12, 23])) == #[23, 12]) "parallel phi swap"
   IO.println "Control image, back-edge loans, linear receipts, simultaneous phi and fuel passed"
 

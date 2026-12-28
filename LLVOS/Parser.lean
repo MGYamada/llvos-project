@@ -98,22 +98,22 @@ private def binary (s : String) (ty : ScalarType) : Except Diagnostic Binary :=
   | "eq" => .ok .eq
   | "ult" => .ok .ult
   | _ =>
-    let ops := if ty.isFloat then "'fadd', 'fsub', 'fmul', 'fdiv'"
+    let ops := if ty.isFloat then "'fadd', 'fsub', 'fmul', 'fdiv', 'sqrt'"
       else "'add', 'sub', 'mul', 'and', 'or', 'xor', 'lshr', 'eq', 'ult'"
     .error <| diagnostic .unknownInstruction s!"unsupported {ty} operation '{s}'" []
       (some s!"Expected one of {ops}")
 
-private abbrev Registers := List (String × Nat × ScalarType)
+private abbrev Registers := List (String × Operand × ScalarType)
 
 private def operand (env : Registers) (ty : ScalarType) (s : String) : Except Diagnostic Operand := do
   if s.startsWith "%" then
     let some (i, actual) := env.lookup s |
       throw <| diagnostic .invalidReference s!"unknown worker value {s}" [s]
     requireType ty actual s [s]
-    return .reg i
+    return i
   return .lit (← typedLiteral ty s)
 
-private def fpOp? : String → Option FPOp
+def fpOp? : String → Option FPOp
   | "fadd" => some .add
   | "fsub" => some .sub
   | "fmul" => some .mul
@@ -134,6 +134,10 @@ private def calculation (env : Registers) (dst : String) (rhs : List String) :
       throw <| diagnostic .malformedInstruction s!"unsupported floating-point flag '{flag}'" []
         (some s!"Remove '{flag}' and use '{op} TYPE VALUE, VALUE' to round each operation separately")
   match rhs with
+  | ["sqrt", ty, x] =>
+    let ty ← scalarType ty
+    unless ty.isFloat do throw <| diagnostic .typeMismatch "sqrt requires f32 or f64"
+    return (.sqrt ty (← operand env ty x), ty)
   | ["fcmp", "olt", ty, x, ",", y] =>
     let ty ← scalarType ty
     unless ty.isFloat do throw <| diagnostic .typeMismatch "fcmp olt needs f32 or f64 operands"
@@ -175,7 +179,35 @@ private def calculation (env : Registers) (dst : String) (rhs : List String) :
     throw <| diagnostic .malformedInstruction "malformed worker calculation" []
       (some "Expected 'OP TYPE VALUE, VALUE' or 'CAST TYPE VALUE to TYPE'")
 
-private def worker (head : Line) (body : List Line) : Except Diagnostic (String × Worker) := do
+/-- Inline a checked straight-line body into a fresh register interval.
+    A returned argument or literal is an alias, never a floating add by zero. -/
+private def inlineCall (env : Registers) (workers : Array (String × Worker)) (base : Nat)
+    (out fn ty x : String) : Except Diagnostic (Array Calculation × Operand × ScalarType) := do
+  let input ← scalarType ty
+  let output ← scalarType out
+  unless input.isFloat || output.isFloat do
+    throw <| diagnostic .malformedInstruction "use LLVM for integer helper calls"
+  let some (_, w) := workers.find? (·.1 == fn) |
+    throw <| diagnostic .unknownWorker s!"missing local helper definition for {fn}" [fn]
+  if w.center || w.graph?.isSome then
+    throw <| diagnostic .typeMismatch s!"expected a single-argument LLO helper {fn}" [fn]
+  requireType w.input input fn [fn]
+  requireType w.output output fn [fn]
+  let arg ← operand env input x
+  let rename : Operand → Operand
+    | .lit v => .lit v
+    | .reg 0 => arg
+    | .reg (i+1) => .reg (base + i)
+  if base + w.body.size > 65537 then throw <| diagnostic .invalidArgument "expanded worker is too large"
+  let body := w.body.map fun step => match step with
+    | .binary op a b => Calculation.binary op (rename a) (rename b)
+    | .fp op t a b => .fp op t (rename a) (rename b)
+    | .olt t a b => .olt t (rename a) (rename b)
+    | .sqrt t a => .sqrt t (rename a)
+    | .cast s t a => .cast s t (rename a)
+  return (body, rename w.result, output)
+
+private def worker (workers : Array (String × Worker)) (head : Line) (body : List Line) : Except Diagnostic (String × Worker) := do
   let (outTy, id, inTy, arg, second) ← head.check <| match head.words with
     | ["define", outTy, id, "(", ty, x, ")", "{"] => .ok (outTy, id, ty, x, none)
     | ["define", outTy, id, "(", ty, x, ",", ty', y, ")", "{"] => do
@@ -190,8 +222,8 @@ private def worker (head : Line) (body : List Line) : Except Diagnostic (String 
   head.check (name '%' arg)
   let some ret := body.getLast? |
     throw <| (diagnostic .syntaxError s!"missing 'ret {output} VALUE' in {id}" [id]).onLine head.number
-  let mut env : Registers := [(arg, 0, input)]
-  if let some y := second then env := (y, 1, input) :: env
+  let mut env : Registers := [(arg, .reg 0, input)]
+  if let some y := second then env := (y, .reg 1, input) :: env
   let mut code := #[]
   for line in body.dropLast do
     let reg :: "=" :: rhs := line.words
@@ -199,9 +231,15 @@ private def worker (head : Line) (body : List Line) : Except Diagnostic (String 
     line.check (name '%' reg)
     if (env.lookup reg).isSome then
       throw <| (diagnostic .duplicateName s!"duplicate worker value {reg}" [reg]).onLine line.number
-    let (step, ty) ← line.check (calculation env reg rhs)
-    code := code.push step
-    env := (reg, code.size + second.isSome.toNat, ty) :: env
+    let base := code.size + 1 + second.isSome.toNat
+    if let ["call", out, fn, "(", ty, x, ")"] := rhs then
+      let (body, result, ty) ← line.check (inlineCall env workers base out fn ty x)
+      code := code ++ body
+      env := (reg, result, ty) :: env
+    else
+      let (step, ty) ← line.check (calculation env reg rhs)
+      code := code.push step
+      env := (reg, .reg base, ty) :: env
   let ["ret", ty, result] := ret.words |
     throw <| (diagnostic .syntaxError s!"expected 'ret {output} VALUE'").onLine ret.number
   let ty ← ret.check (scalarType ty)
@@ -273,6 +311,7 @@ def parseWithReturn (text : String) : Except Diagnostic Source := do
       system ← first.check (layout first.words)
       lines := rest
   let mut workers := #[("@identity", Worker.identity), ("@square", Worker.square), ("@fill", Worker.identity)]
+  let mut pending : Array (Line × List Line) := #[]
   let mut current := #[]
   let mut boot := none
   for line in lines do
@@ -289,12 +328,30 @@ def parseWithReturn (text : String) : Except Diagnostic Source := do
         throw <| (diagnostic .syntaxError "expected 'ret void' before closing @boot").onLine line.number
       boot := some (bootLines body)
     else
-      let (id, code) ← worker head body
-      if workers.any (·.1 == id) then
-        throw <| (diagnostic .duplicateName s!"duplicate worker {id}" [id]).onLine head.number
-      workers := workers.push (id, code)
+      pending := pending.push (head, body)
   if let some head := current[0]? then
     throw <| (diagnostic .syntaxError "unterminated definition" [] (some "Expected '}'")).onLine head.number
+  -- Resolve forward calls without recursively following user-provided names.
+  -- Keep source order for all existing worker-only programs.
+  for _ in [:pending.size] do
+    let mut rest := #[]
+    let mut deferred := none
+    for (head, instructions) in pending do
+      match worker workers head instructions with
+      | .error d =>
+        if d.code matches .unknownWorker then
+          deferred := some d
+          rest := rest.push (head, instructions)
+        else throw d
+      | .ok (id, code) =>
+        if workers.any (·.1 == id) then
+          throw <| (diagnostic .duplicateName s!"duplicate worker {id}" [id]).onLine head.number
+        workers := workers.push (id, code)
+    if rest.isEmpty then break
+    if rest.size == pending.size then
+      if let some d := deferred then
+        throw { d with reason := d.reason ++ " or recursive worker call" }
+    pending := rest
   let some body := boot |
     throw <| (diagnostic .syntaxError "missing definition of 'define llo @boot()'" ["@boot"]).onLine
       (text.splitOn "\n").length

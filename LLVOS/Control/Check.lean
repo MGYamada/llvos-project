@@ -106,7 +106,7 @@ def checkScalar (c : Code) (idx : SSA.Index) (defs : SSA.Defs) (types : Array Sc
       unless site == dst do throw "wrong replicated control value"
   | .decide id x, .external 1 =>
     unless id < c.choices.size do throw "unknown decision"
-    SSA.use defs idx i (k+1) 1 x
+    SSA.use defs idx i (k+1) (.int 1) x
   | .receive id, .external 1 =>
     unless id < c.choices.size do throw "unknown receive right"
   | _, _ => throw "control effect type mismatch"
@@ -124,7 +124,7 @@ def checkBlock (c : Code) (p : Program) (idx : SSA.Index) (defs : SSA.Defs)
   for a in b.actions do
     if let .scratch op := a then
       buffers ← Local.check buffers op
-      if let .store _ _ value := op then SSA.use defs idx i (k+1) 64 value
+      if let .store _ _ value := op then SSA.use defs idx i (k+1) (.int 64) value
       last := none
       if !a.scalar then continue
     if let .observe site := a then
@@ -136,9 +136,9 @@ def checkBlock (c : Code) (p : Program) (idx : SSA.Index) (defs : SSA.Defs)
         unless w.right == .read && 0 < count && count ≤ w.view.count && 0 < line && line < 2^64 do
           throw "invalid dynamic read window"
         unless offset matches .reg .. do throw "expected an offset register"
-        (SSA.use defs idx i (k+1) 64 offset).mapError fun why => s!"line {line}: window offset requires a dominating i64 register ({why})"
+        (SSA.use defs idx i (k+1) (.int 64) offset).mapError fun why => s!"line {line}: window offset requires a dominating i64 register ({why})"
       if let .apply _ arg := a then
-        SSA.use defs idx i (k+1) 64 arg
+        SSA.use defs idx i (k+1) (.int 64) arg
         let some _ := setArgument op 0 | throw "invalid dynamic argument template"
         let worker := match op with
           | .spawn _ w .. | .memory (.launch _ _ w _) => some w

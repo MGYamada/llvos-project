@@ -245,6 +245,12 @@ from floating point to integer.
 | `%d = fpext f32 %x to f64` | Widen to binary64. |
 | `%s = fptrunc f64 %x to f32` | Round to binary32. |
 | `%v = fadd f32 %p, 1.0` | Use `fadd`, `fsub`, `fmul` or `fdiv` for two operands of the same floating type. |
+| `%r = sqrt f64 %x` | Correctly rounded square root of an `f32` or `f64`. Negative zero stays negative zero. Negative nonzero inputs produce the canonical NaN. |
+| `%r = call f64 @helper(f64 %x)` | Inline a unary LLO helper with a floating input or output. Forward definitions are allowed. Recursion is rejected. |
+
+For branches, loops and `select`, write the function and its callees as
+[ordinary LLVM workers](control.md#llvm-workers) with `float` and `double`.
+The translation uses `llvm.sqrt.f32` or `llvm.sqrt.f64` for square roots.
 
 All arithmetic and conversions round at the declared precision. Signed
 zeros, signed infinities and gradual underflow are supported. An arithmetic

@@ -30,6 +30,7 @@ def Worker.eval (worker : Worker) (x : UInt64) (center : UInt64 := 0) : Except S
         let less := if ty == .f32 then decide (Float32.ofBits a.toUInt32 < Float32.ofBits b.toUInt32)
                     else decide (Float.ofBits a < Float.ofBits b)
         pure (if less then 1 else 0)
+      | .sqrt ty x => do pure (sqrtWord ty (← x.read env))
       | .fp op ty x y => do pure (op.eval ty (← x.read env) (← y.read env))
       | .cast src dst x => do pure (castWord src dst (← x.read env))
     env := env.push result

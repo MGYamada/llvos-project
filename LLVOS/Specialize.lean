@@ -18,10 +18,7 @@ structure LLVM.Module where
 
 namespace LLVM
 
-private def scalar : ScalarType → String
-  | .i64 => "i64"
-  | .f32 => "float"
-  | .f64 => "double"
+private abbrev scalar := ScalarType.llvm
 
 private def operand (ty : ScalarType) : Operand → String
   | .reg i => s!"%v{i}"
@@ -46,6 +43,8 @@ private def instruction (i : Nat) (returned : Bool) : Calculation → String
     | _ => s!"  %v{i} = {rhs}\n"
   | .olt ty a b =>
     s!"  %cmp{i} = fcmp olt {scalar ty} {operand ty a}, {operand ty b}\n  %v{i} = zext i1 %cmp{i} to i64\n"
+  | .sqrt ty a =>
+    fpResult i ty s!"call {ty.llvm} @llvm.sqrt.{ty}({ty.llvm} {operand ty a})" returned
   | .fp op ty a b =>
     fpResult i ty s!"{op.mnemonic} {scalar ty} {operand ty a}, {operand ty b}" returned
   | .cast src dst a =>
@@ -58,29 +57,16 @@ private def instruction (i : Nat) (returned : Bool) : Calculation → String
 /-- Each argument and the result occupy one word. Arithmetic runs at its
     declared precision. No fast-math, reassociation or contraction flags. -/
 private def kernel (id : Nat) (w : Worker) : String := Id.run do
-  if let some graph := w.graph? then return SSA.kernel id graph
-  let param := if w.input == .i64 then "%v0" else "%arg"
-  let extra := if w.center then ", i64 %second" else ""
-  let mut text := s!"define internal i64 @worker{id}(i64 {param}{extra}) alwaysinline " ++ "{\n"
-  text := text ++ match w.input with
-    | .i64 => ""
-    | .f32 => "  %lo = trunc i64 %arg to i32\n  %v0 = bitcast i32 %lo to float\n"
-    | .f64 => "  %v0 = bitcast i64 %arg to double\n"
-  if w.center then
-    text := text ++ match w.input with
-      | .i64 => "  %v1 = add i64 %second, 0\n"
-      | .f32 => "  %lo1 = trunc i64 %second to i32\n  %v1 = bitcast i32 %lo1 to float\n"
-      | .f64 => "  %v1 = bitcast i64 %second to double\n"
+  if let some graph := w.graph? then return SSA.kernel id graph w.input w.output
+  let params := if w.center then #[w.input, w.input] else #[w.input]
+  let signature := String.intercalate ", " (params.toList.zipIdx.map fun (t, i) => SSA.parameter i t)
+  let mut text := s!"define internal i64 @worker{id}({signature}) alwaysinline " ++ "{\n"
+  for ty in params, i in [:params.size] do text := text ++ SSA.unpack i ty
   let first := 1 + w.center.toNat
   for step in w.body, i in [first:w.body.size+first] do
     text := text ++ instruction i (w.result == .reg i) step
   let result := operand w.output w.result
-  let exit := match w.output with
-    | .i64 => s!"  ret i64 {result}\n"
-    | .f32 => s!"  %bits = bitcast float {result} to i32\n" ++
-        "  %word = zext i32 %bits to i64\n  ret i64 %word\n"
-    | .f64 => s!"  %word = bitcast double {result} to i64\n  ret i64 %word\n"
-  return text ++ exit ++ "}\n\n"
+  return text ++ SSA.returnWord w.output result ++ "}\n\n"
 
 /-- C++ supplies only nonempty spans. For stencils it handles the two
     edges, then passes pointers to the first interior input and output.
@@ -257,6 +243,9 @@ def parts (p : Program) {n : Nat} (r : Fin n)
   if needPids then
     let pids := String.intercalate ", " (projection.pids.map fun pid => s!"i64 {pid}")
     globals := globals ++ s!"@pids = private constant [{localCount} x i64] [{pids}]\n"
+  for ty in [ScalarType.f32, .f64] do
+    if p.workers.any (·.usesSqrt ty) then
+      globals := globals ++ s!"declare {ty.llvm} @llvm.sqrt.{ty}({ty.llvm})\n"
   for w in p.workers, i in [:p.workers.size] do
     if used.contains i then globals := globals ++ kernel i w
     for neighbors in [false, true] do

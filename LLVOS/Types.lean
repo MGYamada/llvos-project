@@ -34,6 +34,10 @@ private def resultType (regs : Array ScalarType) (step : Calculation) : Except S
     operand regs .i64 rhs
     step.checkShift
     return .i64
+  | .sqrt ty arg =>
+    floating ty
+    operand regs ty arg
+    return ty
   | .olt ty lhs rhs =>
     floating ty
     operand regs ty lhs
@@ -53,9 +57,9 @@ private def resultType (regs : Array ScalarType) (step : Calculation) : Except S
     and can only refer to the already checked part of the worker. -/
 def workerTypes (w : Worker) : Except String Unit := do
   if let some graph := w.graph? then
-    unless !w.center && w.body.isEmpty && w.result == .reg 0 && w.input == .i64 && w.output == .i64 do
+    unless !w.center && w.body.isEmpty && w.result == .reg 0 do
       throw "ambiguous worker graph or invalid signature"
-    discard <| SSA.validate graph
+    discard <| SSA.validate graph false w.input w.output
     return
   if w.center then requireType w.input w.output
   let mut regs := if w.center then #[w.input, w.input] else #[w.input]

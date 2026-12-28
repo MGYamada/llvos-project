@@ -91,6 +91,32 @@ def value (names : Names) (b : Nat) (s : String) : Except Diagnostic Value := do
   if s.startsWith "%" then return .reg (← lookup names s)
   return .lit (← literal b s)
 
+def signatureType (s : String) : Except Diagnostic ScalarType :=
+  match s with
+  | "float" => .ok .f32
+  | "double" => .ok .f64
+  | "i64" => .ok .i64
+  | _ => .error <| diagnostic .typeMismatch s!"expected i64, float or double, got {s}"
+
+private def floatType (s : String) : Except Diagnostic ScalarType := do
+  let t ← signatureType s
+  unless t.isFloat do throw <| diagnostic .typeMismatch s!"expected float or double, got {s}"
+  return t
+
+private def scalarValue (regs : Names) (ty : ScalarType) (s : String) : Except Diagnostic Value := do
+  if ty == .i64 then return ← value regs 64 s
+  if s.startsWith "%" then return .reg (← lookup regs s)
+  return .lit (← Parser.llvmFloatLiteral ty s)
+
+private def fpPredicate? : String → Option FCmp
+  | "false" => some .never | "true" => some .always
+  | "oeq" => some .oeq | "ogt" => some .ogt | "oge" => some .oge
+  | "olt" => some .olt | "ole" => some .ole | "one" => some .one
+  | "ord" => some .ord | "uno" => some .uno
+  | "ueq" => some .ueq | "ugt" => some .ugt | "uge" => some .uge
+  | "ult" => some .ult | "ule" => some .ule | "une" => some .une
+  | _ => none
+
 def binary? : String → Option Binary
   | "add" => some .add | "sub" => some .sub | "mul" => some .mul
   | "and" => some .band | "or" => some .bor | "xor" => some .bxor
@@ -108,19 +134,39 @@ def scalar (op : String) : Bool :=
 
 def expr (regs : Names) (rhs : List String) : Except Diagnostic Expr := do
   match rhs with
+  | ["sqrt", ty, x] =>
+    let t ← floatType ty
+    return .sqrt t (← scalarValue regs t x)
+  | ["fcmp", pred, ty, a, ",", b] =>
+    let some p := fpPredicate? pred | throw <| diagnostic .unknownInstruction s!"unsupported fcmp predicate {pred}"
+    let t ← floatType ty
+    return .fcmp p t (← scalarValue regs t a) (← scalarValue regs t b)
   | ["icmp", pred, ty, a, ",", b] =>
     let some p := predicate? pred | throw <| diagnostic .unknownInstruction s!"unknown icmp predicate {pred}"
     let t ← width ty
     return .cmp p t (← value regs t a) (← value regs t b)
   | ["select", "i1", c, ",", t, x, ",", u, y] =>
     unless t == u do throw <| diagnostic .typeMismatch "select requires matching types"
+    if t == "float" || t == "double" then
+      let ty ← floatType t
+      return .fpSelect ty (← value regs 1 c) (← scalarValue regs ty x) (← scalarValue regs ty y)
     let b ← width t
     return .select b (← value regs 1 c) (← value regs b x) (← value regs b y)
   | [op, ty, a, ",", b] =>
+    if let some fp := Parser.fpOp? op then
+      let t ← floatType ty
+      return .fp fp t (← scalarValue regs t a) (← scalarValue regs t b)
     let some op := binary? op | throw <| diagnostic .unknownInstruction s!"unsupported computation {op}"
     let t ← width ty
     return .binary op t (← value regs t a) (← value regs t b)
   | [op, ty, arg, "to", out] =>
+    if ["uitofp", "fpext", "fptrunc"].contains op then
+      let src ← signatureType ty
+      let dst ← floatType out
+      let expected := if src == .i64 then "uitofp" else if src == .f32 then "fpext" else "fptrunc"
+      unless op == expected && src != dst do
+        throw <| diagnostic .typeMismatch s!"unsupported conversion {op} {ty} to {out}"
+      return .fpCast src dst (← scalarValue regs src arg)
     let conv ← match op with
       | "zext" => pure Cast.zext | "trunc" => pure Cast.trunc | "sext" => pure Cast.sext
       | _ => throw <| diagnostic .unknownInstruction s!"unsupported cast {op}"
@@ -135,9 +181,13 @@ def incoming (lbl : Names) : List String → Except Diagnostic (List (Nat × Str
   | _ => .error <| diagnostic .syntaxError "expected phi [ VALUE, %predecessor ], ..."
 
 def phi (regs lbl : Names) (dst ty : String) (xs : List String) : Except Diagnostic Phi := do
+  if ty == "float" || ty == "double" then
+    let t ← floatType ty
+    let inputs ← (← incoming lbl xs).mapM fun (j, x) => do return (j, ← scalarValue regs t x)
+    return ⟨← lookup regs dst, .fp t, inputs.toArray⟩
   let b ← width ty
   let inputs ← (← incoming lbl xs).mapM fun (j, x) => do return (j, ← value regs b x)
-  return ⟨← lookup regs dst, b, inputs.toArray⟩
+  return ⟨← lookup regs dst, .int b, inputs.toArray⟩
 
 private def casesOf (lbl : Names) (ty : String) (bits : Nat) :
     List String → Except Diagnostic (List (UInt64 × Nat))
@@ -167,7 +217,7 @@ def defineName (regs lbl : Names) (dst : String) : Except Diagnostic Names := do
 /-- LLVM has already parsed and verified the containing module. Rebuild
     only our closed, effect-free set of numeric operations and check it
     again, so a decoded worker never trusts the optimizer or source text. -/
-def worker (arg : String) (bs : Array Block) : Except Diagnostic Worker := do
+def worker (arg : String) (input output : ScalarType) (bs : Array Block) : Except Diagnostic Worker := do
   let lbl ← labels bs
   let mut regs ← defineName {} lbl arg
   for b in bs do
@@ -191,8 +241,13 @@ def worker (arg : String) (bs : Array Block) : Except Diagnostic Worker := do
               let d := Parser.shiftError dst op ty x y bits
               throw { d with reason := s!"in block {b.name}, {d.reason}" }
         code := code.push (← lookup regs dst, e)
-    g := g.push ⟨phis, code, ← b.term.check (terminator regs lbl b.term.words)⟩
-  discard <| (validate g).mapError (diagnostic .invalidArgument ·)
-  return { Worker.identity with graph? := some g }
+    let term ← b.term.check <| match b.term.words with
+      | ["ret", ty, v] => do
+        unless ty == output.llvm do throw <| diagnostic .typeMismatch "incorrect worker return type"
+        return Exit.ret (some (← scalarValue regs output v))
+      | _ => terminator regs lbl b.term.words
+    g := g.push ⟨phis, code, term⟩
+  discard <| (validate g false input output).mapError (diagnostic .invalidArgument ·)
+  return { Worker.identity with graph? := some g, input, output }
 
 end LLVOS.SSA.Text
