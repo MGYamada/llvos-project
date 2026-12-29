@@ -6,7 +6,7 @@ import LLVOS.Device.Plan
 
 open LLVOS System
 
-private def version := "LLVOS 0.1.3"
+private def version := "LLVOS 0.1.4"
 
 private def usage := version ++ "\n\n" ++
   "  llvos --version\n" ++

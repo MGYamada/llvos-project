@@ -1,7 +1,7 @@
 # LLVOS
 
 LLVOS is an experimental Lean, LLVM and MPI runtime for distributed memory.
-The long-term goal is to pool the memory of many GPUs. **v0.1.3 runs on
+The long-term goal is to pool the memory of many GPUs. **v0.1.4 runs on
 CPUs.** All v0.1.x development and qualification stay on CPUs. The
 [offline device tools](docs/device-codegen.md) can generate and check
 PTX and CUDA Tile IR without discovering or initializing a GPU. Real A100
@@ -10,12 +10,13 @@ A program owns logical regions and lends ranges to tasks and windows.
 FinSystem places the logical processes and shards on the MPI ranks available
 at launch.
 
-The [v0.1.3 release notes](docs/v0.1.3-release-notes.md) cover distributed
-bitcode, direct ORC execution and rank-zero input distribution. Try the
+The [v0.1.4 release notes](docs/v0.1.4-release-notes.md) show how to
+solve a linear system with distributed slices, ordered floating-point
+updates and parameters chosen at launch. Try the
 [command-line tools](#run-distributed-programs-with-llvos) or explore
 [runtime control](docs/control.md), [rank protocols](docs/control.md#rank-protocols)
 and [floating-point stencils](examples/jacobi-converge.llo).
-The development examples include [separate neighbors](examples/ssh.llo),
+The examples include [separate neighbors](examples/ssh.llo),
 [in-place updates](examples/leapfrog.llo), [block reads](examples/window-blocks.llo),
 [region convergence](examples/region-converge.llo),
 [a size chosen at launch](examples/profile.llo) and
@@ -27,11 +28,11 @@ and [tensor contraction](examples/tensor-contract.llo) use
 The [Richardson solver](examples/richardson.llo) combines all three features.
 
 **Rebuild the compiler and runtime together and relink distributed
-programs.** The development build uses adapter ABI 12. Saved images use
+programs.** The native adapter changed from ABI 8 in
+[v0.1.3](docs/v0.1.3-release-notes.md) to ABI 12. Saved images use
 ABI 9 for fixed programs, ABI 10 for one `i64` argument, and ABI 11 for
 other typed parameter lists. The reader also rechecks ABI 8 bitcode.
-Use the exact Git revision when
-comparing test results.
+Use the exact Git revision when comparing test results.
 
 Plain LLVM IR can use either `.ll` or `.llo`. LLVOS checks it with LLVM
 23.1.7 and can link a host executable using the module's own `@main`.

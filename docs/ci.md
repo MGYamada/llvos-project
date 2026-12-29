@@ -51,7 +51,7 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
 * [CTest](../CMakeLists.txt) must run all 32 required suites, including
-  [Lake, CMake and CLI version agreement](../tests/version.py),
+  [Lake, CMake and version banners for all six compiler commands](../tests/version.py),
   [LLVM reader and host parity](../tests/llvm_input.py),
   [LLVOS command identity, PATH isolation and optional LLVM aliases](../tests/llvm_cli.py),
   [distributed bitcode interoperability, optimizer stdin and output preservation](../tests/distributed_bitcode.py),
@@ -198,11 +198,12 @@ a trusted **private** mirror on `main`. Use a dedicated `llvos-vm` runner and
 restrict access to the `vm-qualification` environment. Keep self-hosted
 runners off the public repository, following
 [GitHub's runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
-The current [104-job suite 8 campaign](multihost.md#distributed-input-delivery)
+For [v0.1.4](v0.1.4-release-notes.md#upgrade-and-verification), run the
+[104-job suite 8 campaign](multihost.md#distributed-input-delivery) and
+offline replay on the same revision as the single-host jobs. The campaign
 includes separate worker linking, typed inputs, ORC cache checks and
 CPU runs with a shifting Window boundary, ordered gradients and slice kernels.
-Run it on the same revision
-as the single-host jobs. [v0.1.3](v0.1.3-release-notes.md#upgrade-and-verification)
+[v0.1.3](v0.1.3-release-notes.md#upgrade-and-verification)
 used the 87-job suite 5 campaign. [v0.1.2](v0.1.2-release-notes.md#upgrade-and-verification)
 used the [82-job suite 4 campaign](multihost.md#candidate-campaign).
 Earlier captures remain useful for replay testing.
