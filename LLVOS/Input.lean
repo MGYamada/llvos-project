@@ -22,7 +22,7 @@ def distributedSource (bytes : ByteArray) : Option String :=
     resource and rank-protocol checks. Replay can request the original graph
     for ABI 8 captures made before single-block lowering. -/
 def Mixed.Source.compile (s : Mixed.Source) (keepGraph := false) : Except Diagnostics Input := do
-  if s.parameter.isSome then
+  if !s.parameters.isEmpty then
     let (t, source) ← Control.Source.compileTemplate s
     return .template t source
   let p ← Control.Source.compile s
@@ -58,7 +58,7 @@ def parseInput (text : String) : IO (Except Diagnostics Input) := parseBytes tex
 def Input.checkArguments (input : Input) (args : Array String) : Except Diagnostic Unit := do
   if args.isEmpty then return
   if let .template t _ := input then
-    discard <| t.bind (← t.parameter.value args)
+    discard <| t.bind (← t.arguments args)
   else throw <| diagnostic .invalidArgument "unexpected --llvos-arg, this program has no @boot parameters"
 
 /-- Execution paths cannot accidentally run a template without binding it. -/

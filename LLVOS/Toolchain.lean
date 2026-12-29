@@ -11,7 +11,8 @@ namespace LLVOS
     policy from disk, or silently lower a stored control graph on read. -/
 private def Input.ofVersionedImage (image : String) : Except String (Input × Nat) := do
   if image.startsWith "{\"template\":" then
-    return (.template (← Control.Template.decode image) {}, Control.Template.version)
+    let t ← Control.Template.decode image
+    return (.template t {}, t.version)
   if image.startsWith "{\"control\":" then
     let (p, version) ← Control.Checked.decodeVersioned image
     if p.code.launch?.isSome then throw "launch options in stored control image"
@@ -36,9 +37,29 @@ namespace Toolchain
     A missing or unrecognized table never affects verification or execution. -/
 abbrev CallNotes := Array (String × Nat)
 
+/-- The byte codes match native/Policy.hpp. Embedded objects from earlier
+    versions use the integers 0 (default) and 1 (O2). -/
+structure Policy where
+  name : String := "default"
+  code : Nat := 0
+
+private def policyOfTag (tag : String) : Except Diagnostics Policy := do
+  match tag with
+  | "0" => return {}
+  | "2" => return ⟨"O2", 1⟩
+  | "n" => return ⟨"O0", 'n'.toNat⟩
+  | "1" => return ⟨"O1", '1'.toNat⟩
+  | "3" => return ⟨"O3", '3'.toNat⟩
+  | "s" => return ⟨"Os", 's'.toNat⟩
+  | "z" => return ⟨"Oz", 'z'.toNat⟩
+  | "i" => return ⟨"instcombine", 'i'.toNat⟩
+  | "c" => return ⟨"simplifycfg", 'c'.toNat⟩
+  | "p" => return ⟨"instcombine,simplifycfg", 'p'.toNat⟩
+  | _ => throw (diagnostic .syntaxError "unknown JIT policy").single
+
 structure Document where
   input : Input
-  o2 : Bool := false
+  policy : Policy := {}
   format : String := "source"
   abi : Nat := CheckedProgram.imageVersion
   calls : CallNotes := #[]
@@ -49,7 +70,7 @@ private def sourceDocument (text : String) (keepGraph notes : Bool) (nativeBin :
   return do
     let s ← src.mapError Diagnostic.single
     let input ← s.compile keepGraph
-    let abi := if s.parameter.isSome then Control.Template.version else CheckedProgram.imageVersion
+    let abi := match input with | .template t _ => t.version | _ => CheckedProgram.imageVersion
     let calls := if notes then (Mixed.calls s.source.boot).toArray else #[]
     return { input, abi, calls }
 
@@ -106,7 +127,8 @@ def readDocument (bytes : ByteArray) (keepGraph := false) (linking := false) (no
           let calls := if extra.isEmpty then #[] else
             ((Lean.Json.parse extra).bind (Lean.fromJson? (α := CallNotes))).toOption.getD #[]
           let format := if binary then "bitcode" else "ir"
-          return { input, o2 := payload.startsWith "2", abi, calls, format }
+          let policy ← policyOfTag (payload.take 1).toString
+          return { input, policy, abi, calls, format }
   -- llvm-dis can print an invalid module. Check the recovered IR just like text.
   let ir ← if binary then
       match ← Reader.disassemble bytes with
@@ -118,8 +140,8 @@ def readDocument (bytes : ByteArray) (keepGraph := false) (linking := false) (no
   return (← checkHost ir).map (fun input => { input })
 
 def read (bytes : ByteArray) (keepGraph := false) (linking := false) :
-    IO (Except Diagnostics (Input × Bool)) := do
-  return (← readDocument bytes keepGraph linking).map fun d => (d.input, d.o2)
+    IO (Except Diagnostics (Input × Policy)) := do
+  return (← readDocument bytes keepGraph linking).map fun d => (d.input, d.policy)
 
 @[export llvos_is_source]
 def isSource (bytes : ByteArray) : Bool :=

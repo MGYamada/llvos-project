@@ -306,7 +306,7 @@ def parameters(path):
     for old, new, line, reason in [
             ("i64 %length)", "f64 %length)", 2, "type-mismatch"),
             ("%length)", "%length, i64 %length)", 2, "duplicate-name"),
-            ("%length)", "%length, i64 %other)", 2, "syntax"),
+            ("%length)", "%length, i64 %other,)", 2, "syntax"),
             ("%length)", "%size)", 2, "duplicate-name"),
             ("%length)", "%1)", 2, "invalid-identifier"),
             ("i64 %length)", ")", 3, "invalid-reference"),

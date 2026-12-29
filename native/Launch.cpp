@@ -25,8 +25,6 @@ lean_object *llvos_specialize(lean_object *, lean_object *, uint32_t, uint32_t, 
 
 namespace llvos {
 
-static constexpr Word adapterVersion = 10;
-
 // Ask the actual loader and libraries used by this runner. These two MPI
 // inquiries are legal before MPI_Init. No rank or communicator is created.
 static const char *loadedFrom(const void *address) {
@@ -103,8 +101,19 @@ static void configure(Program &program, const char *hostLimit, const std::vector
     if (arguments.empty() && !program.isTemplate() &&
         !hostLimit && !std::getenv("LLVOS_PLACEMENT") && !std::getenv("LLVOS_WINDOW_DISABLE"))
         return;
+    // v0.1.x never probes, initializes or runs on a GPU. Reject a forced
+    // device route inside the input vote, even if requested on one rank.
+    bool selected = false;
+    for (const auto &arg : arguments) {
+        if (arg.rfind("--llvos-backend=", 0) != 0) continue;
+        if (selected) throw std::runtime_error("duplicate --llvos-backend");
+        selected = true;
+        if (arg != "--llvos-backend=cpu")
+            throw std::runtime_error(arg + " unavailable: v0.1.x is CPU-only. Use offline device emission");
+    }
     auto args = lean_mk_empty_array();
-    for (const auto &arg : arguments) args = lean_array_push(args, lean_mk_string(arg.c_str()));
+    for (const auto &arg : arguments)
+        if (arg != "--llvos-backend=cpu") args = lean_array_push(args, lean_mk_string(arg.c_str()));
     auto value = llvos_configure_args(lean_mk_string(program.image.c_str()), option(std::getenv("LLVOS_PLACEMENT")),
                                       option(hostLimit), option(std::getenv("LLVOS_WINDOW_DISABLE")), args);
     program.image = lean_string_cstr(value);
@@ -141,13 +150,14 @@ static bool unanimous(bool local) {
 // LLVM modules. A mismatching rank still participates in every broadcast.
 static bool exchangeImage(const World &world, Program &program, bool broadcast, bool windows,
                           bool protocol, bool lifetime, bool hosts) {
-    constexpr Word optimize = 32, distribute = 64;
+    constexpr Word optimize = 32, distribute = 64, extended = 0xff00;
+    const Word policy = program.policy == Policy::O2 ? optimize : static_cast<Word>(program.policy) << 8;
     auto &image = program.image;
     // Receivers derive shared-memory requirements from the verified image
     // before the second vote. They cannot know the flag during distribution.
     const Word flags = static_cast<Word>(!broadcast && program.shared) | (windows ? 2 : 0) |
                        (protocol ? 4 : 0) | (lifetime ? 8 : 0) | (hosts ? 16 : 0) |
-                       (program.o2 ? optimize : 0) | (broadcast ? distribute : 0);
+                       policy | (broadcast ? distribute : 0);
     const std::array<Word, 3> local = {adapterVersion, flags, image.size()};
     auto header = local;
     mpi(MPI_Bcast(header.data(), 3, MPI_UINT64_T, 0, MPI_COMM_WORLD));
@@ -157,8 +167,12 @@ static bool exchangeImage(const World &world, Program &program, bool broadcast, 
     // still drain the same chunks and take the same first vote.
     const bool receive = broadcast && world.rank != 0;
     if (receive) {
-        same = header[0] == adapterVersion && (header[1] & ~optimize) == flags;
-        program.o2 = (header[1] & optimize) != 0;
+        same = header[0] == adapterVersion && (header[1] & ~(optimize | extended)) == flags;
+        const Word code = (header[1] & extended) >> 8;
+        program.policy = (header[1] & optimize) ? Policy::O2 : static_cast<Policy>(code);
+        if (code && ((header[1] & optimize) || program.policy == Policy::O2)) same = false;
+        try { spec(program.policy); }
+        catch (const std::runtime_error &) { same = false; }
         if (same) {
             try { image.resize(header[2]); }
             catch (const std::exception &) { same = false; }
@@ -214,7 +228,8 @@ static void observeHost(RankTrace &profile) {
     profile.text("fi-provider", provider ? provider : "");
 }
 
-static int run(World &world, Jit &jit, int provided, std::thread::id owner, const Launch &input) {
+static int run(World &world, Jit &jit, int provided, std::thread::id owner, const Launch &input,
+               double mpiInitMs) {
     using Clock = std::chrono::steady_clock;
     mpi(MPI_Comm_set_errhandler(MPI_COMM_WORLD, MPI_ERRORS_RETURN));
     mpi(MPI_Comm_rank(MPI_COMM_WORLD, &world.rank));
@@ -250,6 +265,7 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner, cons
     try {
         if (!input.broadcast || world.rank == 0) {
             program = input.load();
+            spec(program.policy);
             if (input.check) input.check(program);
             else initializeEmbedded();
         }
@@ -284,10 +300,13 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner, cons
     const auto distribution = Clock::now();
     if (input.broadcast && !agree(true)) return 2;
     const auto validation = Clock::now();
+    auto binding = validation, bound = validation;
     try {
         if (!program.startsWith("error: ")) {
             if (input.broadcast && world.rank != 0) input.check(program);
+            binding = Clock::now();
             configure(program, hostLimit, input.arguments);
+            bound = Clock::now();
         }
     } catch (const std::exception &e) {
         program.image = std::string("error: ") + e.what();
@@ -305,7 +324,7 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner, cons
     }
     Entry entry = nullptr;
     auto &life = world.lifetimeTrace;
-    Clock::time_point preparing;
+    Clock::time_point preparing, specialized;
     try {
         // The file header needs the agreed image, run ID and observed
         // domain map. Retain the startup observations until then.
@@ -332,9 +351,11 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner, cons
             world.protocolTrace.open(RankTrace::Kind::protocol, protocolDirectory, world.size,
                                      world.rank, runId, domains, image.c_str());
         preparing = Clock::now();
-        entry = jit.prepare(specialize(world, domains, image), program, world, domains);
+        auto ir = specialize(world, domains, image);
+        specialized = Clock::now();
+        entry = jit.prepare(ir, program, world, domains);
         if (world.trace) std::fprintf(stderr, "LLVOS JIT rank=%d policy=%s\n",
-                                     world.rank, program.o2 ? "O2" : "default");
+                                     world.rank, spec(program.policy).name);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "LLVOS rank %d preparation failed: %s\n", world.rank, e.what());
     }
@@ -359,6 +380,8 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner, cons
         const auto ms = [](auto a, auto b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
+        std::fprintf(stderr, "LLVOS phases rank=%d mpi_init_ms=%.6f bind_ms=%.6f specialize_ms=%.6f\n",
+                     world.rank, mpiInitMs, ms(binding, bound), ms(preparing, specialized));
         std::fprintf(stderr, "LLVOS timing rank=%d read_ms=%.6f broadcast_ms=%.6f "
                      "admission_ms=%.6f jit_ms=%.6f execute_ms=%.6f\n", world.rank,
                      ms(reading, distribution), input.broadcast ? ms(distribution, validation) : 0.,
@@ -374,7 +397,9 @@ int llvos::launch(int argc, char **argv, const Launch &input) {
     const bool stdoutOpen = fcntl(STDOUT_FILENO, F_GETFD) >= 0;
     int provided;
     const auto owner = std::this_thread::get_id();
+    const auto start = std::chrono::steady_clock::now();
     if (MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided) != MPI_SUCCESS) return 1;
+    const double initMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     // The launcher holds the sole finalization right. Runtime resources and
     // worker threads die before shutdown. JIT code stays valid through it.
     llvos::Jit jit;
@@ -383,7 +408,7 @@ int llvos::launch(int argc, char **argv, const Launch &input) {
     auto &life = world.lifetimeTrace;
     int status;
     try {
-        status = llvos::run(world, jit, provided, owner, input);
+        status = llvos::run(world, jit, provided, owner, input, initMs);
         world.releaseShared();
         if (life) {
             int mainThread = 0;

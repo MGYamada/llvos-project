@@ -9,8 +9,8 @@ still alive when the initializing thread entered `MPI_Finalize`.
 ## Capture a successful job
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and **relink the program** for adapter ABI 10. Repeat the same
-[boot argument](toolchain.md#binding-a-boot-parameter) for ABI 10
+and **relink the program** for adapter ABI 11. Repeat the same
+[boot arguments](toolchain.md#binding-a-boot-parameter) for ABI 10 and 11
 captures, including preparation vetoes. Replay accepts complete fixed
 integer captures from versions 9, 8, 7, 6 and 5, the version 4 subset, and the version 3
 subset for Flat and ring jobs. Floating fields require at least version 6.

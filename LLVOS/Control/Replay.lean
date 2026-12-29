@@ -33,7 +33,7 @@ def Mode.recordedGraph (mode : Mode) (directory : System.FilePath) : IO Bool := 
     return (← h.read marker.size.toUSize) == marker
 
 private def images (p : Checked) (invocation : Option Invocation) : List (Nat × String) :=
-  if let some i := invocation then [(Template.version, i.encode)]
+  if let some i := invocation then [(i.template.version, i.encode)]
   else
     let current := [(CheckedProgram.imageVersion, p.code.encode)]
     if p.needsV9 then current else current ++ [(8, p.code.encodeAt 8)]

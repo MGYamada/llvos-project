@@ -18,7 +18,7 @@ constexpr auto callTable = "llvos.calls.v1";
 }
 
 std::string pack(const Program &program) {
-    return "LLVOS|1|" + std::string(program.kind()) + (program.o2 ? "|2|" : "|0|") +
+    return "LLVOS|1|" + std::string(program.kind()) + "|" + spec(program.policy).tag + "|" +
            std::to_string(program.image.size()) + "|" + program.image;
 }
 
@@ -48,11 +48,14 @@ Program unpack(std::string_view bytes) {
     if (field() != "LLVOS") invalid("missing signature");
     if (field() != "1") invalid("unsupported container version");
     const auto kind = field(), policy = field(), size = field();
-    if (policy != "0" && policy != "2") invalid("unknown JIT policy");
+    std::optional<Policy> selection;
+    for (const auto &p : policies)
+        if (policy.size() == 1 && policy.front() == p.tag) selection = p.value;
+    if (!selection) invalid("unknown JIT policy");
     if (size != std::to_string(bytes.size()) || bytes.empty()) invalid("wrong image length");
     if (bytes.find('\0') != bytes.npos) invalid("embedded zero byte");
     checkDepth(bytes);
-    Program program{std::string(bytes), policy == "2"};
+    Program program{std::string(bytes), *selection};
     if (kind != program.kind())
         invalid("wrong program kind");
     return program;
@@ -170,7 +173,7 @@ void Bitcode::create(const Program &program, const std::string &source, const st
     verify();
 }
 
-void Bitcode::setO2(const Program &program) {
+void Bitcode::setPolicy(const Program &program) {
     const auto data = pack(program);
     const auto value = LLVMConstStringInContext2(context, data.data(), data.size(), 1);
     if (LLVMTypeOf(value) != LLVMTypeOf(LLVMGetInitializer(carrier)))

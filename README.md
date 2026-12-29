@@ -2,7 +2,11 @@
 
 LLVOS is an experimental Lean, LLVM and MPI runtime for distributed memory.
 The long-term goal is to pool the memory of many GPUs. **v0.1.3 runs on
-CPUs.** A program owns logical regions and lends ranges to tasks and windows.
+CPUs.** All v0.1.x development and qualification stay on CPUs. The
+[offline device tools](docs/device-codegen.md) can generate and check
+PTX and CUDA Tile IR without discovering or initializing a GPU. Real A100
+execution is a [v0.2.0 release gate](https://github.com/MGYamada/llvos-project/issues/42).
+A program owns logical regions and lends ranges to tasks and windows.
 FinSystem places the logical processes and shards on the MPI ranks available
 at launch.
 
@@ -13,11 +17,14 @@ bitcode, direct ORC execution and rank-zero input distribution. Try the
 and [floating-point stencils](examples/jacobi-converge.llo).
 The development examples include [separate neighbors](examples/ssh.llo),
 [in-place updates](examples/leapfrog.llo), [block reads](examples/window-blocks.llo),
-[region convergence](examples/region-converge.llo) and [a size chosen at launch](examples/profile.llo).
+[region convergence](examples/region-converge.llo),
+[a size chosen at launch](examples/profile.llo) and
+[independent extents with typed controls](examples/parameters.llo).
 **Rebuild the compiler and runtime together and relink distributed
-programs.** The development build uses adapter ABI 10. It writes ABI 10
-for programs with a boot parameter and ABI 9 for fixed programs. It also
-rechecks ABI 8 bitcode on input. Use the exact Git revision when
+programs.** The development build uses adapter ABI 11. Saved images use
+ABI 9 for fixed programs, ABI 10 for one `i64` argument, and ABI 11 for
+other typed parameter lists. The reader also rechecks ABI 8 bitcode.
+Use the exact Git revision when
 comparing test results.
 
 Plain LLVM IR can use either `.ll` or `.llo`. LLVOS checks it with LLVM
@@ -25,7 +32,14 @@ Plain LLVM IR can use either `.ll` or `.llo`. LLVOS checks it with LLVM
 The [LLVM-compatible tools](docs/toolchain.md) also accept distributed
 source and single-module bitcode. Run a job directly with `llvos-lli` or build
 an executable from the same `.bc`.
-With `define llo @boot()` or `define llo @boot(i64 %N)`, LLVOS builds a distributed executable. Its
+Use [`llvos-link`](docs/toolchain.md#linking-separate-workers) to combine
+one `@boot` source with LLVM worker libraries. Choose
+[kernel passes](docs/toolchain.md#choosing-optimizer-passes) and optionally
+[cache rank objects](docs/toolchain.md#reusing-orc-objects).
+The [SDK](docs/sdk.md) includes C and C++ checkers, an editor server
+and two passes for stock `opt`.
+
+With a `define llo @boot` entry, LLVOS builds a distributed executable. Its
 launcher reads the world size and rank from MPI, calls the embedded Lean
 specializer and JITs one local module with LLVM ORC. Compute nodes need
 compatible MPI and system libraries, plus LLVM for shared builds.
@@ -290,7 +304,7 @@ llvos --check-window-trace examples/memory.llo 3 "$trace"
 For [exchange and reduction](docs/protocol-traces.md), capture two
 overlapping exchanges that share tag 0 and wait in reverse order. Lean
 checks all 14 deliveries and both sums, including intermediate values.
-Rebuild existing distributed executables for adapter ABI 10.
+Rebuild existing distributed executables for adapter ABI 11.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -441,3 +455,10 @@ built, run `python3 -B proofs/check_axioms.py` to require one result per
 The [original concept](concept/) remains available as a historical comparison.
 Its offline compiler emits a directory of modules. The new compiler also
 accepts [its input](concept/squares.llo) directly.
+
+## License
+
+Copyright 2026 LLVOS Project Contributors
+
+LLVOS is licensed under the [Apache License, Version 2.0](LICENSE).
+See [NOTICE](NOTICE) for attribution.

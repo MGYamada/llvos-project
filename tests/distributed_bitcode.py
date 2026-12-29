@@ -22,7 +22,7 @@ def main(tools, stock):
         def image(path):
             ir, _ = run([stock / "llvm-dis", path, "-o", "-"])
             check("@llvm.used =" in ir, ir[:500])
-            payload = re.search(r'c"LLVOS\|1\|([PC])\|([02])\|(\d+)\|([^"]+)"', ir)
+            payload = re.search(r'c"LLVOS\|1\|([PC])\|([0n123szicp])\|(\d+)\|([^"]+)"', ir)
             check(payload, ir[:500])
             kind, policy, length, text = payload.groups()
             body = re.sub(r'\\([0-9A-Fa-f]{2})', lambda m: chr(int(m.group(1), 16)), text)
@@ -38,8 +38,8 @@ def main(tools, stock):
                 for args, stdin in [([path], b""), (["-"], data), ([], data)]:
                     # Unsupported flags must fail before touching the output,
                     # even if stock opt could optimize the container itself.
-                    for flags in (["-O3"], ["-passes=instcombine"], ["--passes", "instcombine"],
-                                  ["-p", "instcombine"], ["-strip-debug"], ["-time-passes=false"],
+                    for flags in (["-passes=licm"], ["-passes=instcombine,licm"], ["--passes", "licm"],
+                                  ["-p", "licm"], ["-strip-debug"], ["-time-passes=false"],
                                   ["-unroll-count=3"], ["-mtriple", "aarch64-unknown-linux-gnu"]):
                         p = subprocess.run([opt, *flags, *args, "-o", "-"], input=stdin,
                                            capture_output=True, timeout=20)
@@ -58,9 +58,9 @@ def main(tools, stock):
                     target = root / f"rejected-{existing}.bc"
                     if existing:
                         target.write_bytes(b"keep")
-                    p = subprocess.run([tool, "-O3", "-o", target], input=data,
+                    p = subprocess.run([tool, "-passes=licm", "-o", target], input=data,
                                        capture_output=True, timeout=20)
-                    check(p.returncode == 1 and not p.stdout and b"-O3" in p.stderr, p.stderr)
+                    check(p.returncode == 1 and not p.stdout and b"-passes=licm" in p.stderr, p.stderr)
                     check((target.read_bytes() == b"keep") if existing else not target.exists(), target)
 
         # A dynamic borrow survives the bitcode boundary, including the
@@ -178,7 +178,7 @@ def main(tools, stock):
                     subprocess.run([exe, *flags, alias, "-o", temp], stdin=stream, check=True, timeout=20)
                 check(image(temp) == (expected, program), (exe, alias))
             with bc.open("rb") as stream:
-                p = subprocess.run([opt, "-O3", alias, "-o", temp], stdin=stream,
+                p = subprocess.run([opt, "-passes=licm", alias, "-o", temp], stdin=stream,
                                    capture_output=True, timeout=20)
             check(p.returncode == 1 and b"unsupported option" in p.stderr, p)
         legacy = root / "legacy.ll"

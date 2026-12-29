@@ -297,6 +297,7 @@ def bulk? (words : List String) : Option Bulk := do
   let mut args := #[]
   for p in rev.reverse.splitOn "," do
     let a ← match p with
+      | [ty, "element", src] => some (BulkArg.mk ty .element src)
       | [ty, "neighbors", src] => some (BulkArg.mk ty .neighbors src)
       | [ty, "left", src] => some ⟨ty, .left, src⟩
       | [ty, "right", src] => some ⟨ty, .right, src⟩
@@ -309,7 +310,7 @@ def bulk? (words : List String) : Option Bulk := do
         some ⟨ty, kind, x⟩
       | _ => none
     args := args.push a
-  guard (args.size > 1 || args.any (·.kind.halo))
+  guard (args.size > 1 || args.any (·.kind.halo) || rev.contains "element")
   return ⟨job, fn, args, dst⟩
 
 def inputName (job : String) (i : Nat) : String :=

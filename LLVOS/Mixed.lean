@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.Reader
+public import LLVOS.Boot
 public import LLVOS.SSA.Inline
 
 public section
@@ -13,21 +14,24 @@ open Parser (Line)
 structure Source where
   source : Parser.Source
   protocols : List Line := []
-  parameter : Option String := none
+  parameters : Array Control.Parameter := #[]
 
-private def bootParameter (head : Line) : Except Diagnostic (Option String) := head.check do
-  match head.words.drop 3 with
-  | ["(", ")", "{"] => return none
-  | ["(", ty, arg, ")", "{"] =>
-    unless ty == "i64" do
-      throw <| diagnostic .typeMismatch s!"@boot parameter {arg} must be i64, got {ty}" [arg]
+private def bootParameters (head : Line) : Except Diagnostic (Array Control.Parameter) := head.check do
+  let bad := diagnostic .syntaxError "expected 'define llo @boot() {' or a comma-separated list of typed @boot parameters"
+  let "(" :: rest := head.words.drop 3 | throw bad
+  let "{" :: ")" :: rev := rest.reverse | throw bad
+  if rev.isEmpty then return #[]
+  let mut parameters := #[]
+  let mut names : Std.HashSet String := {}
+  for words in rev.reverse.splitOn "," do
+    let [ty, arg] := words | throw bad
     Parser.parameterName arg
-    return some arg
-  | _ =>
-    let names := head.words.filter (·.startsWith "%")
-    if let some name := names.find? (fun x => names.count x > 1) then
-      throw <| diagnostic .duplicateName s!"duplicate @boot parameter {name}" [name]
-    throw <| diagnostic .syntaxError "expected 'define llo @boot() {' or 'define llo @boot(i64 %N) {'"
+    if names.contains arg then throw <| diagnostic .duplicateName s!"duplicate @boot parameter {arg}" [arg]
+    let p : Control.Parameter := { name := (arg.drop 1).toString, type := ty }
+    p.check
+    parameters := parameters.push p
+    names := names.insert arg
+  return parameters
 
 /-- Worker names and original call lines in source block order. This
     information is optional once all calls have numeric worker IDs. -/
@@ -127,6 +131,30 @@ private def dialectLines (lines boot : List Line) : Std.HashSet Nat := Id.run do
       begin := none
   return result
 
+/-- Preserve the original line numbers in both halves. Only the ordinary
+    LLVM half is passed to the linker. Keep the names that boot actually
+    references so an internal definition cannot satisfy a cross-file use. -/
+@[export llvos_link_parts]
+def linkParts (text : String) : Except String (String × String × String) := do
+  let lines := Parser.tokenize (Reader.visible text)
+  let isBoot := fun (l : Line) => l.words.take 3 == ["define", "llo", "@boot"]
+  let (before, rest) := lines.span (fun l => !isBoot l)
+  let start :: rest := rest | throw "missing define llo @boot"
+  if rest.any isBoot then throw "multiple definitions of @boot"
+  let (body, endLines) := rest.span (fun l => l.words != ["}"])
+  let last :: after := endLines | throw "unterminated @boot"
+  let mut keep := dialectLines (before ++ after) body
+  for l in before do
+    if ["system", "protocol"].contains (l.words.headD "") then keep := keep.insert l.number
+  let mut entry := #[]
+  let mut ir := #[]
+  for (line, i) in (text.splitOn "\n").zipIdx 1 do
+    let localLine := (start.number ≤ i && i ≤ last.number) || keep.contains i
+    entry := entry.push (if localLine then line else "")
+    ir := ir.push (if localLine then "" else line)
+  return (String.intercalate "\n" entry.toList, String.intercalate "\n" ir.toList,
+    String.intercalate "\n" ((calls body).map Prod.fst))
+
 /-- Keep a repair suggestion for an unknown LLO operation. Some LLVM
     integer operations also fit the simple worker grammar and require the
     external reader even when the LLO parser calls them unknown. -/
@@ -147,7 +175,7 @@ def parse (text : String) (nativeBin : Option System.FilePath := none) : IO (Exc
   let lines := Parser.tokenize (Reader.visible text)
   let (before, rest) := lines.span (fun l => l.words.take 3 != ["define", "llo", "@boot"])
   let start :: rest := rest | return legacy.map (fun s => { source := s })
-  let parameter ← match bootParameter start with
+  let parameters ← match bootParameters start with
     | .ok name => pure name
     | .error d => return .error d
   let (boot, ending) := rest.span (fun l => l.words != ["}"])
@@ -180,15 +208,15 @@ def parse (text : String) (nativeBin : Option System.FilePath := none) : IO (Exc
   let body := Parser.bootLines boot
   let fallback ← match Parser.parse (String.intercalate "\n" simple.toList ++ stub) with
     | .ok base =>
-      if parameter.isNone && protocol.isEmpty && !(body.any fun l => ["br", "switch"].contains (l.words.headD "")) then
+      if parameters.isEmpty && protocol.isEmpty && !(body.any fun l => ["br", "switch"].contains (l.words.headD "")) then
         return legacy.map (fun s => { source := s })
-      return .ok ⟨{ base with boot := body }, protocol, parameter⟩
+      return .ok ⟨{ base with boot := body }, protocol, parameters⟩
     | .error d => pure (workerError? d lines)
   let parsed := Parser.parse (String.intercalate "\n" layout.toList ++ stub)
   let .ok base := parsed | return parsed.map (fun s => { source := s })
   let ir ← Reader.canonical (String.intercalate "\n" llvm.toList) fallback nativeBin
   return do
     let imported ← importUsed { base with boot := body } (← ir)
-    return ⟨imported, protocol, parameter⟩
+    return ⟨imported, protocol, parameters⟩
 
 end LLVOS.Mixed

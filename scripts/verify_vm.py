@@ -79,7 +79,7 @@ def verify(root, name):
 
     suites = check_ctest(setup / "ctest.xml")
     # Check the source sent to the builder and the runtime sent to the worker.
-    inputs = ["CMakeLists.txt", "lakefile.toml", "lake-manifest.json", "lean-toolchain",
+    inputs = ["CMakeLists.txt", "LICENSE", "NOTICE", "lakefile.toml", "lake-manifest.json", "lean-toolchain",
               "*.lean", "FinSystem", "CoTangent", "LLVOS", "scripts", "native", "tests",
               "examples", "concept", ":!proofs"]
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", *inputs]).decode()
@@ -92,17 +92,26 @@ def verify(root, name):
             meta["sha256"] == digest(Path("examples/llvm-worker.llo").read_bytes()),
             "Wrong Linux benchmark inputs")
     require(set(timing["series"]) == {"llvm", "llvos_cli", "embedded_default", "source",
-            "source_broadcast", "bc_o2", "bc_o2_broadcast", "embedded_o2"} and
+            "source_broadcast", "bc_o2", "bc_o2_broadcast", "embedded_o2", "bc_o2_cached"} and
             all("first" in series and len(series["repetitions"]) == meta["samples"]
                 for series in timing["series"].values()), "Incomplete Linux measurements")
     report = json.loads((campaign / "report.json").read_text())
-    require(report["complete"] and report.get("suite") == 6 and len(report["jobs"]) == 91,
-            "Expected all 91 jobs from VM suite 6")
+    require(report["complete"] and report.get("suite") == 7 and len(report["jobs"]) == 101,
+            "Expected all 101 jobs from VM suite 7")
     require([job.get("delivery") for job in report["jobs"][82:87]] ==
             ["source", "bitcode", "missing", "corrupt", "deployed"], "Missing distributed toolchain jobs")
-    require([(job["binary"], job.get("length")) for job in report["jobs"][87:]] ==
+    require([(job["binary"], job.get("length")) for job in report["jobs"][87:91]] ==
             [(key, n) for key in ("profile-lli", "profile-deployed") for n in (256, 512)],
             "Missing parameterized boot jobs")
+    for offset, suffix in [(91, "lli"), (95, "deployed")]:
+        linked, *runs = report["jobs"][offset:offset+4]
+        require(linked["binary"] == "linked-" + suffix and
+                [(job["binary"], job.get("cache"), job.get("binding")) for job in runs] == [
+                    ("parameters-" + suffix, state, values) for state, values in
+                    (("miss", [5, 3, 7, 1]), ("hit", [5, 3, 7, 1]), ("miss", [1, 8, 23, 0]))],
+                "Missing separate linking or typed argument cache jobs")
+    require([(job["binary"], job.get("length")) for job in report["jobs"][99:]] ==
+            [("device-split-lli", n) for n in (513, 515)], "Missing moving boundary CPU jobs")
     with tarfile.open(setup / "mpi.tar.gz") as bundle:
         for path in ("lib/libmpi.so.12", "bin/hydra_pmi_proxy"):
             require(digest(bundle.extractfile(path).read()) == report[path], f"Wrong {path}")

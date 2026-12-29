@@ -12,7 +12,7 @@ open Lean
 
 private structure Parameter where
   name : String
-  type : ScalarType
+  type : String
   minimum : Nat
   value : Option Nat
   deriving ToJson
@@ -95,6 +95,8 @@ private structure Report where
   policy : String
   layout : Layout
   parameter : Option Parameter
+  parameters : Array Parameter
+  extents : Array (Nat × String)
   prediction : Option Prediction
   observation : Option Observation := none
   workers : Array Function := #[]
@@ -108,10 +110,16 @@ private structure Graph where
   kind : String
   program : Program
   blocks : Array Control.Block
-  parameter : Option Parameter := none
-  symbolic : Std.HashSet Nat := {}
+  parameters : Array Parameter := #[]
+  extents : Array (Nat × String) := #[]
   prediction : Option Prediction := none
   images : Unit → List String := fun _ => []
+
+private def parametersOf (t : Control.Template) (values : Array Nat := #[]) : Array Parameter :=
+  t.parameters.mapIdx fun i p => ⟨p.name, p.type, t.bounds[i]!.minimum, values[i]?⟩
+
+private def extentsOf (t : Control.Template) : Array (Nat × String) :=
+  t.extents.map fun (region, i) => (region, t.parameters[i]!.name)
 
 private def graph (d : Toolchain.Document) (args : Array String)
     (rank? : Option (Nat × Nat)) (domains : Array Nat) : IO Graph := do
@@ -119,13 +127,10 @@ private def graph (d : Toolchain.Document) (args : Array String)
   -- Use the tags on the template, even when a fixed size equals the limit.
   if let .template t _ := d.input then
     if args.isEmpty && rank?.isNone then
-      let p ← IO.ofExcept (t.instantiate Control.Parameter.maximum none).check
-      let mut symbolic := {}
-      for b in t.blocks do
-        for a in b.steps do
-          if let .alloc i _ := a then symbolic := symbolic.insert i
-      let parameter := some ⟨t.parameter.name, .i64, t.bound.minimum, none⟩
-      return { kind := "template", program := p.program, blocks := p.code.blocks, parameter, symbolic }
+      let p ← IO.ofExcept (t.instantiate t.maximums none).check
+      return {
+        kind := "template", program := p.program, blocks := p.code.blocks
+        parameters := parametersOf t, extents := extentsOf t }
   let setting := fun key => if rank?.isSome then IO.getEnv key else pure none
   let input ← IO.ofExcept (d.input.prepare args (← setting "LLVOS_PLACEMENT")
     (← setting "LLVOS_HOST_LIMIT_BYTES") (← setting "LLVOS_WINDOW_DISABLE"))
@@ -147,13 +152,13 @@ private def graph (d : Toolchain.Document) (args : Array String)
     return { kind := "straight-line", program := p.program, blocks := #[block], prediction, images }
   | .control p invocation =>
     let prediction ← predict p.code.layout fun n r => do return (← Control.project p n r domains).rank.pids
-    let parameter := invocation.map fun i =>
-      Parameter.mk i.template.parameter.name .i64 i.template.bound.minimum (some i.value)
-    let kind := if parameter.isSome then "template" else "control"
+    let parameters := (invocation.map fun i => parametersOf i.template i.values).getD #[]
+    let extents := (invocation.map fun i => extentsOf i.template).getD #[]
+    let kind := if invocation.isSome then "template" else "control"
     let images := fun _ => match invocation with
       | some i => [i.encode]
       | none => p.code.encode :: (if p.needsV9 then [] else [p.code.encodeAt 8])
-    return { kind, program := p.program, blocks := p.code.blocks, parameter, prediction, images }
+    return { kind, program := p.program, blocks := p.code.blocks, parameters, extents, prediction, images }
 
 /-- Reconstruct the logical part of a bulk launch for this predicted
     fiber. Zero-length shards do not perform work. -/
@@ -185,22 +190,27 @@ private def callNames (g : Graph) (notes : Toolchain.CallNotes) : Option (Std.Ha
   return names
 
 private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
-  let policy := if d.o2 then "O2" else "default"
+  let policy := d.policy.name
   let names := callNames g d.calls
   let containerVersion := if d.format == "source" then none else some 1
   let locations := if names.isNone || d.calls.isEmpty then "unknown"
     else if d.format == "source" then "source" else "metadata"
   let mut r : Report := {
     format := d.format, containerVersion, locations, kind := g.kind, abi := d.abi, policy
-    layout := g.program.layout, parameter := g.parameter, prediction := g.prediction }
+    layout := g.program.layout, parameters := g.parameters, extents := g.extents
+    parameter := if g.parameters.size == 1 then g.parameters[0]? else none
+    prediction := g.prediction }
   -- LLVM.parts numbers distinct stencils in first-visit order.
   let mut stencils : Array Stencil := #[]
   for op in g.program.ops do
     if let .memory (.stencil _ _ _ s) := op then
       if !stencils.contains s then stencils := stencils.push s
   let mut used : Std.HashSet Nat := {}
+  let symbolic := if g.parameters.any (·.value.isNone) then
+      g.extents.foldl (init := ({} : Std.HashSet Nat)) (fun s e => s.insert e.1)
+    else {}
   let width := fun (v : Slice) =>
-    if g.symbolic.contains v.region && v.stop == Control.Parameter.maximum then none else some v.count
+    if symbolic.contains v.region && v.stop == Control.Parameter.maximum then none else some v.count
   for b in g.blocks, block in [:g.blocks.size] do
     r := { r with blocks := r.blocks.push ⟨block, b.edges.map (·.dest)⟩ }
     let loan := fun site (v : Slice) access =>
@@ -282,11 +292,13 @@ private def attach (r : Report) (g : Graph) (j : Json) : IO Report := do
 private def text (r : Report) : String := Id.run do
   let mut lines := #[s!"LLVOS {r.format}  {r.kind}  ABI {r.abi}  JIT {r.policy}"]
   lines := lines.push s!"  layout {(toJson r.layout).compress}  call locations {r.locations}"
-  let mut endName := ""
-  if let some p := r.parameter then
-    endName := "%" ++ p.name
-    let value := p.value.map toString |>.getD "unbound"
-    lines := lines.push s!"  @boot(i64 {endName})  {value}  minimum {p.minimum}"
+  let endName := fun id => "%" ++ (r.extents.toList.lookup id).getD "?"
+  if !r.parameters.isEmpty then
+    let signature := String.intercalate ", " (r.parameters.toList.map fun p => s!"{p.type} %{p.name}")
+    lines := lines.push s!"  @boot({signature})"
+    for p in r.parameters do
+      let value := p.value.map toString |>.getD "unbound"
+      lines := lines.push s!"    %{p.name}  {value}  minimum {p.minimum}"
   if let some q := r.prediction then
     lines := lines.push s!"  predicted rank {q.rank} of {q.size}  PIDs {q.pids}"
   for w in r.workers do
@@ -302,9 +314,9 @@ private def text (r : Report) : String := Id.run do
     lines := lines.push s!"  block {c.block}  site {c.site}  line {line}  {c.operation} worker {c.worker} -> {fn}{localPids}"
   for v in r.regions do
     let storage := if v.shared then "shared" else "distributed"
-    lines := lines.push s!"  block {v.block}  region {v.id}  {storage} {v.element}[{(v.count.map toString).getD endName}]"
+    lines := lines.push s!"  block {v.block}  region {v.id}  {storage} {v.element}[{(v.count.map toString).getD (endName v.id)}]"
   for l in r.loans do
-    let stop := (l.count.map (fun n => toString (l.first + n))).getD endName
+    let stop := (l.count.map (fun n => toString (l.first + n))).getD (endName l.region)
     let extra := match l.offsetRegister, l.windowCount with
       | some i, some n => s!"  window from %v{i} count {n}"
       | _, _ => ""

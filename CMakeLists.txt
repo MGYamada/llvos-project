@@ -35,8 +35,8 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/llvos.llvm"
   CONTENT "${LLVM_BINDIR}\n${host_cc}\n${MPIEXEC_EXECUTABLE}\n${LLVM_CONFIG}\n")
 option(LLVOS_STATIC_LLVM "Use LLVM component archives in the generated executable" OFF)
 if(LLVOS_STATIC_LLVM)
-  llvm_config(archives --link-static --libfiles orcjit native irreader passes)
-  llvm_config(system_libs --link-static --system-libs orcjit native irreader passes)
+  llvm_config(archives --link-static --libfiles orcjit native irreader passes linker)
+  llvm_config(system_libs --link-static --system-libs orcjit native irreader passes linker)
   separate_arguments(llvm_libraries UNIX_COMMAND "${archives}")
   separate_arguments(system_libs UNIX_COMMAND "${system_libs}")
   # leanc has its own sysroot. Resolve LLVM's external dependencies on the
@@ -71,10 +71,21 @@ add_custom_target(llvos ALL
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" VERBATIM)
 
 add_library(llvos_runtime STATIC
-  native/EmbeddedMain.cpp native/DefaultPolicy.c native/Launch.cpp native/Jit.cpp native/Runtime.cpp native/Control.cpp
-  native/Memory.cpp native/Mpi.cpp native/RankTrace.cpp)
+  native/EmbeddedMain.cpp native/DefaultPolicy.c native/Launch.cpp native/Jit.cpp native/ObjectCache.cpp
+  native/Runtime.cpp native/Control.cpp native/Memory.cpp native/Mpi.cpp native/RankTrace.cpp)
 target_compile_features(llvos_runtime PRIVATE cxx_std_17)
 target_compile_options(llvos_runtime PRIVATE -Wall -Wextra)
+# Invalidate generated code across local rebuilds as well as releases.
+# The emitted IR itself is always included separately in each cache key.
+set(generator_inputs "${PROJECT_VERSION}")
+foreach(file Jit.cpp Runtime.hpp ObjectCache.cpp Policy.hpp)
+  set(path "${CMAKE_SOURCE_DIR}/native/${file}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+  file(SHA256 "${path}" checksum)
+  string(APPEND generator_inputs ":${checksum}")
+endforeach()
+string(SHA256 generator_id "${generator_inputs}")
+target_compile_definitions(llvos_runtime PRIVATE LLVOS_GENERATOR_ID="${generator_id}")
 target_include_directories(llvos_runtime SYSTEM PRIVATE "${LLVM_INCLUDES}" "${LEAN_PREFIX}/include")
 target_link_libraries(llvos_runtime PRIVATE MPI::MPI_C)
 set(native_libs ${llvm_libraries} ${MPI_C_LIBRARIES})
@@ -131,7 +142,7 @@ add_library(llvos_input OBJECT native/Bitcode.cpp native/ToolInput.cpp)
 add_library(llvos_command OBJECT native/Command.cpp)
 add_executable(llvos-driver native/Driver.cpp $<TARGET_OBJECTS:llvos_command>)
 set_target_properties(llvos-driver PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${tool_bin}")
-add_library(llvos_tool OBJECT native/Tool.cpp)
+add_library(llvos_tool OBJECT native/Tool.cpp native/Link.cpp)
 add_library(llvos_run OBJECT native/Run.cpp)
 foreach(target llvos_input llvos_command llvos-driver llvos_tool llvos_run)
   target_compile_features(${target} PRIVATE cxx_std_17)
@@ -163,7 +174,7 @@ add_custom_target(llvos_tools ALL DEPENDS llvos-driver "${tool_bin}/llvos-tool" 
 set(lean_cli "${CMAKE_SOURCE_DIR}/.lake/build/bin/llvos")
 add_custom_command(TARGET llvos_tools POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E create_symlink "${lean_cli}" "${tool_bin}/llvos-cli" VERBATIM)
-foreach(tool llvos llvos-as llvos-dis llvos-opt llvos-lli)
+foreach(tool llvos llvos-as llvos-dis llvos-opt llvos-lli llvos-link)
   add_custom_command(TARGET llvos_tools POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E create_symlink llvos-driver "${tool_bin}/${tool}" VERBATIM)
 endforeach()
@@ -187,6 +198,36 @@ endforeach()
 # All LLVOS-owned paths are relative to that root. Keep external tools
 # and libraries pinned to the exact dependencies selected at configure time.
 set(llvos_home lib/llvos)
+# Checking clients need only the C runtime. Run the exact SDK checker as a
+# child so no Lean, LLVM or MPI symbols leak into the embedding application.
+add_library(llvos_check STATIC native/CheckClient.c)
+set_target_properties(llvos_check PROPERTIES POSITION_INDEPENDENT_CODE ON EXPORT_NAME Check)
+target_include_directories(llvos_check PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/native/include> $<INSTALL_INTERFACE:include>)
+target_compile_options(llvos_check PRIVATE -Wall -Wextra)
+install(TARGETS llvos_check EXPORT LLVOS ARCHIVE DESTINATION lib COMPONENT SDK)
+install(EXPORT LLVOS NAMESPACE LLVOS:: FILE LLVOSConfig.cmake DESTINATION lib/cmake/LLVOS COMPONENT SDK)
+install(DIRECTORY native/include/llvos DESTINATION include COMPONENT SDK)
+configure_file(scripts/llvos-lsp.py "${tool_bin}/llvos-lsp" COPYONLY
+  FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+install(PROGRAMS "${tool_bin}/llvos-lsp" DESTINATION bin COMPONENT SDK)
+
+# A statically linked opt exports its own LLVM symbols. Never load a second
+# LLVM copy with independent option registries into the same process.
+add_library(LLVOSPass MODULE native/PassPlugin.cpp)
+set_target_properties(LLVOSPass PROPERTIES PREFIX "" SUFFIX ".so")
+target_compile_features(LLVOSPass PRIVATE cxx_std_17)
+target_compile_options(LLVOSPass PRIVATE -Wall -Wextra -fno-rtti)
+target_include_directories(LLVOSPass SYSTEM PRIVATE "${LLVM_INCLUDES}")
+target_link_libraries(LLVOSPass PRIVATE llvos_check)
+if(NOT LLVOS_STATIC_LLVM)
+  target_link_libraries(LLVOSPass PRIVATE ${llvm_libraries})
+elseif(APPLE)
+  target_link_options(LLVOSPass PRIVATE "LINKER:-undefined,dynamic_lookup")
+endif()
+install(TARGETS LLVOSPass LIBRARY DESTINATION "${llvos_home}" COMPONENT SDK)
+
+install(FILES LICENSE NOTICE DESTINATION share/licenses/llvos COMPONENT Runtime)
 install(TARGETS llvos-driver RUNTIME DESTINATION "${llvos_home}/bin" COMPONENT Runtime)
 install(PROGRAMS "${tool_bin}/llvos-tool" "${tool_bin}/llvos-run"
   DESTINATION "${llvos_home}/bin" COMPONENT Runtime)
@@ -194,7 +235,8 @@ install(PROGRAMS "${lean_cli}" DESTINATION "${llvos_home}/bin" RENAME llvos-cli 
 install(FILES "${CMAKE_BINARY_DIR}/llvos.llvm" DESTINATION "${llvos_home}" COMPONENT Runtime)
 install(TARGETS llvos_runtime ARCHIVE DESTINATION "${llvos_home}" COMPONENT SDK)
 install(FILES ${lean_archives} DESTINATION "${llvos_home}" COMPONENT SDK)
-install(FILES examples/hello.llo examples/profile.llo DESTINATION share/llvos/examples COMPONENT SDK)
+install(FILES examples/hello.llo examples/profile.llo examples/parameters.llo
+  examples/device.llo examples/device-split.llo examples/device-llvm.llo DESTINATION share/llvos/examples COMPONENT SDK)
 
 set(installed_flags "")
 foreach(flag IN LISTS flags)
@@ -219,7 +261,7 @@ endfunction()
 foreach(tool llvos llvos-lli)
   install_driver_link("${tool}" bin "../${llvos_home}/bin/llvos-driver" Runtime)
 endforeach()
-foreach(tool llvos-as llvos-dis llvos-opt)
+foreach(tool llvos-as llvos-dis llvos-opt llvos-link)
   install_driver_link("${tool}" bin "../${llvos_home}/bin/llvos-driver" SDK)
 endforeach()
 foreach(tool llvm-as llvm-dis opt lli)
@@ -244,7 +286,8 @@ if(BUILD_TESTING)
       "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}")
     set_tests_properties(${suite} PROPERTIES TIMEOUT 180)
   endforeach()
-  foreach(suite lli_distributed boot_args inspection)
+  foreach(suite lli_distributed boot_args inspection link_workers device_plan targets
+                parameters jit_cache policies)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}"
       "${MPIEXEC_EXECUTABLE}")

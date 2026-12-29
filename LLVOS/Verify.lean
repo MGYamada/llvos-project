@@ -570,7 +570,7 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
     let (k, argTy) ← memoryWorker p c fn ty dst (x == "%index")
     if (c.view x).toOption.isSome then
       throw <| diagnostic .invalidArgument s!"{x} is a region, not a scalar input" [x]
-        (some s!"Use '{ty} neighbors {x}' for the neighbor sum or '{ty} neighbors {x}, {ty} {x}' with a two-argument worker for its own element")
+        (some s!"Use '{ty} neighbors {x}' for the neighbor sum or '{ty} element {x}' for its own element")
     let arg ← if x == "%index" then pure none
       else if argTy.isFloat then some <$> Parser.typedLiteral argTy x
       else some <$> literalArg x "launch takes a literal or %index, or use neighbors %input for a stencil"

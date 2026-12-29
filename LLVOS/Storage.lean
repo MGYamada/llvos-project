@@ -26,10 +26,49 @@ private def rightCode : Right → Nat
   | .write => 1
   | .accumulate _ => 2
 
+/-- A contiguous piece of a task. The packed address and the logical
+    index advance independently when multiple shards share a rank. -/
+structure Span where
+  shard : Nat
+  rank : Nat
+  start : Nat
+  count : Nat
+  first : Nat
+  deriving Inhabited, Repr
+
+@[expose] def spans : List (Shard S) → Nat → Nat → List Span
+  | [], _, _ => []
+  | s :: ss, i, first =>
+    let n := s.bytes.length / 8
+    ⟨i, s.device, s.bytes.start / 8, n, first⟩ :: spans ss (i+1) (first+n)
+
+@[expose] def spansTR (ss : List (Shard S)) (i first : Nat) : List Span :=
+  go ss i first []
+where
+  go : List (Shard S) → Nat → Nat → List Span → List Span
+    | [], _, _, acc => acc.reverse
+    | s :: tail, j, k, acc =>
+      let n := s.bytes.length / 8
+      go tail (j+1) (k+n) (⟨j, s.device, s.bytes.start / 8, n, k⟩ :: acc)
+
+@[csimp] theorem spans_eq_spansTR : @spans = @spansTR := by
+  funext S ss i first
+  have loop (xs : List (Shard S)) (j k : Nat) (acc : List Span) :
+      spansTR.go xs j k acc = acc.reverse ++ spans xs j k := by
+    induction xs generalizing j k acc with
+    | nil => simp [spansTR.go, spans]
+    | cons x xs ih => simp [spansTR.go, spans, ih]
+  simp [spansTR, loop]
+
+private def localSpans (ss : List (Shard S)) (first : Nat) : Nat → List Span :=
+  let all := spans ss 0 first
+  fun rank => all.filter (·.rank == rank)
+
 /-- Numeric ABI between the checked specializer and the native adapters.
     The closure emits only this rank's local allocation and task spans. -/
 structure Command where
   args : Nat → List Nat
+  taskSpans : Nat → List Span := fun _ => []
   worker : Option Nat := none
   reserve : Nat → Nat := fun _ => 0
   hostBytes : Unit → Array Nat := fun _ => #[]
@@ -84,23 +123,22 @@ private def shardCommand (d : Protocol.Direct S n) (v : Slice) (field : Nat) (wr
 
 /-- Each row names one packed local span and the two input words at its
     logical boundaries. Adjacent shards need not run on adjacent ranks. -/
-private def stencil (ss : Array (Shard S)) (id : Nat) (dst : Slice) (src worker : Nat) :
-    Command := { worker := some worker, args := fun rank => Id.run do
+private def stencil (shards : List (Shard S)) (id : Nat) (dst : Slice) (src worker : Nat) :
+    Command :=
+  let ss := shards.toArray
+  let taskSpans := localSpans shards 0
+  { worker := some worker, taskSpans, args := fun rank => Id.run do
   let missing := (2^64 - 1, 2^64 - 1)
-  let mut first := 0
   let mut rows := #[]
-  for s in ss, i in [:ss.size] do
-    let count := s.bytes.length / 8
-    if s.device == rank then
-      let (left, before) := if i == 0 then missing else
-        match ss[i-1]? with
-        | some prev => (prev.device, prev.bytes.stop / 8 - 1)
-        | none => missing
-      let (right, after) := match ss[i+1]? with
-        | some next => (next.device, next.bytes.start / 8)
-        | none => missing
-      rows := rows.push [s.bytes.start / 8, count, first, left, before, right, after]
-    first := first + count
+  for s in taskSpans rank do
+    let (left, before) := if s.shard == 0 then missing else
+      match ss[s.shard-1]? with
+      | some prev => (prev.device, prev.bytes.stop / 8 - 1)
+      | none => missing
+    let (right, after) := match ss[s.shard+1]? with
+      | some next => (next.device, next.bytes.start / 8)
+      | none => missing
+    rows := rows.push [s.start, s.count, s.first, left, before, right, after]
   return [12, id, src, dst.region, dst.total, rows.size] ++ rows.toList.flatten }
 
 private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
@@ -114,18 +152,13 @@ private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
     return ({ reserve, hostBytes := fun _ => totals domains ss, args := fun r =>
       [0, v.region, if v.shared then 1 else 0, reserve r / 8] }, t)
   | .launch id v k value =>
-    let mut first := v.first
-    let mut spans := #[]
-    for s in parts φ v do
-      let count := s.bytes.length / 8
-      spans := spans.push (s.device, [s.bytes.start / 8, count, first])
-      first := first + count
-    return ({ worker := some k, args := fun rank =>
-      let rows := spans.toList.filter (·.1 == rank)
+    let taskSpans := localSpans (parts φ v) v.first
+    return ({ worker := some k, taskSpans, args := fun rank =>
+      let rows := taskSpans rank
       [1, id, v.region, if value.isNone then 1 else 0, (value.getD 0).toNat, v.count, rows.length] ++
-        rows.flatMap Prod.snd }, t)
+        rows.flatMap (fun s => [s.start, s.count, s.first]) }, t)
   | .startRead id v => return (fixed [11, id, v.region], t)
-  | .stencil id dst src k => return (stencil (shards φ dst.total).toArray id dst src k.worker, t)
+  | .stencil id dst src k => return (stencil (shards φ dst.total) id dst src k.worker, t)
   | .finishRead id region => return (fixed [13, id, region], t)
   | .awaitTask id => return (fixed [2, id], t)
   | .borrow id w =>

@@ -18,6 +18,7 @@ import LLVOS.Control.Linear
 import LLVOS.Control.Names
 import LLVOS.Control.Replay
 import LLVOS.Control.Template
+import LLVOS.Device.Ownership
 
 #print axioms FinSystem.Hom.assoc
 #print axioms FinSystem.emptyIsInitial
@@ -31,6 +32,29 @@ import LLVOS.Control.Template
 #print axioms LLVOS.Memory.capacity_eq_capacityTR
 #print axioms LLVOS.Memory.fragments_eq_fragmentsTR
 #print axioms LLVOS.Storage.pack_eq_packTR
+#print axioms LLVOS.Storage.spans_eq_spansTR
+#print axioms LLVOS.Device.Child.trans
+#print axioms LLVOS.Device.Child.byte
+#print axioms LLVOS.Device.Child.unrelated
+#print axioms LLVOS.Device.Child.compatible
+#print axioms LLVOS.Device.Frontier.sub
+#print axioms LLVOS.Device.Frontier.pairwise
+#print axioms LLVOS.Device.Frontier.cross
+#print axioms LLVOS.Device.Frontier.suspend
+#print axioms LLVOS.Device.Frontier.owner
+#print axioms LLVOS.Device.join_iff
+#print axioms LLVOS.Device.join_once
+#print axioms LLVOS.Device.restored
+#print axioms LLVOS.Device.expand_spans
+#print axioms LLVOS.Device.expand_parts
+#print axioms LLVOS.Device.Lane.child
+#print axioms LLVOS.Device.Lane.unique
+#print axioms LLVOS.Device.Lane.exact
+#print axioms LLVOS.Device.Lane.empty
+#print axioms LLVOS.Device.Lane.packed
+#print axioms LLVOS.Device.Lane.disjoint
+#print axioms LLVOS.Device.Lane.compatible
+#print axioms LLVOS.Device.Lane.placed
 #print axioms LLVOS.Window.routeFor_short
 #print axioms LLVOS.Window.routeFor_rma
 #print axioms LLVOS.Verify.Environment.lookup_set
@@ -335,6 +359,7 @@ import LLVOS.Control.Template
 #print axioms LLVOS.SSA.Inline.returnBound_sound
 #print axioms LLVOS.Control.Parameter.exact
 #print axioms LLVOS.Control.Template.View.valid
+#print axioms LLVOS.Control.Template.validate_exact
 #print axioms LLVOS.Control.Template.bind_exact
 #print axioms LLVOS.Control.Edge.rekey_ticket
 #print axioms LLVOS.Control.Edge.conservation

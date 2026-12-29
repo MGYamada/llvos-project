@@ -2,7 +2,7 @@
 
 After the [native build](../README.md#build-the-native-compiler-and-runtime),
 prepend `$PWD/build/native/bin` to `PATH`. This adds `llvos`, `llvos-as`,
-`llvos-dis`, `llvos-opt` and `llvos-lli` without changing which LLVM
+`llvos-dis`, `llvos-link`, `llvos-opt`, `llvos-lli` and `llvos-lsp` without changing which LLVM
 commands your shell finds. CMake records the LLVM 23.1.7 tool directory
 on the first line of `build/native/llvos.llvm`. The LLVOS tools use that
 directory when invoking LLVM, even with compatibility aliases enabled.
@@ -57,9 +57,12 @@ from the checkout after building. Both installations can be moved.
 
 Use the full installation on the development host. The `Runtime` component
 includes `llvos`, `llvos-lli` and the private commands they need.
-`SDK` adds the assembler, disassembler, optimizer, link configuration,
-archives and examples. `Compatibility` adds the optional LLVM command
+`SDK` adds the assembler, disassembler, optimizer, linker, link configuration,
+archives, examples and [C/C++ API, editor server and pass plugin](sdk.md).
+`Compatibility` adds the optional LLVM command
 names under `compat/bin`. The last two components extend `Runtime`.
+`Runtime` installs the project [license](../LICENSE) and
+[attribution](../NOTICE) under `share/licenses/llvos`.
 Only `bin` belongs on the normal `PATH`. Preserve relative symlinks
 when copying a prefix.
 
@@ -112,8 +115,8 @@ The subshell below restores your normal commands on exit.
 
 Use `command -v llvm-as` to check which directory supplies the command.
 The aliases forward `--help` and `--version` to LLVM for script compatibility.
-The four `llvos-*` commands report their own usage and the LLVOS and LLVM
-versions. Reconfiguring an older build removes the old links to
+The five `llvos-*` compiler commands report their own usage and the LLVOS
+and LLVM versions. Reconfiguring an older build removes the old links to
 `llvos-driver` from `build/native/bin`.
 
 ## Command behavior
@@ -122,22 +125,24 @@ versions. Reconfiguring an older build removes the old links to
 | --- | --- | --- |
 | `llvos-as` | Stock assembler | Checks the entire mixed module, imports reachable workers and writes a standard LLVM module containing the checked program. The implicit output for `name.llo` or `name.ll` is `name.bc`. |
 | `llvos-dis` | Stock disassembler | Produces reassemblable LLVM text containing the stored program. |
-| `llvos-opt` | Stock optimizer and its normal passes | Accepts source, bitcode and disassembled IR. `-O2` or `-passes='default<O2>'` records the JIT policy. `-S`, `-passes=verify`, `-disable-output` and `-o` are supported. |
+| `llvos-link` | Use stock `llvm-link` for ordinary modules. | Links one `@boot` source with one or more LLVM worker modules. |
+| `llvos-opt` | Stock optimizer and its normal passes | Accepts source, bitcode and disassembled IR. Records a [JIT policy](#choosing-optimizer-passes). `-S`, `-passes=verify`, `-disable-output` and `-o` are supported. |
 | `llvos-lli` | Executes stock `lli` before any MPI initialization. Arguments after the input and program stdin are preserved. | Executes `@boot` with MPI and ORC LLJIT. Accepts source, bitcode and disassembled IR. Supports `--jit-kind=orc` and the file modes below. |
 | `llvos` | Verifies ordinary IR and links a host executable when it has a suitable entry point. | `llvos --inspect FILE.bc` shows the checked program. The CLI also interprets, replays or links it. `llvos FILE.bc -o worker` embeds the image and policy. |
 
 The interface covers LLVM **23.1.7**, one distributed input and the
 [existing worker subset](control.md#llvm-workers). Use ordinary LLVM
 commands for response files, arbitrary pass pipelines and other tool
-modes. A distributed entry accepts either no arguments or one
-[named `i64` parameter](control.md#boot-parameters). Multiple
+modes. A distributed entry accepts zero or more
+[named integer parameters](control.md#boot-parameters). Multiple
 distributed images in one module are rejected. The tools leave `clang`,
 `llc`, system binaries and the LLVM library ABI unchanged. The native
 build targets macOS ARM64 with shared LLVM and Linux ARM64 with static
 LLVM. An executable belongs to the host platform on which it was linked.
 
-Ordinary inputs retain the stock tools' diagnostics, output naming
-and exit codes. The small command driver has no LLVM,
+For ordinary inputs, `llvos-as`, `llvos-dis`, `llvos-opt` and `llvos-lli`
+retain the stock tools' diagnostics, output naming and exit codes.
+`llvos-link` requires a distributed entry. The small command driver has no LLVM,
 Lean or MPI dependency. It scans regular files using bounded storage.
 Ambiguous inputs and pipes go through the linked reader before dispatch.
 Use `-` for streams, including a binary pipeline. Named pipes and
@@ -152,6 +157,76 @@ above about 64 KiB before LLVOS starts. For larger programs, write the
 bitcode to a file on rank zero's host and use
 `mpiexec -n 3 llvos-lli --llvos-broadcast job.bc`.
 
+## Linking separate workers
+
+Use one source containing `define llo @boot` and one or more ordinary
+LLVM 23.1.7 text or bitcode modules. The boot file may also contain
+ordinary LLVM definitions and declarations. The arguments may be in
+any order. Use `-` for one input stream. Output defaults to stdout.
+The normal `llvm-link` command is unchanged.
+
+```sh
+(
+  set -eu
+  work=$(mktemp -d)
+  llvm_bin=$(head -n 1 build/native/llvos.llvm)
+  awk '/^define llo/{exit} {print}' examples/llvm-worker.llo > "$work/math.ll"
+  awk '/^define llo/{body=1} body' examples/llvm-worker.llo > "$work/entry.llo"
+  "$llvm_bin/llvm-as" "$work/math.ll" -o "$work/math.bc"
+  llvos-link "$work/entry.llo" "$work/math.bc" -o "$work/job.bc"
+  llvos --inspect "$work/job.bc"
+  mpiexec -n 3 llvos-lli --llvos-broadcast "$work/job.bc"
+)
+```
+
+The region sum is 20. The linker verifies individual modules, checks
+explicit target triples, data layouts, public types, address spaces and
+calling conventions, and links the definitions before importing the
+reachable workers. It repeats admission on the combined program. The
+distributed result is one unbound image. Supply the **source** for its
+entry. Two entries, multiple distributed images, conflicting definitions,
+undefined workers, cross-module calls to private functions, aliases and
+indirect functions are rejected. The [tests](../tests/link_workers.py)
+exercise Clang fixtures, transitive helpers, stdin, ORC, linking and replay.
+
+Keep the linked bitcode with any traces. For example, after recording
+the three trace families on three ranks, run
+`llvos --check-traces job.bc 3 "$capture" --lifetime` with the original
+`--llvos-arg` values. Replay compares the entire checked image.
+Splitting the [profile example](../examples/profile.llo) at `define llo`
+moves its dynamic Window from line 19 to line 9 in the new entry.
+The graph stores that location for bounds diagnostics. A replay against
+the old single-file source therefore reports `different program image`
+even when all the numerical results agree.
+
+### Starting with a C worker
+
+With Clang 23.1.7 on `PATH`, compile the
+[unsigned doubling function](../tests/fixtures/clang/twice.c) separately.
+The [entry](../tests/fixtures/clang/boot.llo) calls it from both `spawn`
+and `launch`. Run the following from the checkout.
+
+```sh
+(
+  set -eu
+  work=$(mktemp -d)
+  src=tests/fixtures/clang
+  clang -O2 -emit-llvm -c "$src/twice.c" -o "$work/twice.bc"
+  llvos-link "$src/boot.llo" "$work/twice.bc" -o "$work/job.bc"
+  llvos-opt -O3 "$work/job.bc" -o "$work/fast.bc"
+  llvos --run-ref "$work/fast.bc" 3
+  mpiexec -n 3 llvos-lli --llvos-broadcast "$work/fast.bc"
+)
+```
+
+In both runs, `site=4` reports the sum 20. Sites 5 and 6 exercise
+64-bit wraparound and return 0 and 18446744073709551614. Compare by
+PID and site because the launcher can interleave output across ranks.
+The Clang option controls the imported IR. The `llvos-opt` option
+selects the later rank-local pipeline. See the
+[admission rules](control.md#clang-generated-integer-workers) for
+the supported subset of C output.
+
 ## Binding a boot parameter
 
 For `define llo @boot(i64 %N)`, pass `--llvos-arg=N=VALUE` at execution
@@ -161,6 +236,22 @@ rank parses its own argument and compares the complete binding before
 discovering shared memory or allocating user storage. Missing, unknown,
 duplicate, invalid or inconsistent bindings cause a coordinated refusal.
 Decimal spellings such as `00512` and `512` denote the same value.
+
+For [multiple inputs](../examples/parameters.llo), repeat the flag in
+any order. Names are case sensitive. Every declared input must be bound
+exactly once. Omitting all flags during checking reports the unbound
+signature. One `i64` retains its positive size range. With other
+signatures, an `i64` used as an extent must be in 1 through 2^60 − 1 and
+meet all slice bounds. Scalar-only inputs accept unsigned decimal bit
+patterns from 0 through 2^width − 1. `i1` also accepts `true` and `false`.
+
+```sh
+mpiexec -n 3 llvos-lli --llvos-broadcast examples/parameters.llo \
+  --llvos-arg=M=3 --llvos-arg=N=5 --llvos-arg=seed=7 --llvos-arg=enabled=true
+```
+
+This prints 35 and 3 on PID 0. The canonical binding uses declaration
+order, including unused scalars. Replay checks the entire vector.
 
 ```sh
 (
@@ -193,9 +284,14 @@ In a pipeline you can write either `llvos-opt -O2 - -o -` or
 
 | Option | Effect on a distributed program |
 | --- | --- |
-| `-O2` or `-passes='default<O2>'` | Request O2 on each rank's compute functions at JIT time. |
+| No policy option | Preserve the existing policy. A fresh program uses a short pipeline on bulk loops. |
+| `-O0` | Skip the LLVOS IR optimization pipeline. Verification and native code generation still run. |
+| `-O1`, `-O2`, `-O3` | Select rank-local function simplification. O2 and O3 also request loop and SLP vectorization. |
+| `-Os`, `-Oz` | Add `optsize`, and `minsize` for Oz. Use function simplification at O2 without the explicit vectorization passes. |
+| `-passes='default<O2>'` | Same distributed policy as `-O2`. Substitute any level above. |
+| `-passes=instcombine`, `-passes=simplifycfg`, `-passes=instcombine,simplifycfg` | Run the named passes on compute functions. |
 | `-passes=verify` | Check the stored program and the LLVM module while keeping the existing JIT policy. |
-| Other levels or pipelines, such as `-O3` or `-passes=instcombine` | Report the unsupported request and exit 1 before writing output. |
+| Other pipelines or multiple policy requests | Report an error before writing output. |
 
 The `-p` spelling and a separate pipeline argument also work, for example
 `-p verify`. `llvos-opt --print-passes` prints LLVM's ordinary pass list
@@ -209,7 +305,47 @@ gets LLVM's diagnostic even while the writer keeps the pipe open. This
 extra check skips commands that load plugins, which can define options
 of their own. Use stock `opt` for pipelines that require plugins.
 
+The selected pipeline is applied to generated kernels after specialization.
+The MPI callback sequence stays under LLVOS control. Size policies are
+defined here even when the configured stock command treats a flag differently.
+Use [the pass plugin](sdk.md#llvm-pass-plugin) with stock `opt`.
+
+## Reusing ORC objects
+
+The on-disk object cache is **off by default**. Set `LLVOS_JIT_CACHE`
+to an absolute directory owned by the current user, with mode 0700.
+Create a new private directory on each host or let LLVOS create its
+final component. The cache contains executable machine code. Only use
+locations and accounts you trust.
+
+```sh
+(
+  set -eu
+  export LLVOS_JIT_CACHE="$(mktemp -d)" LLVOS_TIMING=1
+  for run in 1 2; do
+    mpiexec -n 3 llvos-lli --llvos-broadcast examples/llvm-worker.llo
+  done
+)
+```
+
+Look for `LLVOS cache` lines with `miss`, then `hit`. The key binds
+the canonical launch, world size, rank, shared domains, specialized IR,
+generator and adapter, policy, LLVM version, CPU features, triple and data
+layout. Every run still checks the input, rank agreement, placement,
+resources and generated IR. An explicit `LLVOS_JIT_DUMP` repeats the
+IR pipeline on a hit so the requested observations are available.
+Entries are checksummed, bounded at 128 MiB per object and published by
+rename. Truncated, swapped and otherwise invalid entries trigger
+recompilation. The checksum detects corruption and provides no
+authentication. Manage the directory's total size externally. Remove
+unused entries when the cache is idle.
+
 ## Running on multiple ranks
+
+In v0.1.x the execution backend is CPU. An explicit `--llvos-backend=cpu`
+selects that path. Requests for `nvptx` or `tile` fail collectively before
+any device access. For `--emit-object`, `--emit-device-plan`, `--emit-ptx`,
+`--emit-tile` and offline replay, see the [code generation guide](device-codegen.md).
 
 Use matching tool builds and compatible MPI 5.0 and system libraries on
 every host. Shared builds also require the LLVM shared library. Choose one
@@ -271,13 +407,19 @@ last header delimiter.
 ```text
 LLVOS|1|P|0|<byte count>|<canonical ABI 9 JSON>
 LLVOS|1|T|2|<byte count>|<canonical ABI 10 JSON>
+LLVOS|1|T|3|<byte count>|<canonical ABI 11 JSON>
 ```
 
 Version 1 stores a straight-line program (`P`), control graph (`C`)
-or unbound template (`T`) and the default (`0`) or O2 (`2`) JIT policy.
-Fixed programs use ABI 9. The ABI 10 template stores the parameter name,
-type, minimum extent, symbolic slices and control graph. An older reader
-rejects the new kind. The [Lean reader](../LLVOS/Toolchain.lean)
+or unbound template (`T`) and a one-byte JIT policy. The original `0`
+(default) and `2` (O2) retain their meanings. Other tags are `n` (O0),
+`1`, `3`, `s`, `z`, `i` (instcombine), `c` (simplifycfg) and `p` (both).
+Readers reject unknown codes. Fixed programs use ABI 9. A single `i64`
+keeps the ABI 10 name, minimum extent, symbolic slices and control
+graph. ABI 11 stores an ordered list of typed parameters, a minimum for
+each, and a mapping from each dynamic allocation to its parameter.
+Rebuild and relink all ranks with adapter ABI 11.
+The [Lean reader](../LLVOS/Toolchain.lean)
 decodes, checks and compares the canonical encoding. ABI 8 images remain
 readable and are upgraded for execution. A dynamic read stores its offset
 register, count and source line in the graph. No placement, launch
@@ -306,7 +448,7 @@ LLVM verifies the IR before and after optimization.
 
 ## Inspecting a distributed program
 
-Use `llvos --inspect FILE [SIZE RANK [--jit-dump DIR]] [--llvos-arg=NAME=VALUE] [--json]`
+Use `llvos --inspect FILE [SIZE RANK [--jit-dump DIR]] [--llvos-arg=NAME=VALUE]... [--json]`
 with mixed source, bitcode or disassembled IR. This works without MPI
 startup. To see the underlying LLVM container, use `llvos-dis`.
 

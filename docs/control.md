@@ -181,24 +181,34 @@ are not copied into the image.
 
 ## Boot parameters
 
-Declare one read-only `i64` input in `define llo @boot(i64 %N) {`.
+Declare read-only integer inputs of width 1 through 64. For example,
+`define llo @boot(i64 %N, i64 %M, i32 %seed, i1 %enabled) {` declares
+the four inputs of [parameters.llo](../examples/parameters.llo). The
+single-size form is `define llo @boot(i64 %N) {`.
 The name can be any fresh identifier except `%rank`, `%size`, `%nodes`,
 `%pid` or `%index`. `%N` is uniform across ranks. It is independent of
 both the MPI world size and the number of logical processes.
 Supply `--llvos-arg=N=512` to [execution, inspection and replay](toolchain.md#binding-a-boot-parameter).
-Use ASCII decimal digits in the range 1 through 1152921504606846975
-(2^60 − 1). `@boot()` retains its no-argument interface.
+Repeat the option for each declared input, in any order. Use ASCII
+decimal digits in the range 1 through 1152921504606846975 (2^60 − 1)
+for any allocation extent and for a solitary `i64`. Other integer values
+use the unsigned range of their declared width, including zero. `i1`
+accepts `true` and `false` as well as 1 and 0. `@boot()` retains its
+no-argument interface.
 
 * Use the parameter as the length in `%x = alloc f64 %N across all`
   or in integer control instructions such as `%more = icmp ult i64 %next, %N`.
-  Several allocations can share the length. `alloc.shared`, `alloc.local`,
+  An extent must be `i64`. Several allocations can share a length or use
+  distinct lengths. `alloc.shared`, `alloc.local`,
   split positions and window counts still require literals.
-* For a scalar worker input or a dynamic read offset, compute a control
+* For the original single `i64` signature, compute a control
   register first. For example, `%last = sub i64 %N, 1` can supply the
   offset of a one-element read from the whole region. Passing the boot
-  parameter directly in these positions is rejected.
+  parameter directly in these positions is rejected. Other signatures
+  can use a matching typed input directly at a scalar use. Widen
+  narrower integers explicitly, for example `%wide = zext i32 %seed to i64`.
 * `llvos --check FILE` without a binding checks structure and reports
-  the [unbound parameter](diagnostics.md#version-1). The checker tracks
+  the [unbound parameters](diagnostics.md#version-1). The checker tracks
   fixed prefixes and suffixes ending at `N`. It checks the graph at the
   largest legal extent without allocating the region and records a lower
   bound for nonempty splits and explicit subranges. A program requiring
@@ -215,9 +225,9 @@ Use ASCII decimal digits in the range 1 through 1152921504606846975
   may already be visible.
 
 The [template implementation](../LLVOS/Control/Template.lean) rechecks
-the concrete program for every binding. Lean proves that an admitted
-value fits the scalar register and the signed byte displacement, characterizes
-valid slice lengths and relates a successful binding to the exact graph
+the concrete program for every binding. Lean proves the arity, each
+scalar's range, the extent limits for signed byte displacement, and
+valid slice lengths. It relates a successful binding to the exact graph
 and protocol that passed checking. The [integration test](../tests/boot_args.py)
 separately checks the native MPI agreement, memory limits, output bits
 and replay. Reference execution computes the logical result using local
@@ -445,10 +455,11 @@ checks the observed route, data protocol, windows and lifetimes against
 that path. Use `--check-lifetime-trace FILE SIZE DIRECTORY --rejected`
 for a failed preparation vote.
 
-The native adapter uses ABI 10. The trace envelope remains version 1.
-For parameterized programs the ABI 10 capture includes the unbound
-template, normalized value and launch policy. Replay requires the same
-name and value even for a parameter that never affects a result.
+The native adapter uses ABI 11. The trace envelope remains version 1.
+The ABI 10 capture includes a single `i64` template, normalized value
+and launch policy. ABI 11 records a typed vector and the dynamic extent
+mapping. Replay requires the same names and values even for a parameter
+that never affects a result.
 Fixed programs still use ABI 9. After checking a fixed graph and its rank
 protocol, the compiler
 [lowers a single return block](../LLVOS/Control/Lower.lean) to the

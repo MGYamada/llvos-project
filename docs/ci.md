@@ -50,7 +50,7 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
 * The positive build uses `mpicc`, `mpicxx` and `mpiexec` from `MPI_ROOT`,
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
-* [CTest](../CMakeLists.txt) must run all 25 required suites, including
+* [CTest](../CMakeLists.txt) must run all 31 required suites, including
   [Lake, CMake and CLI version agreement](../tests/version.py),
   [LLVM reader and host parity](../tests/llvm_input.py),
   [LLVOS command identity, PATH isolation and optional LLVM aliases](../tests/llvm_cli.py),
@@ -58,7 +58,13 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   [JIT execution, automatic startup timeouts and coordinated input refusals](../tests/lli_distributed.py),
   [boot parameters, bit-exact block sums and replay at multiple sizes](../tests/boot_args.py),
   [source annotations, rank predictions and observed JIT inlining](../tests/inspection.py),
-  [relocated SDK and runtime installations, dependency diagnostics and linking](../tests/installation.py),
+  [relocated SDK and runtime installations, license files, dependency diagnostics and linking](../tests/installation.py),
+  [installed C/C++, language server and LLVM plugin checks](../tests/sdk_clients.py),
+  [separate worker modules](../tests/link_workers.py),
+  [typed boot arguments](../tests/parameters.py),
+  [JIT policies](../tests/policies.py), [ORC cache integrity and reuse](../tests/jit_cache.py),
+  [cross objects and offline PTX and Tile IR](../tests/targets.py),
+  [projected device loans and event replay](../tests/device_plan.py),
   [Clang worker import, 120 generated integer graphs and ABI 7 replay](../tests/llvm_worker.py),
   [control flow, loan transfers, choices and replay](../tests/control.py),
   [placement and resource admission](../tests/launch.py),
@@ -109,7 +115,9 @@ worker prefix through stock LLVM and through `llvos-as`, `llvos-opt`
 and `llvos-lli`. It checks the full program against the reference on
 three local ranks. It compares a
 source-linked launcher, source and optimized bitcode with both input
-modes, and an O2 executable. Pass `--baseline /path/to/old-worker`
+modes, an O2 executable and optimized bitcode with a private ORC cache.
+The last series requires a miss on the first run and hits on all measured
+repetitions. Pass `--baseline /path/to/old-worker`
 to use an earlier executable linked from the same example. Such a binary
 may lack phase instrumentation. The report retains the first run, five
 repetitions, their median and range, and per-rank timings on new builds.
@@ -119,7 +127,15 @@ timings start inside the common launcher. They cover input and checking,
 initial distribution, admission, specialization and JIT, and calculation.
 The driver can buffer input before MPI starts. The readiness vote and
 shutdown are outside the five rank timers. Ranks run concurrently, so
-their elapsed times should not be summed.
+their elapsed times should not be summed. `LLVOS phases` reports MPI
+initialization, argument binding and specialization. `LLVOS cache`
+separates lookup, compilation or loading, and storage. These finer timers
+overlap the original phases. Performance is recorded for comparison.
+
+The v0.1.x jobs run on CPU only. They never enumerate GPUs or initialize
+CUDA. [Optional offline assembly](device-codegen.md#offline-assembly)
+and [A100 release qualification](https://github.com/MGYamada/llvos-project/issues/42)
+are separate. The latter is required for v0.2.0.
 
 ## Proofs
 
@@ -181,8 +197,9 @@ a trusted **private** mirror on `main`. Use a dedicated `llvos-vm` runner and
 restrict access to the `vm-qualification` environment. Keep self-hosted
 runners off the public repository, following
 [GitHub's runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
-The current [91-job suite 6 campaign](multihost.md#distributed-input-delivery)
-includes four parameterized runs on two hosts. Run it on the same revision
+The current [101-job suite 7 campaign](multihost.md#distributed-input-delivery)
+includes separate worker linking, typed inputs, ORC cache checks and
+CPU runs with a shifting Window boundary. Run it on the same revision
 as the single-host jobs. [v0.1.3](v0.1.3-release-notes.md#upgrade-and-verification)
 used the 87-job suite 5 campaign. [v0.1.2](v0.1.2-release-notes.md#upgrade-and-verification)
 used the [82-job suite 4 campaign](multihost.md#candidate-campaign).

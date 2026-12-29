@@ -1,6 +1,8 @@
 import LLVOS
 import LLVOS.Doctor
 import LLVOS.Inspect
+import LLVOS.Targets
+import LLVOS.Device.Plan
 
 open LLVOS System
 
@@ -13,7 +15,7 @@ private def usage := version ++ "\n\n" ++
   "  llvos FILE.llo [-o OUTPUT]\n" ++
   "  llvos FILE.bc [-o OUTPUT] (LLVM or LLVOS bitcode, native build)\n" ++
   "  llvos FILE.ll [-o OUTPUT] (host executable, matching LLVM tools)\n" ++
-  "  llvos --check FILE.llo [--llvos-arg=NAME=VALUE] [--json]\n" ++
+  "  llvos --check FILE.llo|- [--llvos-arg=NAME=VALUE]... [--json]\n" ++
   "  llvos --inspect FILE [SIZE RANK [--jit-dump DIR]] [--llvos-arg=NAME=VALUE] [--json]\n" ++
   "  llvos --run-ref FILE.llo SIZE [--llvos-arg=NAME=VALUE]\n" ++
   "  llvos --emit-protocol FILE.llo SIZE RANK\n" ++
@@ -23,13 +25,21 @@ private def usage := version ++ "\n\n" ++
   "  llvos --check-traces FILE.llo SIZE DIRECTORY [--lifetime]\n" ++
   "  llvos --check-lifetime-trace FILE.llo SIZE DIRECTORY [--rejected]\n" ++
   "  llvos --check-multihost-traces FILE.llo SIZE DIRECTORY [--rejected]\n" ++
-  "  llvos --emit-llvm FILE.llo SIZE RANK\n\n" ++
+  "  llvos --emit-llvm FILE.llo SIZE RANK\n" ++
+  "  llvos --emit-object FILE SIZE RANK --target TRIPLE -o OUTPUT\n" ++
+  "  llvos --emit-device-llvm FILE\n" ++
+  "  llvos --emit-device-plan FILE SIZE RANK\n" ++
+  "  llvos --check-device-trace FILE SIZE RANK TRACE.json\n" ++
+  "  llvos --emit-ptx FILE -o OUTPUT\n" ++
+  "  llvos --emit-tile FILE -o OUTPUT\n\n" ++
   "Plain LLVM IR accepts either .ll or .llo. Run its @main directly.\n" ++
   "Native tools also accept distributed .bc for checking, replay and linking.\n" ++
   "Run with mpiexec -n SIZE llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE.\n" ++
   "For define llo @boot(), use mpirun -np SIZE (MPI standard 5.0).\n" ++
   "For @boot(i64 %N), pass --llvos-arg=N=512 to execution, inspection and replay.\n" ++
+  "For typed @boot parameters (i1..i64), repeat --llvos-arg=NAME=VALUE for each.\n" ++
   "Without a value --check verifies only the structure. Link before binding.\n" ++
+  "Device plans, trace checks and code generation are offline only in v0.1.x.\n" ++
   "Use the same LLVOS_PLACEMENT, LLVOS_HOST_LIMIT_BYTES and LLVOS_WINDOW_DISABLE\n" ++
   "for launch, reference execution, inspection and replay.\n" ++
   "--run-ref computes logical results without checking arena budgets or transports.\n" ++
@@ -39,8 +49,11 @@ private def usage := version ++ "\n\n" ++
 private def number (s : String) : IO Nat :=
   IO.ofExcept (Parser.number s 2147483647)
 
+private def readBytes (file : String) : IO ByteArray := do
+  if file == "-" then (← IO.getStdin).readBinToEnd else IO.FS.readBinFile file
+
 private def readInput (file : String) (keepGraph := false) : IO Input := do
-  let (input, _) ← IO.ofExcept ((← Toolchain.read (← IO.FS.readBinFile file) keepGraph).mapError
+  let (input, _) ← IO.ofExcept ((← Toolchain.read (← readBytes file) keepGraph).mapError
     (fun e => s!"{file}: {e}"))
   if let .control p := input then
     return .control { p with source := { p.source with file } }
@@ -60,16 +73,16 @@ private def printResult (value : String) : IO Unit :=
 
 open Lean in
 private def report (status : String) (diagnostics : List Diagnostic)
-    (unbound : Option Control.Parameter := none) : IO UInt32 := do
+    (unbound : Array Control.Parameter := #[]) : IO UInt32 := do
   let fields := [("version", toJson 1), ("status", toJson status), ("diagnostics", toJson diagnostics)]
-  let fields := if let some p := unbound then ("unbound", toJson #[p]) :: fields else fields
+  let fields := if unbound.isEmpty then fields else ("unbound", toJson unbound) :: fields
   printResult (Json.mkObj fields).compress
   return if status == "accepted" then 0 else 1
 
 private def checkJson (args : List String) (params : Array String) : IO UInt32 := do
   let [file, "--json"] := args | return ← report "error" [diagnostic .usageError usage]
   if file == "--json" then return ← report "error" [diagnostic .usageError usage]
-  let bytes ← try IO.FS.readBinFile file catch e =>
+  let bytes ← try readBytes file catch e =>
     return ← report "error" [diagnostic .inputError (toString e)]
   let parsed ← try Toolchain.read bytes catch e =>
     return ← report "error" [diagnostic .inputError (toString e)]
@@ -77,7 +90,7 @@ private def checkJson (args : List String) (params : Array String) : IO UInt32 :
   | .ok (input, _) =>
     if let .error d := input.checkArguments params then return ← report "rejected" [d]
     if let .template t _ := input then
-      if params.isEmpty then return ← report "accepted" [] (some t.parameter)
+      if params.isEmpty then return ← report "accepted" [] t.parameters
     report "accepted" []
   | .error ds => report "rejected" (ds.primary :: ds.others)
 
@@ -87,7 +100,7 @@ private def loadInput (file : String) (params : Array String) (keepGraph := fals
     (← IO.getEnv "LLVOS_WINDOW_DISABLE"))
 
 private def missingBoot : IO α :=
-  throw <| IO.userError "distributed execution requires 'define llo @boot()' or 'define llo @boot(i64 %N)'"
+  throw <| IO.userError "distributed execution requires 'define llo @boot()' or an @boot with named integer parameters"
 
 private def replay (params : Array String) (file size directory : String) (mode : LLVOS.Control.Replay.Mode) : IO Unit := do
   let n ← number size
@@ -106,12 +119,12 @@ private def replay (params : Array String) (file size directory : String) (mode 
       | .hostsRejected => Host.verifyRejection p n directory
   printResult result
 
-private def imageSource (image : String) (shared o2 : Bool) : String := Id.run do
+private def imageSource (image : String) (shared : Bool) (policy : Toolchain.Policy) : String := Id.run do
   -- Embed the canonical image as bytes, including any parameter name.
   let bytes := image.toUTF8.data.toList.map toString
   return "const char llvos_image[] = {" ++ String.intercalate "," bytes ++
     ",0};\n" ++ s!"const int llvos_shared = {if shared then 1 else 0};\n" ++
-    s!"const int llvos_jit_o2 = {if o2 then 1 else 0};\n"
+    s!"const int llvos_jit_o2 = {policy.code};\n"
 
 private def link (src output : String) : IO Unit := do
   if src.startsWith "-" then
@@ -120,11 +133,11 @@ private def link (src output : String) : IO Unit := do
     if (← IO.FS.realPath src) == (← IO.FS.realPath output) then
       throw (IO.userError "refusing to overwrite the input program")
   let bytes ← IO.FS.readBinFile src
-  let (input, o2) ← IO.ofExcept ((← Toolchain.read bytes (linking := true)).mapError
+  let (input, policy) ← IO.ofExcept ((← Toolchain.read bytes (linking := true)).mapError
     (fun e => s!"{src}: {e}"))
   if let .llvm ir := input then return ← Reader.link ir output
   let some (image, shared) := input.image? | unreachable!
-  let imageText := imageSource image shared o2
+  let imageText := imageSource image shared policy
   let config ← Reader.linkConfig
   unless ← config.pathExists do
     throw (IO.userError "native runtime missing. Run cmake -S . -B build/native and cmake --build build/native")
@@ -163,7 +176,8 @@ private def run (args : List String) (params : Array String) : IO Unit := do
     IO.ofExcept (input.checkArguments params)
     if let .template t _ := input then
       if params.isEmpty then
-        return ← printResult s!"{file}: OK (structure only, unbound i64 %{t.parameter.name})"
+        let names := String.intercalate ", " (t.parameters.toList.map fun p => s!"{p.type} %{p.name}")
+        return ← printResult s!"{file}: OK (structure only, unbound {names})"
     printResult s!"{file}: OK"
   | ["--run-ref", file, n] =>
     let size ← number n
@@ -206,11 +220,24 @@ private def run (args : List String) (params : Array String) : IO Unit := do
   | ["--emit-llvm", file, n, rank] =>
     let size ← number n
     let r ← number rank
-    let ir ← match ← load file with
-      | .llvm original => pure original
-      | .llo p => String.toUTF8 <$> IO.ofExcept (emit p size r)
-      | .control p _ => String.toUTF8 <$> IO.ofExcept (Control.emit p size r)
+    let ir ← Targets.rankIR (← load file) size r
     writeStdout do (← IO.getStdout).write ir
+  | ["--emit-object", file, n, rank, "--target", triple, "-o", output] =>
+    Targets.emitObject (← load file) file (← number n) (← number rank) triple output
+  | ["--emit-device-llvm", file] =>
+    printResult (Device.nvptx (← Targets.kernels (← load file)))
+  | ["--emit-device-plan", file, n, rank] =>
+    let plan ← IO.ofExcept (Device.plan (← load file) (← number n) (← number rank))
+    printResult (plan.description.pretty 100)
+  | ["--check-device-trace", file, n, rank, trace] =>
+    let plan ← IO.ofExcept (Device.plan (← load file) (← number n) (← number rank))
+    let record ← IO.ofExcept (Lean.Json.parse (← IO.FS.readFile trace))
+    IO.ofExcept (plan.check record)
+    printResult "offline device trace accepted"
+  | ["--emit-ptx", file, "-o", output] =>
+    Targets.emitPTX (← Targets.kernels (← load file)) file output
+  | ["--emit-tile", file, "-o", output] =>
+    Targets.emitTile (← Targets.kernels (← load file)) file output
   | [file, "-o", output] => link file output
   | [file] => link file "a.out"
   | _ => throw (IO.userError usage)

@@ -175,6 +175,27 @@ and MPI progress remain outside this proof. [Window replay](window-traces.md)
 and [lifetime checks](lifetime-traces.md) test observed native executions
 against their respective models.
 
+## Subdividing a launch
+
+The [device model](../LLVOS/Device/Ownership.lean) starts with a
+checked loan. `Frontier.sub` restricts every descendant to the original
+bytes and rights, including nested splits. `Frontier.pairwise` and
+`Frontier.cross` preserve compatibility within a split and across
+independent loans. `Frontier.owner` uses `Safe.byte_owner` to identify
+the unique source owner of any byte covered by an active descendant.
+`Frontier.suspend` rules out concurrent use of a parent write loan.
+
+`expand_parts` relates packed rows from [Storage](../LLVOS/Storage.lean)
+to the Window layout. `Lane.exact` and `Lane.placed` account for a
+nonzero logical start and an incomplete final group. Inactive lanes
+hold no rights in the model. For a single pending event, `restored`
+returns the original loan once after a successful
+[completion check](../LLVOS/Device/Contract.lean).
+
+The [offline plan and replay](device-codegen.md#plans-and-event-replay)
+check all events associated with a wait. The model assumes truthful
+completion reports. It gives no evidence of execution on hardware.
+
 ## Regression example
 
 [`ownership.llo`](../examples/ownership.llo) splits eight words at 3 and

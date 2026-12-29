@@ -52,11 +52,13 @@ with `ret void` is the simplest boot program. A graph can use `br`, `switch`,
 
 The optional system declaration names the single logical system. Put
 protocol declarations and worker definitions before the distributed entry
-`define llo @boot() {` or `define llo @boot(i64 %N) {`. Ordinary LLVM modules
-can omit this entry entirely. A [boot parameter](control.md#boot-parameters)
-is a read-only integer common to all ranks, supplied at launch with
-`--llvos-arg=N=VALUE`. The [profile loop](../examples/profile.llo) uses
-one such value for an allocation and its loop bound.
+`define llo @boot() {` or give it a list of named integer parameters.
+Ordinary LLVM modules can omit this entry entirely. Supply each read-only
+[boot parameter](control.md#boot-parameters) with `--llvos-arg=NAME=VALUE`.
+All ranks must agree on the values. The [profile loop](../examples/profile.llo)
+uses `@boot(i64 %N)` for an allocation and its loop bound.
+[Multiple parameters](../examples/parameters.llo) allow independent
+`i64` extents and `i1` through `i64` scalar controls.
 
 | Declaration | Logical nodes and default placement |
 | --- | --- |
@@ -418,11 +420,12 @@ one arena in logical order. Some ranks can own zero elements.
 
 | Form | Effect |
 | --- | --- |
-| `%x = alloc TYPE L across all` | Create a distributed region with ordinary host storage. L is a literal or the declared boot parameter. |
+| `%x = alloc TYPE L across all` | Create a distributed region with ordinary host storage. L is a literal or a declared `i64` boot parameter. |
 | `%x = alloc.shared TYPE L across all` | Allocate in each MPI shared-memory domain. L is a literal. |
 | `%a, %b = split %x at K` | Consume the owner and create nonempty adjacent owners for [0,K) and [K,L), relative to x. |
 | `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
 | `%job = launch @f(TYPE ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
+| `%job = launch @f(TYPE element %x) write %y` | Set each `y[i]` to `f(x[i])` using a separate, equally long input region. This reads no halo. |
 | `%job = launch @f(TYPE neighbors %x) write %y` | Set each `y[i]` to `f(x[i-1] + x[i+1])`. Out-of-bounds inputs are zero. |
 | `%job = launch @f(TYPE neighbors %x, TYPE %w) write %y` | Pass `w[i]` as a second argument. `%w` can be `%x` or `%y`. |
 | `%job = launch @f(TYPE left %x, TYPE right %x) write %y` | Pass the adjacent words separately, using a single halo exchange. |

@@ -54,7 +54,7 @@ private def linked (dir : FilePath) : IO (Array Check) := do
     let [abi, llvm, llvmPath, mpi, mpiPath, library] ← probe runner #["--llvos-probe"]
       | throw <| IO.userError "incompatible runtime probe"
     return #[
-      check "adapter" runner (abi == "10") s!"ABI {abi}" reinstall,
+      check "adapter" runner (abi == "11") s!"ABI {abi}" reinstall,
       check "LLVM library" llvmPath (llvm == llvmVersion) llvm runtimeFix,
       check "MPI library" mpiPath (mpi == "5.0") s!"MPI {mpi}, {library}" runtimeFix]
   catch e =>
@@ -138,7 +138,7 @@ private def toolChecks (config : FilePath) (profile : String) : IO (Array Check)
   let publicBin := if root.fileName == some "llvos" && parent.fileName == some "lib" then
       (parent.parent.getD ".") / "bin"
     else bin
-  for name in (if dev then ["llvos", "llvos-lli", "llvos-as", "llvos-dis", "llvos-opt"] else ["llvos", "llvos-lli"]) do
+  for name in (if dev then ["llvos", "llvos-lli", "llvos-as", "llvos-dis", "llvos-opt", "llvos-link"] else ["llvos", "llvos-lli"]) do
     let path := publicBin / name
     let fix := if name == "llvos" || name == "llvos-lli" then reinstall else sdk
     try
@@ -149,6 +149,17 @@ private def toolChecks (config : FilePath) (profile : String) : IO (Array Check)
   if profile == "runtime" then return items
   if dev then
     if let some dir := stock then items := items ++ (← llvmTools dir true)
+    let prefixDir := publicBin.parent.getD "."
+    let installed := publicBin != bin
+    let library := if installed then prefixDir / "lib" / "libllvos_check.a" else root / "libllvos_check.a"
+    items := items.push (check "libllvos_check.a" library (← archive library) "checking API v1" sdk)
+    let plugin := root / "LLVOSPass.so"
+    items := items.push (check "LLVOSPass.so" plugin (← file plugin) "rank ABI 11" sdk)
+    if installed then
+      for header in ["check.h", "check.hpp"] do
+        let path := prefixDir / "include" / "llvos" / header
+        items := items.push (check header path (← file path) "checking API v1" sdk)
+    items := items.push (← executable "llvos-lsp" (publicBin / "llvos-lsp") sdk (· == "llvos-lsp 1"))
     let file := config.withExtension "llvm"
     try
       let _ :: _ :: launcher :: llvm :: _ := (← IO.FS.readFile file).splitOn "\n"

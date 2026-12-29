@@ -8,9 +8,10 @@ original program and the observed placement.
 ## Run a check
 
 Use the [native build](../README.md) with the matching `llvos` compiler on
-your path. Rebuild the executable for adapter ABI 10. For a parameterized
-program, repeat the [boot argument](toolchain.md#binding-a-boot-parameter)
-when checking a capture. The ABI 10 binding fixes the concrete extent.
+your path. Rebuild the executable for adapter ABI 11. For a parameterized
+program, repeat the [boot arguments](toolchain.md#binding-a-boot-parameter)
+when checking a capture. ABI 10 fixes a single extent. ABI 11 also
+binds independent lengths and scalar controls.
 The Window trace format remains at version 1. Replay accepts complete
 integer captures from versions 9, 8, 7, 6 and 5, the version 4 subset, and the version 3
 subset for Flat and ring jobs. Floating fields require at least version 6.

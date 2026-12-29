@@ -17,12 +17,12 @@ namespace {
 
 // Compatibility aliases leave LLVM's help and version output untouched.
 bool information(const Args &args, const std::string &command, const std::string &tool) {
-    if (args.size() != 2 || command == tool) return false;
+    if (args.size() != 2 || (command == tool && command != "llvos-link")) return false;
     const auto &arg = args[1];
     if (tool == "opt" && (arg == "--print-passes" || arg == "-print-passes")) {
         // Keep LLVM's list on stdout so callers can still parse it.
         std::fputs("llvos-opt: The LLVM pass list applies to ordinary IR. For distributed programs, "
-                   "use -O2 or -passes='default<O2>' for rank-local JIT optimization, "
+                   "use -O0, -O1, -O2, -O3, -Os, -Oz or -passes=instcombine,simplifycfg for rank-local JIT optimization, "
                    "or -passes=verify to check the program.\n", stderr);
         return false;
     }
@@ -30,29 +30,35 @@ bool information(const Args &args, const std::string &command, const std::string
     if (!version && arg != "--help" && arg != "-help" && arg != "-h") return false;
     std::printf("LLVOS %s (%s, LLVM %s)\n", LLVOS_VERSION, command.c_str(), LLVOS_LLVM_VERSION);
     if (version) return true;
-    if (tool == "llvm-as")
+    if (tool == "llvos-link")
+        std::puts("Usage: llvos-link ENTRY.llo LIBRARY.{ll,bc}... -o OUTPUT\n"
+                  "Resolve LLVM workers for one distributed entry and verify the linked program.");
+    else if (tool == "llvm-as")
         std::puts("Usage: llvos-as [FILE] [-o OUTPUT]\n"
                   "Assemble LLVM IR or a checked distributed program into LLVM bitcode.");
     else if (tool == "llvm-dis")
         std::puts("Usage: llvos-dis [FILE] [-o OUTPUT]\n"
                   "Disassemble bitcode to standard LLVM IR, preserving a stored LLVOS program.");
     else if (tool == "opt")
-        std::puts("Usage: llvos-opt [-O2] [-S] [FILE] [-o OUTPUT]\n"
+        std::puts("Usage: llvos-opt [-O0|-O1|-O2|-O3|-Os|-Oz] [-S] [FILE] [-o OUTPUT]\n"
                   "Read FILE, or stdin if FILE is omitted or '-'.\n"
-                  "For distributed programs, -O2 or -passes='default<O2>' selects rank-local JIT optimization.\n"
+                  "For distributed jobs, select a level (also -passes='default<O2>') or a rank-local JIT pipeline.\n"
+                  "Supported -passes lists: instcombine, simplifycfg, instcombine,simplifycfg.\n"
                   "Use -passes=verify to check the program without changing its JIT policy.\n"
                   "The --print-passes list applies to ordinary LLVM IR.");
     else
-        std::puts("Usage: llvos-lli [--llvos-broadcast|--llvos-per-rank] [--llvos-arg=NAME=VALUE] FILE\n"
+        std::puts("Usage: llvos-lli [--llvos-broadcast|--llvos-per-rank] [--llvos-arg=NAME=VALUE]... FILE\n"
                   "Run LLVM IR or a distributed program. Use mpiexec for multiple ranks.\n"
                   "For distributed jobs choose the same input mode on every rank.\n"
                   "  --llvos-broadcast  Only rank zero reads FILE or stdin (-).\n"
                   "  --llvos-per-rank   Each rank opens its copy of FILE after MPI starts.\n"
-                  "  --llvos-arg=N=512  Bind @boot(i64 %N) to the same value on each rank.\n"
+                  "  --llvos-arg=N=512  Bind @boot(i64 %N). Repeat for each typed parameter on every rank.\n"
+                  "  --llvos-backend=cpu  v0.1.x supports offline GPU code generation only.\n"
                   "Automatic mode requires the same readable input on every rank.\n"
                   "LLVOS_MPI_START_TIMEOUT_SECONDS limits automatic MPI startup (default 5).");
-    std::printf("For all ordinary LLVM options see %s --help in the configured LLVM installation.\n",
-                tool.c_str());
+    if (tool != "llvos-link")
+        std::printf("For all ordinary LLVM options see %s --help in the configured LLVM installation.\n",
+                    tool.c_str());
     return true;
 }
 
@@ -96,6 +102,7 @@ int main(int argc, char **argv) {
             execute(driver().parent_path() / "llvos-cli", std::move(args));
         }
         if (information(args, command, tool)) return 0;
+        if (tool == "llvos-link") execute(driver().parent_path() / "llvos-tool", std::move(args));
         if (tool == "llvm-dis") stock(std::move(args), tool);
         if (tool != "llvm-as" && tool != "opt" && tool != "lli")
             throw std::runtime_error("unknown tool");

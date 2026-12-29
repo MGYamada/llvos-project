@@ -77,6 +77,7 @@ Options options(const Args &args, const std::string &tool, TakesValue takesValue
     Options result;
     bool positional = false;
     for (size_t i = 1; i < args.size(); ++i) {
+        const size_t start = i;
         auto arg = args[i];
         if (!positional && arg == "--") { positional = true; continue; }
         if (!positional && !arg.empty() && arg.front() == '@') {
@@ -95,7 +96,8 @@ Options options(const Args &args, const std::string &tool, TakesValue takesValue
             }
             continue;
         }
-        if (tool == "lli" && (arg == "--llvos-arg" || arg.find("--llvos-arg=") == 0)) {
+        if (tool == "lli" && (arg == "--llvos-arg" || arg.find("--llvos-arg=") == 0 ||
+                              arg.find("--llvos-backend=") == 0)) {
             result.parameters.push_back(arg);
             continue;
         }
@@ -116,8 +118,11 @@ Options options(const Args &args, const std::string &tool, TakesValue takesValue
             result.output = args[++i];
         } else if (arg.compare(0, 3, "-o=") == 0 && tool != "lli") {
             result.output = arg.substr(3);
-        } else if (tool == "opt" && (arg == "-O2" || arg == "-passes=default<O2>")) {
-            result.o2 = true;
+        } else if (auto p = tool == "opt" ? policyOption(arg) : std::nullopt) {
+            if (result.policyStart) result.unsupported.push_back(arg);
+            result.policyStart = start;
+            result.policyEnd = i + 1;
+            result.policy = *p;
         } else if ((tool == "opt" && (arg == "-S" || arg == "-passes=verify")) ||
                    (tool == "lli" && arg == "-jit-kind=orc") ||
                    (tool != "lli" && (arg == "-disable-output" || arg == "-f")) ||
@@ -161,7 +166,7 @@ void requireSupported(const Options &opts, const std::string &tool) {
         throw std::runtime_error("choose either --llvos-broadcast or --llvos-per-rank");
     if (tool == "opt" && !opts.unsupported.empty())
         throw std::runtime_error("unsupported option '" + opts.unsupported.front() +
-                                 "' for a distributed program. Use -O2 for rank-local JIT optimization "
+                                 "' for a distributed program. Use -O0, -O1, -O2, -O3, -Os or -Oz for rank-local JIT optimization "
                                  "or -passes=verify to check the program");
     if (!opts.unsupported.empty() || opts.passthrough)
         throw std::runtime_error("unsupported arguments for a distributed program; "

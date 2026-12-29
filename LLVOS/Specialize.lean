@@ -56,7 +56,7 @@ private def instruction (i : Nat) (returned : Bool) : Calculation → String
 
 /-- Each argument and the result occupy one word. Arithmetic runs at its
     declared precision. No fast-math, reassociation or contraction flags. -/
-private def kernel (id : Nat) (w : Worker) : String := Id.run do
+def kernel (id : Nat) (w : Worker) : String := Id.run do
   if let some graph := w.graph? then return SSA.kernel id graph w.input w.output
   let params := w.params
   let signature := String.intercalate ", " (params.toList.zipIdx.map fun (t, i) => SSA.parameter i t)
@@ -182,7 +182,8 @@ def chunkSize := 512
 def parts (p : Program) {n : Nat} (r : Fin n)
     (projection : Protocol.Projection) (commands : Array Storage.Command) : Parts := Id.run do
   let m := p.layout.size n
-  let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n"
+  let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n" ++
+    "!llvos.rank = !{!0}\n!0 = !{!\"11\", !\"23.1.7\"}\n"
   let size := projection.steps.length
   let mut calls := #[]
   let mut ranges : List Nat := []
