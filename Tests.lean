@@ -424,9 +424,31 @@ private def testCheckedProgram : IO Unit := do
   checkBad (fp #[typed, .memory (.launch 1 data 1 none)]) "type mismatch"
   checkBad (fp #[typed, .memory (.launch 1 floats 0 (some 0x100000000))]) "nonzero upper bits"
   checkBad (fp #[typed, .memory (.shardSum floats 1)]) "type mismatch"
-  checkBad (fp #[typed, .memory (.borrow 1 { read with view := floats, right := .write })]) "read access"
-  checkBad (fp #[typed, .memory (.borrow 1 { add with view := { floats with count := 1 } })])
-    "read access"
+  checkBad (fp #[typed, .memory (.borrow 1 { read with view := floats, right := .write })]) "read or add"
+  let fpDeltas := #[typed, Op.memory (.borrow 1 { add with view := { floats with count := 1 } })]
+  checkBad (fp (fpDeltas.push (.memory (.add 1 .all (.lit 0x100000000))))) "nonzero upper bits"
+  let _ ← IO.ofExcept (fp (fpDeltas ++ #[.memory (.add 1 .all (.lit 0x3f800000)),
+    .memory (.close 1 true), .memory (.free 0)])).check
+  -- The encoded kernel cannot swap a read for a write, skip an output,
+  -- invent an address or consume a pending argument as a scalar window.
+  let copy : SliceKernel := ⟨#[⟨.read, .f32⟩, ⟨.write, .f32⟩], none,
+    #[⟨#[], #[(3, .fpExternal .f32)], .ret none⟩], #[(3, .load 0 (.reg 0))], #[#[.reg 3]]⟩
+  let loans := #[typed, Op.memory (.alloc { floats with region := 1 }),
+    .memory (.lend 2 ⟨floats, .all, .read, .kernel⟩),
+    .memory (.lend 3 ⟨{ floats with region := 1 }, .all, .write, .kernel⟩)]
+  let call := fun k => loans.push (.memory (.dispatch 2 k none))
+  let complete := fun k => fp (call k ++ #[.memory (.reclaim 2 true),
+    .memory (.reclaim 3 true), .memory (.free 1), .memory (.free 0)])
+  discard <| IO.ofExcept (CheckedProgram.decode (wireImage (complete copy)))
+  rejects (CheckedProgram.decode (wireImage (complete copy) 8)) "requires LLVOS image version 9"
+  checkBad (fp loans) "loans without dispatch"
+  checkBad (fp ((call copy).push (.memory (.close 2 true)))) "wrong kind"
+  checkBad (fp ((call copy).push (.memory (.dispatch 2 copy none)))) "missing kernel arguments"
+  checkBad (complete {copy with results := #[#[]]}) "every output"
+  checkBad (complete {copy with effects := #[]}) "missing slice kernel effect"
+  checkBad (complete {copy with effects := #[(3, .load 1 (.reg 0))]}) "read argument"
+  checkBad (complete {copy with effects := #[(3, .load 0 (.reg 3))]}) "type or dominance"
+  checkBad (complete {copy with params := #[⟨.read, .f32⟩, ⟨.add, .f32⟩]}) "kernel signature"
   checkBad (mk #[start, finish, .broadcast 1 0]) "follow its reduction"
   checkBad (mk #[start, finish, .reduce 1 0, .broadcast 2 0]) "follow its reduction"
   let buffer := { data with region := 1 }

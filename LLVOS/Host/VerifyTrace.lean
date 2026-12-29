@@ -174,8 +174,9 @@ theorem Run.owner (run : Run p n) (r : Fin n) (offset : Nat) {region total i : N
     let delivered := place.atRank keys r
     (delivered (place.host r)).Nodup ∧ (delivered (place.host r)).Perm source ∧
       (∀ b, place.host r ≠ b → delivered b = []) ∧
-      CoTangent.pullbackCopy ((Window.Native.decode w.events).deltasAt region p.program.ops.size
-        (r.val, offset)) = sumKeys (valueOf w.evidence.inputs) source := by
+      (IntegerRegion w.evidence.schedule region →
+        CoTangent.pullbackCopy ((Window.Native.decode w.events).deltasAt region p.program.ops.size
+          (r.val, offset)) = sumKeys (valueOf w.evidence.inputs) source) := by
   obtain ⟨unique, complete, value⟩ := run.full.windows.evidence.refines r offset size loc
   dsimp only
   rw [Placement.atRank_eq, ite_eq_left rfl]

@@ -9,7 +9,7 @@ public section
 namespace LLVOS.Control
 
 /-- Recover the straight-line image after graph admission. The block checker
-    pairs each replicated read with the preceding integer broadcast. Its
+    pairs each replicated read with the preceding typed broadcast. Its
     scalar can stand for the field in a spawn only while that field is live.
     No other scalar computation, local effect or control edge can be erased. -/
 def Checked.straightLine? (p : Checked) : Option Program := do

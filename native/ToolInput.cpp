@@ -12,6 +12,7 @@
 extern "C" {
 lean_object *runtime_initialize_llvos_LLVOS_Toolchain(uint8_t);
 uint8_t llvos_is_source(lean_object *);
+lean_object *llvos_link_parts(lean_object *);
 lean_object *llvos_compile_document(lean_object *, lean_object *, uint8_t);
 lean_object *llvos_check_image(lean_object *);
 }
@@ -31,7 +32,7 @@ void initialize() {
     (void)done;
 }
 
-// Both calls below return Except String. Keep the Lean object alive
+// The checks below return Except String. Keep the Lean object alive
 // until the payload has been copied into its C++ owner.
 void checkResult(lean_object *result, bool stored) {
     if (lean_obj_tag(result) == 0) {
@@ -71,6 +72,19 @@ bool isSource(const std::string &bytes) {
     auto value = lean_alloc_sarray(1, bytes.size(), bytes.size());
     std::memcpy(lean_sarray_cptr(value), bytes.data(), bytes.size());
     return llvos_is_source(value);
+}
+
+LinkParts splitEntry(const std::string &text) {
+    initialize();
+    if (text.find('\0') != text.npos) throw std::runtime_error("embedded zero byte in source");
+    auto r = llvos_link_parts(lean_mk_string_from_bytes(text.data(), text.size()));
+    checkResult(r, false);
+    auto outer = lean_ctor_get(r, 0), inner = lean_ctor_get(outer, 1);
+    LinkParts parts{lean_string_cstr(lean_ctor_get(outer, 0)),
+                    lean_string_cstr(lean_ctor_get(inner, 0)),
+                    lean_string_cstr(lean_ctor_get(inner, 1))};
+    lean_dec_ref(r);
+    return parts;
 }
 
 Program compileSource(const std::string &text, std::string *calls) {

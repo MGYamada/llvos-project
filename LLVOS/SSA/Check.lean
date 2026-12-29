@@ -77,13 +77,16 @@ def define (defs : Defs) (id : Nat) (ty : Ty) (block position : Nat) : Except St
   unless defs[id]? matches some none do throw s!"duplicate or invalid register {id}"
   return defs.set! id (some ⟨ty, block, position⟩)
 
-def infer (g : Graph) (args : Nat) (input := ScalarType.i64) : Except String Defs := do
-  let mut defs : Defs := Array.replicate (registers g args) none
-  for i in [:args] do defs ← define defs i (.ofScalar input) 0 0
+def inferInputs (g : Graph) (inputs : Array ScalarType) : Except String Defs := do
+  let mut defs : Defs := Array.replicate (registers g inputs.size) none
+  for t in inputs, i in [:inputs.size] do defs ← define defs i (.ofScalar t) 0 0
   for b in g, i in [:g.size] do
     for p in b.phis do defs ← define defs p.dst p.ty i 0
     for (id, e) in b.body, k in [1:b.body.size+1] do defs ← define defs id e.ty i k
   return defs
+
+def infer (g : Graph) (args : Nat) (input := ScalarType.i64) : Except String Defs :=
+  inferInputs g (Array.replicate args input)
 
 def available (defs : Defs) (idx : Index) (block pos : Nat) (ty : Ty) : Value → Bool
   | .lit v => match ty with
@@ -108,8 +111,9 @@ def legal (boot : Bool) : Expr → Bool
       | .reg .. => false
     else true
   | .cast op b d _ => if op == .trunc then d < b else b < d
-  | .fp _ ty .. | .sqrt ty .. | .fcmp _ ty .. | .fpSelect ty .. => !boot && ty.isFloat
-  | .fpCast src dst _ => !boot && dst.isFloat && src != dst
+  | .fp _ ty .. | .sqrt ty .. | .fcmp _ ty .. | .fpSelect ty .. => ty.isFloat
+  | .fpCast src dst _ => dst.isFloat && src != dst
+  | .fpExternal ty => boot && ty.isFloat
   | .external _ => boot
   | _ => true
 
@@ -125,15 +129,13 @@ def phisOK (g : Graph) (idx : Index) (defs : Defs) : Bool :=
 def operands (g : Graph) (idx : Index) (defs : Defs) (boot : Bool)
     (output := ScalarType.i64) : Except String Unit := do
   for b in g, i in [:g.size] do
-    if boot && b.phis.any (fun p => p.ty matches .fp ..) then
-      throw "floating-point phi outside a worker"
     for (_, e) in b.body, k in [1:b.body.size+1] do
       unless legal boot e do
         let reason := match e with
           | .binary op bits _ (.reg _) => s!"{repr op} requires a literal shift count in 0..{bits-1}"
           | .binary op bits _ (.lit n) => s!"{repr op} shift count {n} is outside 0..{bits-1}"
           | .cast .. => "invalid cast"
-          | .external .. => "invalid external operation"
+          | .external .. | .fpExternal .. => "invalid external operation"
           | _ => "invalid floating-point operation"
         throw s!"{reason} in block {i}, instruction {k}"
       for (ty, v) in e.uses do use defs idx i k ty v

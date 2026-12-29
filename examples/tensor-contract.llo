@@ -1,0 +1,71 @@
+; Contract A[2,3,2] against w[3] along the middle dimension.
+; Write the contraction and also add it to an existing gradient.
+system @mesh = ring 5
+
+define f64 @asDouble(i64 %i) {
+  %x = uitofp i64 %i to f64
+  ret f64 %x
+}
+
+define f64 @oneBased(i64 %i) {
+  %j = add i64 %i, 1
+  %x = uitofp i64 %j to f64
+  ret f64 %x
+}
+
+define kernel @contract(read f64 %a, read f64 %w, write f64 %y, add f64 %grad) {
+entry:
+  %row = udiv i64 %index, 2
+  %col = urem i64 %index, 2
+  %first = mul i64 %row, %w.len
+  br label %inner
+inner:
+  %k = phi i64 [ 0, %entry ], [ %next, %inner ]
+  %sum = phi f64 [ 0.0, %entry ], [ %total, %inner ]
+  %pair = add i64 %first, %k
+  %base = mul i64 %pair, 2
+  %offset = add i64 %base, %col
+  %x = load f64 %a, %offset
+  %factor = load f64 %w, %k
+  %p = fmul f64 %x, %factor
+  %total = fadd f64 %sum, %p
+  %next = add i64 %k, 1
+  %more = icmp ult i64 %next, %w.len
+  br i1 %more, label %inner, label %done
+done:
+  store f64 %total to %y
+  accumulate f64 %total to %grad
+  ret void
+}
+
+define llo @boot() {
+  %data = alloc f64 13 across all
+  %weights = alloc f64 3 across all
+  %outputs = alloc f64 8 across all
+  %a = launch @asDouble(i64 %index) write %data
+  %b = launch @oneBased(i64 %index) write %weights
+  %c = launch @oneBased(i64 %index) write %outputs
+  wait %a
+  wait %b
+  wait %c
+  ; Skip the header. Offset 0 of the tensor now contains 1.0.
+  %header, %tensor = split %data at 1
+  %result, %gradient = split %outputs at 4
+  %t = launch @contract(read f64 %tensor, read f64 %weights, write f64 %result, add f64 %gradient)
+  wait %t
+  ; [22, 28, 58, 64] and [27, 34, 65, 72] have sums 172 and 198.
+  %r = borrow.window read %result on 0
+  %s = window.sum f64 %r
+  close %r
+  print f64 %s
+  %g = borrow.window read %gradient on 0
+  %d = window.sum f64 %g
+  close %g
+  print f64 %d
+  %combined = merge %result, %gradient
+  %input = merge %header, %tensor
+  release %combined
+  release %weights
+  release %input
+  ret void
+}

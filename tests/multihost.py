@@ -26,8 +26,9 @@ BUILD = PROJECT / "build/native"
 LAYOUTS = [(1,), (2,), (1, 1), (2, 1)]
 TRACES = ("WINDOW", "PROTOCOL", "LIFETIME", "HOST")
 PROBES = {"window": "mpi", "protocol": "protocol", "lifetime": "lifetime", "fp": "protocol"}
-SUITE = 6
-JIT_KEYS = ("lli", "profile-lli")
+SUITE = 8
+JIT_KEYS = ("lli", "profile-lli", "linked-lli", "parameters-lli", "device-split-lli")
+PARAMETERS = ("N", "M", "seed", "enabled")
 POLICIES = {
     "moved": {"LLVOS_PLACEMENT": "2,2,0,2,2", "LLVOS_HOST_LIMIT_BYTES": "40"},
     "decision": {"LLVOS_PLACEMENT": "3,0,2,3,0"},
@@ -81,6 +82,26 @@ define llo @boot() {
     return (ROOT / "examples" / (name + ".llo")).read_text()
 
 
+def boot_arguments(length, binding):
+    if binding is not None:
+        check(length is None and len(binding) == len(PARAMETERS), binding)
+        return [f"--llvos-arg={name}={value}" for name, value in zip(PARAMETERS, binding)]
+    return [] if length is None else [f"--llvos-arg=N={length}"]
+
+
+def check_cache(log, count, expected):
+    records = Counter()
+    for line in log.splitlines():
+        match = re.fullmatch(r"LLVOS (cache|phases|timing) rank=(\d+) (.*)", line)
+        check(match, line)
+        kind, rank, details = match.groups()
+        records[kind, int(rank)] += 1
+        if kind == "cache":
+            phase = "load" if expected == "hit" else "compile"
+            check(details.startswith(f"status={expected} lookup_ms=") and f" {phase}_ms=" in details, line)
+    check(records == Counter((k, r) for k in ("cache", "phases", "timing") for r in range(count)), log)
+
+
 def lines(directory, rank, suffix):
     return (directory / f"rank-{rank}.{suffix}").read_text().splitlines()
 
@@ -131,6 +152,8 @@ def measure(directory, placement, shared, veto):
             op, _, _, *args = row.split()
             if op == "apply":
                 totals["updates"] += 1
+            if op in ("slice-input", "slice-output") and hosts[r] != hosts[int(args[0])]:
+                totals[op] += int(args[2])
             if op not in ("load", "store", "send", "get", "put"):
                 continue
             peer = int(args[0])
@@ -312,7 +335,24 @@ class Campaign:
         program = self.work / src.name
         if delivery:
             bc = self.work / (key + ".bc")
-            execute(self.leader, BUILD / "bin/llvos-opt", "-O2", program, "-o", bc)
+            level = "-O2"
+            if key.startswith("linked-"):
+                # Keep the original single-file source for independent
+                # reference execution and replay of the linked image.
+                ir, marker, boot = src.read_text().partition("define llo")
+                check(marker and ir, src)
+                entry = self.work / (key + "-entry.llo")
+                library = self.work / (key + "-worker.ll")
+                for path, data in ((entry, marker + boot), (library, ir)):
+                    copy = self.out / path.name
+                    copy.write_text(data)
+                    run(["container", "cp", copy, f"{self.leader}:{path}"])
+                worker = library.with_suffix(".bc")
+                execute(self.leader, "/opt/llvm/bin/llvm-as", library, "-o", worker)
+                program = self.work / (key + "-linked.bc")
+                execute(self.leader, BUILD / "bin/llvos-link", entry, worker, "-o", program)
+                level = "-O3"
+            execute(self.leader, BUILD / "bin/llvos-opt", level, program, "-o", bc)
             identity["bitcode"] = digest(self.guests[0], bc)
             if delivery != "deployed":
                 runner = self.work / "llvos-run"
@@ -338,16 +378,19 @@ class Campaign:
         return binary
 
     def job(self, key, name, slots, probe, veto=None, fault=None, plain=False, policy=None,
-            delivery=None, length=None):
+            delivery=None, length=None, binding=None, cache=None):
         settings = POLICIES[policy] if policy else {}
         label = "-".join(filter(None, (key, "+".join(map(str, slots)), veto, fault,
                                       "plain" if plain else None, policy, delivery,
-                                      f"N{length}" if length is not None else None)))
+                                      f"N{length}" if length is not None else None,
+                                      "_".join(map(str, binding)) if binding else None, cache)))
         if self.replaying:
             stored = self.report["jobs"][self.checked]
             check(stored.get("policy", {}) == settings, f"wrong launch policy in {label}")
             check(stored.get("delivery") == delivery, f"wrong delivery in {label}")
             check(stored.get("length") == length, f"wrong boot argument in {label}")
+            check(stored.get("binding") == binding and stored.get("cache") == cache,
+                  f"wrong parameters or cache state in {label}")
             check((stored["label"], stored["name"], stored["binary"], tuple(stored["slots"]),
                    stored["probe"], stored["veto"], stored["fault"], stored["plain"]) ==
                   (label, name, key, slots, probe, veto, fault, plain), label)
@@ -357,7 +400,7 @@ class Campaign:
             self.checked += 1
             return
         exe = self.prepare(name, key, probe, delivery)
-        arguments = [] if length is None else [f"--llvos-arg=N={length}"]
+        arguments = boot_arguments(length, binding)
         if key in JIT_KEYS:
             suffix = {"source": ".llo", "bitcode": ".bc", "missing": ".missing",
                       "corrupt": ".corrupt.bc"}[delivery]
@@ -381,6 +424,9 @@ class Campaign:
             execute(guest.name, "mkdir", "-m", "700", target)
         env = {} if plain else {f"LLVOS_{key}_TRACE": target for key in TRACES}
         env.update(settings)
+        if cache:
+            # Same pathname, different root filesystems on the two nodes.
+            env.update(LLVOS_JIT_CACHE=self.work / (key + "-cache"), LLVOS_TIMING="1")
         if veto == "budget":
             env["LLVOS_ARENA_LIMIT_BYTES"] = 64
         if probe == "lifetime":
@@ -404,6 +450,10 @@ class Campaign:
             job["delivery"] = delivery
         if length is not None:
             job["length"] = length
+        if binding is not None:
+            job["binding"] = binding
+        if cache:
+            job["cache"] = cache
         self.report["jobs"].append(job)
         self.save()
         check(codes == [2 if veto else 0] + [0] * len(slots), job)
@@ -437,6 +487,14 @@ class Campaign:
         check(set(digests) == {g.name for g in self.guests} and len(set(digests.values())) == 1,
               "inconsistent binary hashes")
         check(hashlib.sha256(src.read_bytes()).hexdigest() == identity["source"], src)
+        if job["binary"].startswith("linked-"):
+            base = job["binary"]
+            ir = (self.out / (base + "-worker.ll")).read_bytes()
+            boot = (self.out / (base + "-entry.llo")).read_bytes()
+            check(ir + boot == src.read_bytes(), "linked inputs differ from the reference")
+        if "cache" in job:
+            check_cache(err, n, job["cache"])
+            err = ""
         check(job["codes"] == [2 if veto else 0] + [0] * len(slots), job)
         if job["binary"] in JIT_KEYS:
             runner = identity["runner"]
@@ -457,7 +515,7 @@ class Campaign:
             job["verification"] = "PMPI lifetime calls unchanged with all LLVOS recorders off"
             print(f"{label}  {job['verification']}", flush=True)
             return
-        args = [f"--llvos-arg=N={job['length']}"] if "length" in job else []
+        args = boot_arguments(job.get("length"), job.get("binding"))
         multi = [COMPILER, "--check-multihost-traces", src, n, capture, *args]
         env = dict(BASE_ENV, **job.get("policy", {}))
         if veto:
@@ -502,6 +560,13 @@ class Campaign:
                 check_decisions(name, capture, out)
             if name == "feedback":
                 check(rows(out) == {(0, 0): [(9, 212)]}, out)
+            expected = {
+                "gradient-descent": ["f0x3fffffc000000000"],
+                "matmul": ["f0x4064600000000000"],
+                "tensor-contract": ["f0x4065800000000000", "f0x4068c00000000000"],
+            }
+            if name in expected:
+                check([x for stream in rows(out).values() for _, x in stream] == expected[name], out)
             if name == "jacobi-f64":
                 check(rows(out) == {(0, 0): [(6, "f0x4021000000000000")]}, out)
             if name == "llvm-worker":
@@ -512,6 +577,14 @@ class Campaign:
                 check(rows(out) == {(0, 0): values[:job["length"] // 256]}, out)
                 header = json.loads(lines(capture, 0, "llvproto")[2])
                 check(header["binding"]["value"] == job["length"], label)
+            if name == "parameters":
+                size, m, seed, enabled = job["binding"]
+                check([value for _, value in rows(out)[0, 0]] == [size*seed*enabled, m*(m-1)//2], out)
+                for r in range(n):
+                    header = json.loads(lines(capture, r, "llvproto")[2])
+                    check(header["version"] == 11 and header["binding"]["values"] == job["binding"], label)
+            if name == "device-split":
+                check([value for _, value in rows(out)[0, 0]] == [768, 1292], out)
             if name == "placed":
                 expected = {(rank, pid): [(9, rank)] for pid, rank in enumerate([2, 2, 0, 2, 2])}
                 expected[2, 0].insert(0, (5, 10))
@@ -556,7 +629,7 @@ class Campaign:
             check(c["flow-sync"] == syncs, c)
         if name == "llvm-worker":
             check(c["messages"] == 1, c)
-        if name == "profile":
+        if name in ("profile", "parameters", "device-split"):
             check(c["get"] + c["messages"] > 0, c)
         if name == "feedback":
             check(c["root"] == 2 and c["reduce"] == 4, c)
@@ -578,6 +651,12 @@ class Campaign:
             check(not c["reduce"], c)
         if name == "chunked":
             check(c["put"] == 2 and c["messages"] == 2, c)
+        if name == "gradient-descent":
+            check(c["partials"] and c["updates"], c)
+        if name in ("matmul", "tensor-contract"):
+            check(c["slice-input"], c)
+            if name == "tensor-contract":
+                check(c["slice-output"], c)
         if name in ("grid", "grid-periodic"):
             # PID mod 2 separates every adjacent pair. At 2+1 only the
             # two open horizontal edges incident to column two cross hosts.
@@ -655,6 +734,18 @@ class Campaign:
             for key, delivery in [("profile-lli", "bitcode"), ("profile-deployed", "deployed")]:
                 for length in (256, 512):
                     jobs.append((key, "profile", (2, 1), None, dict(delivery=delivery, length=length)))
+        if suite >= 7:
+            for suffix, delivery in (("lli", "bitcode"), ("deployed", "deployed")):
+                jobs.append(("linked-" + suffix, "llvm-worker", (2, 1), None, dict(delivery=delivery)))
+                for binding, state in (([5, 3, 7, 1], "miss"), ([5, 3, 7, 1], "hit"), ([1, 8, 23, 0], "miss")):
+                    jobs.append(("parameters-" + suffix, "parameters", (2, 1), None,
+                                 dict(delivery=delivery, binding=binding, cache=state)))
+            for length in (513, 515):
+                jobs.append(("device-split-lli", "device-split", (1, 1), None,
+                             dict(delivery="bitcode", length=length)))
+        if suite >= 8:
+            for name in ("gradient-descent", "matmul", "tensor-contract"):
+                add(name, (2, 1))
         return jobs
 
     def run(self):

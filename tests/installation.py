@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 from native import ROOT, check, rows, run
+import sdk_clients
 
 
 def main(cmake, build, llvm, mpi):
@@ -24,6 +25,11 @@ def main(cmake, build, llvm, mpi):
 
         def invoke(*args, **options):
             return run(args, cwd=cwd, env=options.pop("env", clean), **options)
+
+        def check_license():
+            for name in ("LICENSE", "NOTICE"):
+                installed = prefix / "share/licenses/llvos" / name
+                check(installed.read_bytes() == (ROOT / name).read_bytes(), installed)
 
         def doctor(profile=None, *, failure=None, env=clean):
             args = ["--profile", profile] if profile else []
@@ -43,6 +49,7 @@ def main(cmake, build, llvm, mpi):
         cmd = [cmake, "--install", build, "--prefix"]
         invoke(*cmd, staged)
         staged.rename(prefix)
+        check_license()
         for standard, public in [("llvm-as", "llvos-as"), ("llvm-dis", "llvos-dis"),
                                  ("opt", "llvos-opt"), ("lli", "llvos-lli")]:
             check(not os.path.lexists(tools / standard), standard)
@@ -58,10 +65,11 @@ def main(cmake, build, llvm, mpi):
         text, _ = invoke("llvos", "doctor", "--help")
         check("--profile" in text and "application" in text, text)
         invoke("llvos", "doctor", "--profile", "unknown", success=False, expected_exit=1)
-        check(report["adapter"]["detail"] == "ABI 10" and report["LLVM library"]["detail"] == "23.1.7"
+        check(report["adapter"]["detail"] == "ABI 12" and report["LLVM library"]["detail"] == "23.1.7"
               and report["MPI library"]["detail"].startswith("MPI 5.0"), report)
         check(all(Path(report[name]["path"]).is_relative_to(prefix)
-                  for name in ("llvos", "llvos-lli", "llvos-as", "llvos-tool", "libllvos_runtime.a")), report)
+                  for name in ("llvos", "llvos-lli", "llvos-as", "llvos-link", "llvos-tool", "libllvos_runtime.a")), report)
+        sdk_clients.exercise(cmake, cwd, prefix, llvm, mpi, clean, invoke)
         text, err = invoke("llvos", "doctor", "--profile", "runtime")
         check(not err and "runtime  ok" in text and "5.0" in text, text)
         doctor("source")
@@ -86,6 +94,11 @@ def main(cmake, build, llvm, mpi):
         doctor("source", env=source_env, failure="llvm-dis")
 
         src = prefix / "share/llvos/examples/profile.llo"
+        ir, marker, entry = src.read_text().partition("define llo")
+        (cwd / "entry.llo").write_text(marker + entry)
+        (cwd / "worker.ll").write_text(ir)
+        invoke("llvos-link", "entry.llo", "worker.ll", "-o", "linked.bc")
+        invoke("llvos", "--check", "linked.bc", "--llvos-arg=N=256")
         flag = "--llvos-arg=N=512"
         bc, fast, exe = (cwd / file for file in ("input.bc", "fast.bc", "app"))
         invoke("llvos-as", src, "-o", bc)
@@ -145,6 +158,7 @@ def main(cmake, build, llvm, mpi):
         print("Relocated SDK, LLVM aliases, rank dumps, independent application and diagnostics passed", flush=True)
 
         invoke(*cmd, prefix, "--component", "Runtime")
+        check_license()
         check(not (tools / "llvos-as").exists() and not (lib / "llvos.link").exists(), prefix)
         missing = dict(clean, LLVM_CONFIG=str(cwd / "no-llvm"))
         doctor("runtime", env=missing)

@@ -53,6 +53,8 @@ def retired (t : Trace) : List (Nat × Nat) :=
 def windowCall (e : RankTrace.Event) : Option RankTrace.Event :=
   match e.kind, e.args.toList with
   | "open", [region, _, _, mode, group, _, _] => some { e with args := #[region, mode, group] }
+  | "slice-open", [region, mode, group, _, _] =>
+    some { e with kind := "open", args := #[region, mode, group] }
   | "create", [_, bytes, unit] => some { e with args := #[bytes, unit] }
   | "barrier", _ => some { e with args := #[] }
   | "fence-open", _ | "fence-close", _ | "free", _ | "ack", _ => some e
@@ -71,6 +73,12 @@ def windowLease (e : RankTrace.Event) : Option RankTrace.Event :=
     if e.handle == region then none else some { e with kind := "barrier", args := #[] }
   | _, _ => none
 
+def windowCloses (t : Trace) : List RankTrace.Event :=
+  t.toList.filterMap fun e => match e.kind with
+    | "close" => some e
+    | "slice-wait" => some { e with kind := "close" }
+    | _ => none
+
 /-- Exchange consumption can reorder progress. Butterfly completions must
     agree in order within the exact stage, including the count of cleared
     slots. Logical close precedes its MPI actions in the Window stream and
@@ -79,7 +87,7 @@ structure ResourceLinks (protocol windows life : Trace) : Prop where
   posts : protocol.toList.filterMap processCall = life.toList.filterMap processLease
   completions : (consumed protocol).Perm (retired life)
   controls : windows.toList.filterMap windowCall = life.toList.filterMap windowLease
-  closes : windows.toList.filter (·.kind == "close") =
+  closes : windowCloses windows =
     (life.toList.filter (·.kind == "closed-window")).map (fun e => {e with kind := "close"})
 
 def checkResources (protocol windows life : Trace) :
@@ -87,7 +95,7 @@ def checkResources (protocol windows life : Trace) :
   if posts : protocol.toList.filterMap processCall = life.toList.filterMap processLease then
     if done : (consumed protocol).Perm (retired life) then
       if controls : windows.toList.filterMap windowCall = life.toList.filterMap windowLease then
-        if closes : windows.toList.filter (·.kind == "close") =
+        if closes : windowCloses windows =
             (life.toList.filter (·.kind == "closed-window")).map (fun e => {e with kind := "close"}) then
           return ⟨⟨posts, done, controls, closes⟩⟩
         else throw "Window closes disagree with lifetime trace"

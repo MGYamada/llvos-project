@@ -36,6 +36,13 @@ private def describeMove (x : Transfer n) : Json :=
     ("offset", toJson x.offset), ("count", toJson x.count),
     ("route", toJson (routeName x.route))]
 
+def Schedule.describeRank {ops} (schedule : Schedule d ops) (r : Fin n) : List (String × Json) :=
+  let localPlan := schedule.project r
+  let batches := schedule.batches.mergeSort (·.opened ≤ ·.opened)
+  [("windows", toJson (batches.map (describe r))),
+   ("controls", toJson localPlan.controls),
+   ("transfers", toJson (localPlan.transfers.map describeMove))]
+
 /-- Expand only for offline inspection. As with --emit-llvm, an omitted
     domain map models a single shared-memory domain. -/
 def inspect (p : CheckedProgram) (n rank : Nat) (domains : Array Nat := #[]) :
@@ -44,13 +51,9 @@ def inspect (p : CheckedProgram) (n rank : Nat) (domains : Array Nat := #[]) :
   if h : rank < n then
     let r : Fin n := ⟨rank, h⟩
     let (_, schedule) ← Storage.commands p plan.transport domains
-    let localPlan := schedule.project r
-    let batches := schedule.batches.mergeSort (·.opened ≤ ·.opened)
-    return (Json.mkObj [
-      ("size", toJson n), ("rank", toJson rank), ("nodes", toJson (p.program.layout.size n)),
-      ("windows", toJson (batches.map (describe r))),
-      ("controls", toJson localPlan.controls),
-      ("transfers", toJson (localPlan.transfers.map describeMove))]).pretty 100
+    return (Json.mkObj ([
+      ("size", toJson n), ("rank", toJson rank), ("nodes", toJson (p.program.layout.size n))] ++
+        schedule.describeRank r)).pretty 100
   else throw s!"rank {rank} outside MPI world of size {n}"
 
 end LLVOS.Window

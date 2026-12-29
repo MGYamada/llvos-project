@@ -665,6 +665,7 @@ static Word control(Runtime *rt, Word op, Word id, Word value, const Word *data,
         }
         case 8: case 9: case 10: case 11:
             return f.scratch(rt->world, rt->pc, op, id, count, value);
+        case 13: return f.rejected;
         default: throw std::runtime_error("invalid control operation");
         }
         return 0;

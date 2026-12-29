@@ -102,7 +102,7 @@ private def advance (c : Code) (s : Cursor) (step : Nat) (sites : Array Nat)
       break
     if let .apply op arg := action then
       let x := arg.read s.regs
-      let some site := fresh op | throw "missing dynamic worker site"
+      let some site := argumentSite? op | throw "missing dynamic argument site"
       let some resolved := setArgument op x | throw "invalid dynamic argument"
       s := { (s.record "flow-argument" step site #[x.toNat]) with status := .data resolved }
       break

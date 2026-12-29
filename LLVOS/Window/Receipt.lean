@@ -34,14 +34,17 @@ def receipts (actual : Fin n → Trace) (r : Fin n) : List Receipt :=
         pure (r, offset, len, x)
       else do
         guard (e.kind == "recv")
-        let [peer, 2, 1, owner, offset, len] := e.args.toList | none
+        let [peer, 2, count, owner, offset, len] := e.args.toList | none
         guard (owner == r.val)
         let .isTrue h := Nat.decLt peer n | none
         let src : Fin n := ⟨peer, h⟩
         let data ← events[i+1]?
         guard (data.kind == "data" && data.step == e.step && data.handle == e.handle)
-        let [x] := data.args.toList | none
-        pure (src, offset, len, x)
+        guard (data.args.size == count)
+        -- For FP the modular sum is only a delivery checksum. The ordered
+        -- stream comparison checks every leaf, and Accounted checks the tree.
+        let checksum := data.args.foldl (fun acc x => acc + x.toUInt64) (0 : UInt64)
+        pure (src, offset, len, checksum.toNat)
     let opened ← events.find? (fun x => x.kind == "open" && x.handle == e.handle)
     let region ← opened.args[0]?
     let keys := keysFor ((actual fromRank).toList.filterMap issue?) e.handle
@@ -133,12 +136,12 @@ theorem Verified.owner_receipts {domains} (h : Verified s inputs domains actual)
 /-- The actual values applied to this address add up to the actual values
     received for it, including the owner's local partials. -/
 theorem Verified.owner_sum {domains} (h : Verified s inputs domains actual)
-    (r : Fin n) (region through offset : Nat) :
+    (r : Fin n) (region through offset : Nat) (integer : IntegerRegion s region) :
     CoTangent.pullbackCopy ((decode actual).deltasAt region through (r.val, offset)) =
       CoTangent.pullbackCopy (((receipts actual r).filter
         (Receipt.includes region through offset)).map Receipt.amount) := by
-  rw [h.coverage.delta_keys, sumKeys_perm _ (h.owner_receipts r region through offset)]
+  rw [h.coverage.delta_keys _ _ _ integer, sumKeys_perm _ (h.owner_receipts r region through offset)]
   exact (sumSelected _ _ _ Receipt.keys (valueOf inputs)
-    (fun _ hp => h.delivery.amount r hp)).symm
+    (fun _ hp _ => h.delivery.amount r hp)).symm
 
 end LLVOS.Window.Native

@@ -26,6 +26,8 @@ structure Transfer (n : Nat) where
   offset : Nat
   count : Nat
   backend : Backend
+  /-- One modular partial or the source's unrounded floating leaves. -/
+  contributionWords : Nat
   deriving DecidableEq, Repr
 
 namespace Transfer
@@ -84,7 +86,9 @@ end Transfer
 def Batch.move (b : Batch d) (step : Nat) (row : Row S) (r : Fin n) : Transfer n :=
   ⟨step, b.id, b.window.view.region, b.window.right, b.window.user, b.sites,
     d.index row.shard.owner, d.placement.node row.shard.owner, r,
-    row.shard.bytes.start / 8, row.shard.bytes.length / 8, row.backend⟩
+    row.shard.bytes.start / 8, row.shard.bytes.length / 8, row.backend,
+    if b.window.view.ty.isFloat && b.window.right.group?.isSome then
+      b.sites.length * (b.window.user.localPids d r).length else 1⟩
 
 def Batch.atStep (b : Batch d) (step : Nat) : List (Transfer n) :=
   b.plan.rows.flatMap fun row => b.plan.ranks.map (b.move step row)

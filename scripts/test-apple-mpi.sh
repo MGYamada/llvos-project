@@ -28,7 +28,7 @@ then
     container image pull "$image"
 fi
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$setup/project.tar.gz" \
-    CMakeLists.txt lean-toolchain lakefile.toml lake-manifest.json FinSystem FinSystem.lean \
+    CMakeLists.txt LICENSE NOTICE lean-toolchain lakefile.toml lake-manifest.json FinSystem FinSystem.lean \
     CoTangent CoTangent.lean LLVOS LLVOS.lean Main.lean Tests.lean scripts native tests examples concept
 
 a="llvos-a-$$"
@@ -113,7 +113,7 @@ apt-get update
 apt-get install -y --no-install-recommends libxml2 zlib1g libstdc++6 libc++abi1-19
 mkdir -p /opt/llvos/build/deps/mpi
 tar -xzf /tmp/mpi.tar.gz -C /opt/llvos/build/deps/mpi
-for compiler in lean leanc lake llvos llvos-as llvos-dis llvos-opt llvos-lli mpicc llvm-as llvm-dis opt lli; do
+for compiler in lean leanc lake llvos llvos-as llvos-dis llvos-opt llvos-link llvos-lsp llvos-lli mpicc llvm-as llvm-dis opt lli; do
     if command -v "$compiler"; then exit 1; fi
 done
 GUEST

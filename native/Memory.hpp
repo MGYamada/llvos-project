@@ -17,6 +17,15 @@ class Memory {
         int rank;
         Word offset, length, route;
     };
+    struct Contributions {
+        // Per-rank packing order, with each position measured in the
+        // logical PID order of ONE window.add instruction.
+        std::map<int, std::vector<size_t>> positions;
+        std::vector<Word> local;
+        Word type = 0;
+        size_t width = 0;
+        size_t issues = 0;
+    };
     struct Window {
         Word id = 0;
         Word region = 0;
@@ -31,7 +40,17 @@ class Memory {
         std::map<int, Word> exposed;
         MPI_Win rma = MPI_WIN_NULL;
         Word delta = 0;
+        std::optional<Contributions> ordered;
         bool mapped = false;
+    };
+    struct SliceArgument {
+        Word id, right, group, type, length;
+        Arena *arena;
+        std::vector<Fragment> parts;
+        // During dispatch reads are dense on computing ranks only. At
+        // wait each rank holds only the words for its own output shards.
+        std::vector<Word> words;
+        bool returned = false;
     };
     struct Task {
         std::future<Word> done;
@@ -46,6 +65,7 @@ class Memory {
     Word step = 0;
     std::map<Word, Arena> arenas;
     std::map<Word, Window> windows;
+    std::map<Word, SliceArgument> slices;
     std::map<Word, Task> tasks;
     std::map<Word, const Arena *> stencilReads;
 
@@ -54,7 +74,10 @@ class Memory {
     void stencil(Word id, const Word *data, EdgeWorker worker, RangeWorker range,
                  Word cost, Word reads, bool halo, Word uniform);
     void await(Word id);
-    void borrow(Word id, const Word *data);
+    void lend(Word id, const Word *data);
+    void dispatch(Word first, Word arity, Word uniform, RangeWorker kernel);
+    void reclaim(Word id, bool commit);
+    void borrow(Word id, const Word *data, Word length);
     Word transfer(Window &window, Word value, Word type = 0);
     void accumulate(Window &w);
     void close(Word id, bool commit);
@@ -69,9 +92,10 @@ public:
     void discard();
     static void clipRead(std::vector<Word> &words, const Control::ReadRange &range);
     void execute(Word index, const Word *data, Word length, EdgeWorker worker, RangeWorker range);
-    bool empty() const { return arenas.empty() && windows.empty() && tasks.empty() && stencilReads.empty(); }
+    bool empty() const { return arenas.empty() && windows.empty() && slices.empty() &&
+                               tasks.empty() && stencilReads.empty(); }
     size_t taskCount() const { return tasks.size(); }
-    size_t windowCount() const { return windows.size(); }
+    size_t windowCount() const { return windows.size() + slices.size(); }
     size_t arenaCount() const { return arenas.size(); }
 };
 

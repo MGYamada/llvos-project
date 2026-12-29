@@ -3,6 +3,7 @@ module
 public import LLVOS.Storage
 public import LLVOS.Protocol
 public import LLVOS.SSA.Emit
+public import LLVOS.Kernel.Emit
 
 public section
 
@@ -27,13 +28,6 @@ private def operand (ty : ScalarType) : Operand → String
 /-- Straight-line workers cannot observe the payload of intermediate NaNs.
     Normalize only arithmetic that supplies the returned register. The
     neighbor sum is a separate boundary since the worker can copy it. -/
-private def fpResult (i : Nat) (ty : ScalarType) (rhs : String) (normalize := true) : String :=
-  if !normalize then s!"  %v{i} = {rhs}\n" else
-  let t := scalar ty
-  let nan := if ty == .f32 then "f0x7fc00000" else "f0x7ff8000000000000"
-  s!"  %raw{i} = {rhs}\n  %nan{i} = fcmp uno {t} %raw{i}, %raw{i}\n" ++
-  s!"  %v{i} = select i1 %nan{i}, {t} {nan}, {t} %raw{i}\n"
-
 private def instruction (i : Nat) (returned : Bool) : Calculation → String
   | .binary op a b =>
     let rhs := s!"{op.mnemonic} i64 {operand .i64 a}, {operand .i64 b}"
@@ -44,19 +38,19 @@ private def instruction (i : Nat) (returned : Bool) : Calculation → String
   | .olt ty a b =>
     s!"  %cmp{i} = fcmp olt {scalar ty} {operand ty a}, {operand ty b}\n  %v{i} = zext i1 %cmp{i} to i64\n"
   | .sqrt ty a =>
-    fpResult i ty s!"call {ty.llvm} @llvm.sqrt.{ty}({ty.llvm} {operand ty a})" returned
+    SSA.fpResult i ty s!"call {ty.llvm} @llvm.sqrt.{ty}({ty.llvm} {operand ty a})" returned
   | .fp op ty a b =>
-    fpResult i ty s!"{op.mnemonic} {scalar ty} {operand ty a}, {operand ty b}" returned
+    SSA.fpResult i ty s!"{op.mnemonic} {scalar ty} {operand ty a}, {operand ty b}" returned
   | .cast src dst a =>
     if src == .i64 then
       s!"  %v{i} = uitofp i64 {operand src a} to {scalar dst}\n"
     else
       let op := if src == .f32 then "fpext" else "fptrunc"
-      fpResult i dst s!"{op} {scalar src} {operand src a} to {scalar dst}" returned
+      SSA.fpResult i dst s!"{op} {scalar src} {operand src a} to {scalar dst}" returned
 
 /-- Each argument and the result occupy one word. Arithmetic runs at its
     declared precision. No fast-math, reassociation or contraction flags. -/
-private def kernel (id : Nat) (w : Worker) : String := Id.run do
+def kernel (id : Nat) (w : Worker) : String := Id.run do
   if let some graph := w.graph? then return SSA.kernel id graph w.input w.output
   let params := w.params
   let signature := String.intercalate ", " (params.toList.zipIdx.map fun (t, i) => SSA.parameter i t)
@@ -98,7 +92,7 @@ private def neighborSum (ty : ScalarType) : String :=
   let cast := fun x => if ty == .f32 then
       s!"  %{x}32 = trunc i64 %{x} to i32\n  %{x}fp = bitcast i32 %{x}32 to float\n"
     else s!"  %{x}fp = bitcast i64 %{x} to double\n"
-  cast "left" ++ cast "right" ++ fpResult 0 ty s!"fadd {ty.llvm} %leftfp, %rightfp" ++
+  cast "left" ++ cast "right" ++ SSA.fpResult 0 ty s!"fadd {ty.llvm} %leftfp, %rightfp" ++
     (if ty == .f32 then "  %bits = bitcast float %v0 to i32\n  %sum = zext i32 %bits to i64\n"
      else "  %sum = bitcast double %v0 to i64\n")
 
@@ -177,12 +171,19 @@ structure Parts where
 
 def chunkSize := 512
 
+def hasDispatch (p : Program) := p.ops.any (· matches .memory (.dispatch ..))
+
+def usesSqrt (p : Program) (ty : ScalarType) :=
+  p.workers.any (·.usesSqrt ty) || p.ops.any fun op =>
+    if let .memory (.dispatch _ k _) := op then k.graph.usesSqrt ty else false
+
 /-- Use the same projected endpoints, descriptors, worker kernels and
     callback ABI for linear and control-flow code generation. -/
 def parts (p : Program) {n : Nat} (r : Fin n)
     (projection : Protocol.Projection) (commands : Array Storage.Command) : Parts := Id.run do
   let m := p.layout.size n
-  let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n"
+  let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n" ++
+    "!llvos.rank = !{!0}\n!0 = !{!\"" ++ toString adapterVersion ++ "\", !\"23.1.7\"}\n"
   let size := projection.steps.length
   let mut calls := #[]
   let mut ranges : List Nat := []
@@ -265,6 +266,9 @@ def parts (p : Program) {n : Nat} (r : Fin n)
         if ty.isFloat then args := args ++ [ty.code]
       let mut fn := "null"
       let mut rangeFn := "null"
+      if let .dispatch first k _ := action then
+        globals := globals ++ k.emit first
+        rangeFn := s!"@slice{first}"
       if let some k := cmd.worker then
         if !used.contains k then used := k :: used
         if let some w := p.workers[k]? then
@@ -284,13 +288,18 @@ def parts (p : Program) {n : Nat} (r : Fin n)
       globals := globals ++ s!"@mem{command} = private constant [{args.length} x i64] [{data}]\n"
       body := body ++ s!"  call void %memory(ptr %ctx, i64 {step}, ptr @mem{command}, " ++
         s!"i64 {args.length}, ptr {fn}, ptr {rangeFn})\n"
+      if action matches .dispatch .. then
+        body := body ++ s!"  %sliceResult{command} = call i64 %control(ptr %ctx, i64 13, i64 0, i64 0, ptr null, i64 0)\n" ++
+          s!"  %sliceOk{command} = icmp eq i64 %sliceResult{command}, 0\n" ++
+          s!"  br i1 %sliceOk{command}, label %sliceNext{command}, label %sliceFailed{command}\n" ++
+          s!"sliceFailed{command}:\n  ret void\nsliceNext{command}:\n"
       command := command + 1
     calls := calls.push body
   if needPids then
     let pids := String.intercalate ", " (projection.pids.map fun pid => s!"i64 {pid}")
     globals := globals ++ s!"@pids = private constant [{localCount} x i64] [{pids}]\n"
   for ty in [ScalarType.f32, .f64] do
-    if p.workers.any (·.usesSqrt ty) then
+    if usesSqrt p ty then
       globals := globals ++ s!"declare {ty.llvm} @llvm.sqrt.{ty}({ty.llvm})\n"
   for w in p.workers, i in [:p.workers.size] do
     if used.contains i then globals := globals ++ kernel i w
@@ -304,7 +313,8 @@ private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
   let result := parts checked.program r projection commands
   let entry := "define void @llvos_entry" ++ params ++ " {\n"
   let finish := "  ret void\n}\n"
-  let chunk := chunkSize
+  -- A failed kernel guard must return directly to the adapter.
+  let chunk := if hasDispatch checked.program then max 1 result.calls.size else chunkSize
   let mut calls := entry
   let mut body := if result.calls.size > chunk then "" else entry
   for line in result.calls, step in [:result.calls.size] do

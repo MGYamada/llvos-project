@@ -103,10 +103,14 @@ private def lower (p : Checked) {n : Nat} (r : Fin n) (q : Projection) : String 
   let c := p.code
   let parts := LLVM.parts p.program r q.rank q.commands
   let mut globals := parts.globals
+  for ty in [ScalarType.f32, .f64] do
+    if !LLVM.usesSqrt p.program ty && c.scalar.usesSqrt ty then
+      globals := globals ++ s!"declare {ty.llvm} @llvm.sqrt.{ty}({ty.llvm})\n"
   for d in c.choices, i in [:c.choices.size] do
     globals := globals ++ table s!"choice{i}" (d.members n)
   let mut body := "define void @llvos_entry" ++ LLVM.params ++ " {\n"
   let mut call := 0
+  let outline := parts.calls.size > LLVM.chunkSize && !LLVM.hasDispatch p.program
   for i in p.analysis.cfg.order do
     let b := c.blocks[i]!
     let scalar := c.scalar[i]!
@@ -124,7 +128,7 @@ private def lower (p : Checked) {n : Nat} (r : Fin n) (q : Projection) : String 
     let mut pos := 0
     while pos < b.actions.size do
       let a := b.actions[pos]!
-      if parts.calls.size > LLVM.chunkSize && (a matches .resource ..) then
+      if outline && (a matches .resource ..) then
         -- Outline only straight runs. All phi inputs, branches and
         -- observations stay in the original SSA function. A helper can
         -- therefore be entered on every iteration without a spill frame.
@@ -158,7 +162,9 @@ private def lower (p : Checked) {n : Nat} (r : Fin n) (q : Projection) : String 
           s!"  %ok{id} = icmp eq i64 %status{id}, 0\n" ++
           s!"  br i1 %ok{id}, label %read{id}, label %stop{id}\nstop{id}:\n  ret void\nread{id}:\n"
       if let .apply op arg := a then
-        body := body ++ callback 7 (fresh op).get! arg.llvm
+        let ty := (argumentType? c.workers p.analysis.types op).get!
+        let (ir, bits) := SSA.pack s!"input{call}" ty arg
+        body := body ++ ir ++ callback 7 (argumentSite? op).get! bits
       if a.op?.isSome then
         body := body ++ parts.calls[call]!
         call := call + 1
@@ -169,9 +175,12 @@ private def lower (p : Checked) {n : Nat} (r : Fin n) (q : Projection) : String 
       let (reg, e) := scalar.body[k]!
       k := k + 1
       match a with
-      | .calc => body := body ++ s!"  %v{reg} = {e.llvm}\n"
+      | .calc =>
+        body := body ++ e.emit reg
       | .read site pid =>
-        body := body ++ callback 3 site (toString (pid.getD (2^64-1))) (dst := s!"v{reg}")
+        let ty := q.rank.ty site
+        let dst := if ty.isFloat then s!"arg{reg}" else s!"v{reg}"
+        body := body ++ callback 3 site (toString (pid.getD (2^64-1))) (dst := dst) ++ SSA.unpack reg ty
       | .decide d _ | .receive d =>
         let mut value := "0"
         if let .decide _ x := a then

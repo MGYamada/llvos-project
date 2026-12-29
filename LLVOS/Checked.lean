@@ -183,25 +183,40 @@ end Env
   unless env.compatible ⟨v, right⟩ do
     throw s!"conflicting loan on allocation {v.region}"
 
-@[expose] def window (env : Env) (id : Nat) : Except String Window := do
+@[expose] def window (env : Env) (id : Nat) (kernel := false) : Except String Window := do
   let some (.window w) := env.slots[id]? | throw s!"expected open window at site {id}"
+  unless (w.route == .kernel) == kernel do throw "wrong kind of window or kernel loan"
   return w
 
-@[expose] def activeEpoch (env : Env) (region : Nat) (closing : Option Nat := none) : Option Nat :=
+@[expose] def activeEpoch (env : Env) (region : Nat) (closing : Option Nat := none)
+    (kernel := false) : Option Nat :=
   -- All open additive handles on this allocation share the same epoch.
   env.active.findSome? fun (i : Nat) => match env.slots[i]? with
-    | some (.window w) => if w.view.region == region && closing != some i then w.right.group? else none
+    | some (.window w) => if w.view.region == region && closing != some i &&
+        (w.route == .kernel) == kernel then w.right.group? else none
     | _ => none
 
-@[expose] def close (env : Env) (id : Nat) (commit : Bool) : Except String Env := do
-  let w ← window env id
+@[expose] def close (env : Env) (id : Nat) (commit : Bool) (kernel := false) : Except String Env := do
+  let w ← window env id kernel
   let some group := w.right.group? | do
     unless commit do throw "ordinary window must close immediately"
     return env.set! id .consumed
-  let last := (activeEpoch env w.view.region (some id)).isNone
+  let last := (activeEpoch env w.view.region (some id) kernel).isNone
   unless commit == last do throw "incorrect accumulation commit boundary"
   if !last then return env.set! id (.returned w)
   return (env.set! id .consumed).settle group
+
+/-- Check actual live ranges, not just the signature saved in a dispatch. -/
+@[expose] def kernelReady (env : Env) (first : Nat) (k : SliceKernel) : Bool := Id.run do
+  let mut length := none
+  for p in k.params, i in [:k.params.size] do
+    let some (.window w) := env.slots[first+i]? | return false
+    if w.route != .kernel || w.param != p then return false
+    if p.mode != .read then
+      if let some n := length then
+        if n != w.view.count then return false
+      length := some w.view.count
+  return length.isSome
 
 @[expose] def memory (p : Program) (env : Env) (op : MemoryOp) : Except String Env := do
   match op with
@@ -260,6 +275,17 @@ end Env
     argument env users value
     return env
   | .close id commit => close env id commit
+  | .lend id w =>
+    unless w.route == .kernel && w.user == .all do throw "invalid kernel loan"
+    reserve env w.view w.right
+    if let .accumulate group := w.right then
+      unless group == (activeEpoch env w.view.region none true).getD id do
+        throw "invalid kernel accumulation group"
+    fresh env id (.window w)
+  | .dispatch first k _ =>
+    unless kernelReady env first k do throw "kernel signature, loan or output length mismatch"
+    return env
+  | .reclaim id commit => close env id commit true
   | .free id =>
     let some (.region total shared) := env.slots[id]? | throw s!"invalid allocation {id}"
     reserve env ⟨id, total, 0, total, shared, none⟩ .write
@@ -308,7 +334,25 @@ end Env
   | .release id => access env id .release
   | .memory op => memory p env op
 
+/-- No borrowed argument can be omitted, reused by another dispatch or
+    supplied from another branch. Recheck inside each control block. -/
+def kernelSequence (ops : Array Op) : Except String Unit := do
+  let mut count := 0
+  let mut start := 0
+  for op in ops do
+    match op with
+    | .memory (.lend id _) =>
+      if count == 0 then start := id
+      unless id == start + count do throw "kernel arguments must be consecutive"
+      count := count + 1
+    | .memory (.dispatch first k _) =>
+      unless count > 0 && first == start && count == k.params.size do throw "missing kernel arguments"
+      count := 0
+    | _ => unless count == 0 do throw "interrupted kernel argument list"
+  unless count == 0 do throw "kernel loans without dispatch"
+
 def checkSequence (p : Program) : Except String Unit := do
+  kernelSequence p.ops
   if let .ring (.fixed m) := p.layout then
     unless m > 0 && m ≤ 2147483647 do throw "invalid ring size"
   if let .grid rows cols .. := p.layout then
@@ -390,6 +434,8 @@ theorem validate_run {p : Program} (ok : validate p = .ok ()) :
 end Check
 
 @[expose] def Op.event? : Op → Option Event
+  | .memory (.lend ..) => some .start
+  | .memory (.reclaim ..) => some .complete
   | .spawn .. | .exchange .. | .memory (.launch ..) | .memory (.stencil ..) | .memory (.borrow ..) => some .start
   | .wait .. | .memory (.awaitTask ..) | .memory (.close ..) => some .complete
   | _ => none
@@ -440,6 +486,9 @@ def Program.needsV9 (p : Program) : Bool := Id.run do
   if p.workers.any Worker.needsV9 then return true
   let mut windowResult := false
   for op in p.ops do
+    if op matches .memory (.lend ..) then return true
+    if let .memory (.borrow _ w) := op then
+      if w.view.ty.isFloat && w.right.group?.isSome then return true
     if let .memory (.stencil _ _ _ s) := op then
       if !s.args.isEmpty then return true
     if windowResult && (op matches .broadcast ..) then return true

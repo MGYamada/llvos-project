@@ -24,10 +24,13 @@ def measure(args):
     source = ROOT / "examples/llvm-worker.llo"
     ranks = args.ranks
 
-    def call(argv, expected=0, timing=False):
+    def call(argv, expected=0, timing=False, cache=None):
+        settings = dict(env, LLVOS_TIMING="1") if timing else env
+        if cache is not None:
+            settings = dict(settings, LLVOS_JIT_CACHE=str(cache))
         start = time.perf_counter_ns()
         p = subprocess.run(list(map(str, argv)), capture_output=True, timeout=90,
-                           env=dict(env, LLVOS_TIMING="1") if timing else env)
+                           env=settings)
         elapsed = (time.perf_counter_ns() - start) / 1e6
         check(p.returncode == expected, (argv, p.returncode, p.stderr[:2048]))
         return elapsed, p.stdout.decode(), p.stderr.decode()
@@ -35,7 +38,8 @@ def measure(args):
     meta = dict(revision=args.revision, machine=platform.machine(), os=platform.platform(),
                 cpu=platform.processor() or platform.machine(),
                 cpu_count=os.cpu_count(), linking=args.linking, ranks=ranks, samples=args.samples,
-                input=str(source.relative_to(ROOT)), sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                input=str(source.relative_to(ROOT)), input_bytes=source.stat().st_size,
+                sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
                 llvm=call([stock / "llvm-config", "--version"])[1].strip(),
                 lean=call(["lean", "--version"])[1].strip(),
                 mpi=call([args.mpiexec, "--version"])[1].splitlines()[:3],
@@ -75,18 +79,27 @@ def measure(args):
         call([tools / "llvos", module, "-o", binary])
         reference = rows(call([tools / "llvos", "--run-ref", source, ranks])[1])
 
-        def launch(command, timed=True):
-            elapsed, out, err = call([args.mpiexec, "-n", ranks, *command], timing=timed)
+        meta["bc_bytes"] = module.stat().st_size
+
+        def launch(command, timed=True, cache=None):
+            elapsed, out, err = call([args.mpiexec, "-n", ranks, *command], timing=timed, cache=cache)
             check(rows(out) == reference, out)
-            phases = {}
+            phases, states = {}, {}
             if timed:
                 for line in err.splitlines():
-                    if line.startswith("LLVOS timing rank="):
+                    if line.startswith(("LLVOS timing rank=", "LLVOS phases rank=", "LLVOS cache rank=")):
                         fields = dict(re.findall(r"(\w+)=([\d.]+)", line))
                         rank = int(fields.pop("rank"))
-                        phases[rank] = {k: float(v) for k, v in fields.items()}
-                check(set(phases) == set(range(ranks)) and all(len(v) == 5 for v in phases.values()), err)
-            return dict(wall_ms=elapsed, ranks=phases)
+                        phases.setdefault(rank, {}).update({k: float(v) for k, v in fields.items()})
+                        if line.startswith("LLVOS cache "):
+                            states[rank] = re.search(r"status=(\w+)", line)[1]
+                required = {"read_ms", "broadcast_ms", "admission_ms", "jit_ms", "execute_ms",
+                            "mpi_init_ms", "bind_ms", "specialize_ms", "lookup_ms", "store_ms"}
+                check(set(states) == set(phases) == set(range(ranks)), err)
+                for rank, values in phases.items():
+                    operation = "load_ms" if states[rank] == "hit" else "compile_ms"
+                    check(set(values) == required | {operation}, err)
+            return dict(wall_ms=elapsed, ranks=phases, cache=states)
 
         sample("embedded_default", lambda: launch([baseline], not args.baseline))
         sample("source", lambda: launch([interpreter, source]))
@@ -94,6 +107,17 @@ def measure(args):
         sample("bc_o2", lambda: launch([interpreter, module]))
         sample("bc_o2_broadcast", lambda: launch([interpreter, "--llvos-broadcast", module]))
         sample("embedded_o2", lambda: launch([binary]))
+        sample("bc_o2_cached", lambda: launch([interpreter, module], cache=root / "objects"))
+        cached = record["series"]["bc_o2_cached"]
+        check(set(cached["first"]["cache"].values()) == {"miss"}, cached)
+        check(all(set(r["cache"].values()) == {"hit"} for r in cached["repetitions"]), cached)
+        for series in record["series"].values():
+            runs = series["repetitions"]
+            if runs[0].get("ranks"):
+                series["median_rank_ms"] = {
+                    key: statistics.median(max(r[key] for r in run["ranks"].values()) for run in runs)
+                    for key in runs[0]["ranks"][0]
+                }
     return record
 
 

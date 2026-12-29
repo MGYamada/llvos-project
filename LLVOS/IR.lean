@@ -2,6 +2,7 @@ module
 
 public import LLVOS.Memory
 public import LLVOS.SSA
+public import LLVOS.Kernel.IR
 public import LLVOS.Floating
 public import Lean.Data.Json.Parser
 public import Lean.Data.Json.Printer
@@ -16,6 +17,10 @@ public import Lean.Data.Json.FromToJson.Basic
 namespace LLVOS
 
 open Lean
+
+/-- The rank callback ABI is distinct from the persisted image version.
+    Match native/Program.hpp before executing any rank-local IR. -/
+def adapterVersion : Nat := 12
 
 inductive Count where
   | world | fixed (n : Nat)
@@ -266,6 +271,8 @@ abbrev Right := CoTangent.Borrow Nat
 
 inductive Route where
   | auto | messages | localOnly | rma | shared
+  /-- Private loan held by a slice kernel. Never a user window route. -/
+  | kernel
   deriving DecidableEq, Repr, FromJson, ToJson
 
 structure Window where
@@ -281,6 +288,14 @@ def Window.checkMode (w : Window) : Except String Unit := do
   if w.route == .shared && !w.view.shared then throw "shared mapping requires alloc.shared"
   if w.right.group?.isSome && (w.route == .rma || w.route == .shared) then
     throw "add requires owner-side reduction"
+  if w.route == .kernel then throw "kernel loan used as an ordinary window"
+
+def Window.param (w : Window) : SliceParam :=
+  let mode := match w.right with
+    | .read => SliceMode.read
+    | .write => SliceMode.write
+    | .accumulate _ => SliceMode.add
+  ⟨mode, w.view.ty⟩
 
 /-- A stencil has at most one halo source. Each element argument uses
     another read loan, in argument order. The output can supply its own
@@ -338,6 +353,9 @@ inductive MemoryOp where
   | free (region : Nat)
   | shardSum (view : Slice) (dest : Nat)
   | shardFill (view : Slice) (field : Nat)
+  | lend (id : Nat) (window : Window)
+  | dispatch (first : Nat) (kernel : SliceKernel) (uniform : Option UInt64)
+  | reclaim (id : Nat) (commit : Bool)
   deriving DecidableEq, Repr, FromJson, ToJson
 
 inductive Op where

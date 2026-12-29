@@ -61,9 +61,10 @@ def Change (s t : Sites) : Option Op → Prop
   | some (.memory (.startRead i v)) => s i = none ∧ t = put s i (some (.inputRead v))
   | some (.memory (.finishRead i _)) => t = put s i none
   | some (.memory (.launch i v ..)) | some (.memory (.stencil i v ..)) => s i = none ∧ t = put s i (some (.task v))
-  | some (.memory (.borrow i w)) => s i = none ∧ t = put s i (some (.window w))
+  | some (.memory (.borrow i w)) | some (.memory (.lend i w)) =>
+    s i = none ∧ t = put s i (some (.window w))
   | some (.memory (.awaitTask i)) => t = put s i none
-  | some (.memory (.close i commit)) =>
+  | some (.memory (.close i commit)) | some (.memory (.reclaim i commit)) =>
     ∃ w, s i = some (.window w) ∧ t = if commit then
       w.right.group?.elim (put s i none) (Tickets.settle (put s i none))
       else put s i (some (.returned w))

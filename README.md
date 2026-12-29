@@ -2,7 +2,11 @@
 
 LLVOS is an experimental Lean, LLVM and MPI runtime for distributed memory.
 The long-term goal is to pool the memory of many GPUs. **v0.1.3 runs on
-CPUs.** A program owns logical regions and lends ranges to tasks and windows.
+CPUs.** All v0.1.x development and qualification stay on CPUs. The
+[offline device tools](docs/device-codegen.md) can generate and check
+PTX and CUDA Tile IR without discovering or initializing a GPU. Real A100
+execution is a [v0.2.0 release gate](https://github.com/MGYamada/llvos-project/issues/42).
+A program owns logical regions and lends ranges to tasks and windows.
 FinSystem places the logical processes and shards on the MPI ranks available
 at launch.
 
@@ -13,11 +17,20 @@ bitcode, direct ORC execution and rank-zero input distribution. Try the
 and [floating-point stencils](examples/jacobi-converge.llo).
 The development examples include [separate neighbors](examples/ssh.llo),
 [in-place updates](examples/leapfrog.llo), [block reads](examples/window-blocks.llo),
-[region convergence](examples/region-converge.llo) and [a size chosen at launch](examples/profile.llo).
+[region convergence](examples/region-converge.llo),
+[a size chosen at launch](examples/profile.llo) and
+[independent extents with typed controls](examples/parameters.llo).
+Try [gradient descent](examples/gradient-descent.llo) for a shared
+`f64` coefficient and ordered gradient accumulation. [Matrix multiplication](examples/matmul.llo)
+and [tensor contraction](examples/tensor-contract.llo) use
+[slice kernels](docs/slice-kernels.md) with a separate borrow mode per argument.
+The [Richardson solver](examples/richardson.llo) combines all three features.
+
 **Rebuild the compiler and runtime together and relink distributed
-programs.** The development build uses adapter ABI 10. It writes ABI 10
-for programs with a boot parameter and ABI 9 for fixed programs. It also
-rechecks ABI 8 bitcode on input. Use the exact Git revision when
+programs.** The development build uses adapter ABI 12. Saved images use
+ABI 9 for fixed programs, ABI 10 for one `i64` argument, and ABI 11 for
+other typed parameter lists. The reader also rechecks ABI 8 bitcode.
+Use the exact Git revision when
 comparing test results.
 
 Plain LLVM IR can use either `.ll` or `.llo`. LLVOS checks it with LLVM
@@ -25,7 +38,14 @@ Plain LLVM IR can use either `.ll` or `.llo`. LLVOS checks it with LLVM
 The [LLVM-compatible tools](docs/toolchain.md) also accept distributed
 source and single-module bitcode. Run a job directly with `llvos-lli` or build
 an executable from the same `.bc`.
-With `define llo @boot()` or `define llo @boot(i64 %N)`, LLVOS builds a distributed executable. Its
+Use [`llvos-link`](docs/toolchain.md#linking-separate-workers) to combine
+one `@boot` source with LLVM worker libraries. Choose
+[kernel passes](docs/toolchain.md#choosing-optimizer-passes) and optionally
+[cache rank objects](docs/toolchain.md#reusing-orc-objects).
+The [SDK](docs/sdk.md) includes C and C++ checkers, an editor server
+and two passes for stock `opt`.
+
+With a `define llo @boot` entry, LLVOS builds a distributed executable. Its
 launcher reads the world size and rank from MPI, calls the embedded Lean
 specializer and JITs one local module with LLVM ORC. Compute nodes need
 compatible MPI and system libraries, plus LLVM for shared builds.
@@ -62,6 +82,10 @@ llvos --run-ref examples/memory.llo 2
 llvos --run-ref examples/floating.llo 3
 llvos --run-ref examples/jacobi-f64.llo 3
 llvos --run-ref examples/feedback.llo 4
+llvos --run-ref examples/gradient-descent.llo 4
+llvos --run-ref examples/matmul.llo 4
+llvos --run-ref examples/tensor-contract.llo 4
+llvos --run-ref examples/richardson.llo 4 --llvos-arg=rate=0.25 --llvos-arg=tol=1e-6
 LLVOS_PLACEMENT=3,0,2,3,0 llvos --run-ref examples/decision.llo 4
 llvos --emit-protocol examples/protocol.llo 2 0
 llvos --emit-windows examples/epochs.llo 3 1
@@ -85,6 +109,12 @@ The [mixed-precision dot product](examples/floating.llo) multiplies two
 `f0x4044000000000000` (40) and, after shifting the second field,
 `f0x4041000000000000` (34). The [floating-point rules](docs/llo.md#floating-point-values)
 fix rounding, NaN handling and the reduction order by logical PID.
+
+The gradient example approaches the mean of `[0, 1, 2, 3, 4]`. Each
+iteration uses a floating additive window, then broadcasts the gradient
+with `window.sum f64 %r on all`. Even a rank with no logical processes
+can compute its next coefficient and make the same stopping decision.
+The matrix and tensor examples print checksums of 163 and (172, 198).
 
 For a grid example, [field-add.llo](examples/field-add.llo) propagates a
 center pulse with four shifts and three pointwise additions per step.
@@ -290,7 +320,7 @@ llvos --check-window-trace examples/memory.llo 3 "$trace"
 For [exchange and reduction](docs/protocol-traces.md), capture two
 overlapping exchanges that share tag 0 and wait in reverse order. Lean
 checks all 14 deliveries and both sums, including intermediate values.
-Rebuild existing distributed executables for adapter ABI 10.
+Rebuild existing distributed executables for adapter ABI 12.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -441,3 +471,10 @@ built, run `python3 -B proofs/check_axioms.py` to require one result per
 The [original concept](concept/) remains available as a historical comparison.
 Its offline compiler emits a directory of modules. The new compiler also
 accepts [its input](concept/squares.llo) directly.
+
+## License
+
+Copyright 2026 LLVOS Project Contributors
+
+LLVOS is licensed under the [Apache License, Version 2.0](LICENSE).
+See [NOTICE](NOTICE) for attribution.

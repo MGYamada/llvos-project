@@ -48,8 +48,8 @@ include three acknowledgements with local amount zero.
 2. [Placement](../FinSystem/Window.lean) filters each fiber by the user
    predicate. `users_partition` and `Target.pid_partition` preserve all
    selected logical users with multiplicity. Each nonempty fiber supplies
-   one rank-local partial per additive handle. An idle rank contributes
-   no partial.
+   one integer partial or its ordered floating snapshots per additive
+   handle. An idle rank contributes no leaves.
 3. [Window.Plan](../LLVOS/Window/Protocol.lean) carries ordered rows and
    participant ranks. The [storage compiler](../LLVOS/Storage.lean) uses
    those same rows, ranks and local PID selection for LLVM descriptors.
@@ -90,7 +90,7 @@ launcher discovers the actual domain map.
 
 Fix an allocation, an element and its packed address. A contribution key
 is the pair `(instruction position, logical PID)`. A snapshot supplies the
-unsigned i64 captured at that issue. Multiple uses of the same value keep
+raw 64-bit slot captured at that issue. Multiple uses of the same value keep
 distinct keys. Source fields may be released after capture.
 
 [Schedule.owner_exactly_once](../LLVOS/Window/Transfer.lean) counts a key
@@ -111,7 +111,7 @@ preserves both identity and multiplicity. Duplicating site 6 while losing
 site 7 in the example would preserve the total value and all fragment
 counts, yet violate this theorem.
 
-[Plan.increment_eq](../LLVOS/Window/Commit.lean) connects running sums to
+For integers, [Plan.increment_eq](../LLVOS/Window/Commit.lean) connects running sums to
 the shared [CoTangent regrouping law](../CoTangent/Laws.lean).
 `Schedule.source_value` proves that applying the local and owner folds to
 an initial word gives the initial value plus the direct source sum modulo
@@ -120,6 +120,22 @@ worker execution or frees requires the rest of the memory semantics.
 `Schedule.placement_invariant` compares two checked placements, even with
 different rank counts, given the same PID multiset, initial word and
 snapshots. Arguments such as `%rank` can change the snapshots.
+
+Floating addition has a different contract. The owner reconstructs the
+ordered leaves by issue position, then logical PID. The [native replay
+model](../LLVOS/Window/Replay.lean) evaluates the same low-bit-first
+butterfly used by `reduce.add`. An empty handle leaves the owner word
+unchanged. For a nonempty handle, the owner adds the rounded tree root
+to each word once, in the region precision. Overlapping handles are
+applied in increasing dynamic borrow order.
+
+[`Covers.floating_update` and `Covers.floating_placement`](../LLVOS/Window/Evidence.lean)
+connect accepted observations to that tree. For the same ordered issues,
+logical PIDs, snapshot bits, element type and prior bits, they establish
+equal delta and result bits across placements and rank counts. A
+permutation alone would preserve multiplicities but could change the
+floating result. The arithmetic theorem concerns observed updates.
+It does not prove that a particular MPI implementation delivers them.
 
 ## Checking a family in Lean
 

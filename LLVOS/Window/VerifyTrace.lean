@@ -36,8 +36,8 @@ def certify (p : CheckedProgram) {n : Nat} (domains : Array Nat) (actual : Fin n
         let evidence ← verify schedule inputs domains actual
         return ⟨plan, schedule, inputs, bound, ⟨cmds, planned⟩, interpreted, evidence.down⟩
 
-/-- For any allocated word, the actual owner receives the source keys
-    without duplication and its recorded increments sum to the source sum. -/
+/-- Every logical contribution arrives once. Integer increments also sum
+    modulo 2^64. Floating updates obey Covers.floating_update instead. -/
 theorem CheckedTrace.refines {p n domains version} {actual : Fin n → Trace}
     (run : CheckedTrace p domains actual version) (r : Fin n) (offset : Nat) {region total i : Nat}
     (size : extent (declarations p.program.ops) region = some total)
@@ -46,12 +46,13 @@ theorem CheckedTrace.refines {p n domains version} {actual : Fin n → Trace}
     let source := logicalKeys p.program.ops (ids run.plan.transport) region i
     let received := (receipts actual r).flatMap (Receipt.deliver region p.program.ops.size offset)
     received.Nodup ∧ received.Perm source ∧
-      CoTangent.pullbackCopy ((decode actual).deltasAt region p.program.ops.size (r.val, offset)) =
-        sumKeys (valueOf run.inputs) source := by
+      (IntegerRegion run.schedule region →
+        CoTangent.pullbackCopy ((decode actual).deltasAt region p.program.ops.size (r.val, offset)) =
+          sumKeys (valueOf run.inputs) source) := by
   dsimp only
   rw [run.verified.delivery.keys]
   exact ⟨run.schedule.received_nodup .., run.schedule.source_delivery size loc,
-    run.verified.coverage.source_delta size loc⟩
+    fun integer => run.verified.coverage.source_delta size integer loc⟩
 
 structure Run (p : CheckedProgram) (n : Nat) where
   id : RankTrace.LaunchId

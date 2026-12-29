@@ -84,6 +84,7 @@ inductive Expr where
   | fpSelect (ty : ScalarType) (c x y : Value)
   /-- A checked runtime callback, never available to LLVM workers. -/
   | external (bits : Nat)
+  | fpExternal (ty : ScalarType)
   deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
 
 structure Phi where
@@ -124,7 +125,7 @@ abbrev Graph := Array Block
 def Expr.ty : Expr → Ty
   | .binary _ b .. | .select b .. | .cast _ _ b _ | .external b => .int b
   | .cmp .. | .fcmp .. => .int 1
-  | .fp _ t .. | .sqrt t .. | .fpCast _ t .. | .fpSelect t .. => .fp t
+  | .fp _ t .. | .sqrt t .. | .fpCast _ t .. | .fpSelect t .. | .fpExternal t => .fp t
 
 def Expr.uses : Expr → List (Ty × Value)
   | .binary _ b x y | .cmp _ b x y => [(.int b, x), (.int b, y)]
@@ -134,7 +135,7 @@ def Expr.uses : Expr → List (Ty × Value)
   | .sqrt t x => [(.fp t, x)]
   | .fpCast s _ x => [(.ofScalar s, x)]
   | .fpSelect t c x y => [(.int 1, c), (.fp t, x), (.fp t, y)]
-  | .external .. => []
+  | .external .. | .fpExternal .. => []
 
 def Exit.targets : Exit → List Nat
   | .jump d => [d]
@@ -204,7 +205,7 @@ def Expr.eval (regs : Array UInt64) : Expr → UInt64
   | .fpCast src dst x => castWord src dst (x.read regs)
   | .fcmp op ty x y => (op.test ty (x.read regs) (y.read regs)).toUInt64
   | .fpSelect _ c x y => if c.read regs == 1 then x.read regs else y.read regs
-  | .external _ => 0  -- replaced with the effect result in boot
+  | .external _ | .fpExternal _ => 0  -- replaced with the effect result in boot
 
 /-- All operands use the pre-edge register file, including on self edges. -/
 def enter (phis : Array Phi) (pred : Nat) (regs : Array UInt64) : Except String (Array UInt64) := do

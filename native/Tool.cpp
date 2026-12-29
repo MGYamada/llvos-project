@@ -67,7 +67,7 @@ void unpack(bool notes) {
             throw std::runtime_error("cannot write call table");
     }
     const auto &image = program->image;
-    if (std::putchar(program->o2 ? '2' : '0') == EOF ||
+    if (std::putchar(llvos::spec(program->policy).tag) == EOF ||
         std::fwrite(image.data(), 1, image.size(), stdout) != image.size() || std::fflush(stdout))
         throw std::runtime_error("cannot write program image");
 }
@@ -89,6 +89,11 @@ int main(int argc, char **argv) {
             (args[1] == "--unpack" || args[1] == "--unpack-with-calls")) {
             unpack(args[1] == "--unpack-with-calls");
             return 0;
+        }
+        if (tool == "llvos-link") {
+            std::string output;
+            supply(linkWorkers(args, output));
+            stock({"llvm-as", "-", "-o", output}, "llvm-as");
         }
         if (tool != "llvm-as" && tool != "opt" && tool != "lli")
             throw std::runtime_error("unknown tool");
@@ -133,11 +138,11 @@ int main(int argc, char **argv) {
         if (source) {
             std::string calls;
             program = llvos::compileSource(bytes, &calls);
-            program->o2 = opts.o2;
+            program->policy = opts.policy;
             module.create(*program, file, calls);
-        } else if (opts.o2 && !program->o2) {
-            program->o2 = true;
-            module.setO2(*program);
+        } else if (opts.policyStart && opts.policy != program->policy) {
+            program->policy = opts.policy;
+            module.setPolicy(*program);
         }
         llvos::checkProgram(*program);
         auto output = opts.output;
@@ -156,6 +161,12 @@ int main(int argc, char **argv) {
         if (opts.input) args[opts.input] = "-";
         if (opts.output.empty() && !output.empty())
             args.insert(args.begin() + 1, {"-o", output});
+        // The requested optimization runs on specialized kernels at launch.
+        // Only verify the carrier here. LLVM 23 no longer accepts -Os/-Oz.
+        if (opts.policyStart) {
+            args[opts.policyStart] = "-passes=verify";
+            args.erase(args.begin() + opts.policyStart + 1, args.begin() + opts.policyEnd);
+        }
         supply(module.ir());
         stock(std::move(args), tool);
     } catch (const std::exception &e) {

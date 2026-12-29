@@ -4,6 +4,7 @@
 #include <llvm-c/IRReader.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/Transforms/PassBuilder.h>
+#include <chrono>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -28,10 +29,10 @@ static void check(LLVMErrorRef error) {
 
 // Only the generated kernels may be optimized. In particular do not run
 // a whole-module O2 pipeline over the MPI callbacks or control graph.
-static bool kernel(LLVMValueRef f, bool o2) {
+static bool kernel(LLVMValueRef f, bool all) {
     const std::string_view name(LLVMGetValueName(f));
-    return name.find("range") == 0 || name.find("stencil") == 0 ||
-           (o2 && (name.find("worker") == 0 || name.find("edge") == 0));
+    return name.find("range") == 0 || name.find("stencil") == 0 || name.find("slice") == 0 ||
+           (all && (name.find("worker") == 0 || name.find("edge") == 0));
 }
 
 // The generated compute symbols have numeric suffixes. Collect only
@@ -82,10 +83,45 @@ struct Observation {
     }
 };
 
-static void optimize(LLVMModuleRef module, bool o2, Observation *record) {
+static const char *passes(Policy policy) {
+    switch (policy) {
+    case Policy::Default:
+        return "instcombine<no-verify-fixpoint>,simplifycfg,loop-simplify,loop-vectorize,"
+               "instcombine<no-verify-fixpoint>,simplifycfg";
+    case Policy::O0: return "";
+    case Policy::O1: return "function-simplification<O1>,loop-simplify,simplifycfg";
+    case Policy::O2:
+        return "function-simplification<O2>,loop-simplify,loop-vectorize,slp-vectorizer,"
+               "instcombine<no-verify-fixpoint>,simplifycfg";
+    case Policy::O3:
+        return "function-simplification<O3>,loop-simplify,loop-vectorize,slp-vectorizer,"
+               "instcombine<no-verify-fixpoint>,simplifycfg";
+    case Policy::Os:
+    case Policy::Oz: return "function-simplification<O2>,simplifycfg";
+    case Policy::Combine: return "instcombine<no-verify-fixpoint>";
+    case Policy::Simplify: return "simplifycfg";
+    case Policy::CombineSimplify: return "instcombine<no-verify-fixpoint>,simplifycfg";
+    }
+    throw std::runtime_error("unknown JIT policy");
+}
+
+static void optimize(LLVMModuleRef module, Policy policy, Observation *record) {
+    const auto pipeline = passes(policy);
+    if (!*pipeline) return;
+    const bool all = policy != Policy::Default;
     bool found = false;
     for (auto f = LLVMGetFirstFunction(module); f; f = LLVMGetNextFunction(f)) {
-        if (kernel(f, o2)) { found = true; break; }
+        if (!kernel(f, all) || LLVMIsDeclaration(f)) continue;
+        found = true;
+        if (policy == Policy::Os || policy == Policy::Oz) {
+            auto attr = [&](const char *name, size_t length) {
+                auto id = LLVMGetEnumAttributeKindForName(name, length);
+                LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex,
+                    LLVMCreateEnumAttribute(LLVMGetModuleContext(module), id, 0));
+            };
+            attr("optsize", 7);
+            if (policy == Policy::Oz) attr("minsize", 7);
+        }
     }
     if (!found) return;
 
@@ -108,19 +144,16 @@ static void optimize(LLVMModuleRef module, bool o2, Observation *record) {
         targetOwner(machine, LLVMDisposeTargetMachine);
     std::unique_ptr<std::remove_pointer_t<LLVMPassBuilderOptionsRef>, decltype(&LLVMDisposePassBuilderOptions)>
         options(LLVMCreatePassBuilderOptions(), LLVMDisposePassBuilderOptions);
-    auto failure = LLVMRunPasses(module, "always-inline", machine, options.get());
-    const char *pipeline = o2 ?
-        "function-simplification<O2>,loop-simplify,loop-vectorize,slp-vectorizer,"
-        "instcombine<no-verify-fixpoint>,simplifycfg" :
-        "instcombine<no-verify-fixpoint>,simplifycfg,loop-simplify,loop-vectorize,"
-        "instcombine<no-verify-fixpoint>,simplifycfg";
+    const bool explicitPass = policy == Policy::Combine || policy == Policy::Simplify ||
+                              policy == Policy::CombineSimplify;
+    auto failure = explicitPass ? nullptr : LLVMRunPasses(module, "always-inline", machine, options.get());
     // Inlining can remove internal workers. Enumerate live functions afterwards.
     if (record && !failure) {
         record->recordInlining(snapshot(module));
         record->pipeline = pipeline;
     }
     for (auto f = LLVMGetFirstFunction(module); f && !failure; f = LLVMGetNextFunction(f)) {
-        if (!kernel(f, o2)) continue;
+        if (!kernel(f, all) || LLVMIsDeclaration(f)) continue;
         if (record) record->targets.emplace(LLVMGetValueName(f));
         failure = LLVMRunPassesOnFunction(f, pipeline, machine, options.get());
     }
@@ -157,7 +190,7 @@ static void writeObservation(const char *dir, const World &world, const Program 
     auto path = std::string(dir) + "/rank-" + std::to_string(world.rank) + ".jit.json";
     std::ofstream out(path);
     out << "{\"version\":1,\"size\":" << world.size << ",\"rank\":" << world.rank
-        << ",\"domains\":" << domains << ",\"policy\":\"" << (program.o2 ? "O2" : "default") << "\",\"pipeline\":\""
+        << ",\"domains\":" << domains << ",\"policy\":\"" << spec(program.policy).name << "\",\"pipeline\":\""
         << record.pipeline << "\",\"functions\":[";
     bool first = true;
     for (const auto &[name, entry] : record.before) {
@@ -211,13 +244,21 @@ Entry Jit::prepare(const std::string &ir, const Program &program, const World &w
         throw std::runtime_error(reason);
     }
     LLVMDisposeMessage(message);
+    using Clock = std::chrono::steady_clock;
+    bool hit = false;
+    const auto start = Clock::now();
+    auto lookedUp = start;
     try {
+        hit = cache.lookup(engine, ir, program, world.size, world.rank, domains);
+        lookedUp = Clock::now();
         const auto *dir = std::getenv("LLVOS_JIT_DUMP");
         const bool recording = dir && *dir;
         Observation record;
         dump(module, world.rank, "before");
         if (recording) record.before = snapshot(module);
-        optimize(module, program.o2, recording ? &record : nullptr);
+        // A requested dump must still describe the corresponding passes on
+        // a cache hit. Otherwise skip optimization and machine code generation.
+        if (!hit || recording) optimize(module, program.policy, recording ? &record : nullptr);
         message = nullptr;
         if (LLVMVerifyModule(module, LLVMReturnStatusAction, &message)) {
             const std::string reason(message);
@@ -232,12 +273,28 @@ Entry Jit::prepare(const std::string &ir, const Program &program, const World &w
         LLVMContextDispose(context);
         throw;
     }
-    auto safe = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(context);
-    auto owned = LLVMOrcCreateNewThreadSafeModule(module, safe);
-    LLVMOrcDisposeThreadSafeContext(safe);
-    check(LLVMOrcLLJITAddLLVMIRModule(engine, LLVMOrcLLJITGetMainJITDylib(engine), owned));
+    if (hit) {
+        LLVMDisposeModule(module);
+        LLVMContextDispose(context);
+        cache.load(engine);
+    } else {
+        auto safe = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(context);
+        auto owned = LLVMOrcCreateNewThreadSafeModule(module, safe);
+        LLVMOrcDisposeThreadSafeContext(safe);
+        check(LLVMOrcLLJITAddLLVMIRModule(engine, LLVMOrcLLJITGetMainJITDylib(engine), owned));
+    }
     LLVMOrcExecutorAddress address;
     check(LLVMOrcLLJITLookup(engine, &address, "llvos_entry"));
+    const auto compiled = Clock::now();
+    if (!hit) cache.commit(world.rank);
+    const auto timing = std::getenv("LLVOS_TIMING");
+    if ((cache.enabled() && world.trace) || (timing && std::string_view(timing) == "1")) {
+        using Millis = std::chrono::duration<double, std::milli>;
+        std::fprintf(stderr, "LLVOS cache rank=%d status=%s lookup_ms=%.6f %s_ms=%.6f store_ms=%.6f\n",
+                     world.rank, cache.status(), Millis(lookedUp - start).count(),
+                     hit ? "load" : "compile", Millis(compiled - lookedUp).count(),
+                     Millis(Clock::now() - compiled).count());
+    }
     return reinterpret_cast<Entry>(address);
 }
 

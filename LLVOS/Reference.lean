@@ -2,6 +2,7 @@ module
 
 public import LLVOS.Checked
 public import LLVOS.Butterfly
+public import LLVOS.Kernel.Reference
 public import Std.Data.HashMap.Basic
 
 public section
@@ -79,15 +80,33 @@ private def outputs (n site : Nat) (rank : Nat → Fin n) (f : Field) : Array Ou
     if f.target.includes i then out := out.push ⟨(rank i).val, i, site, f.values[i]!, f.ty⟩
   return out
 
+/-- Integer partials may be combined immediately. Floating leaves stay
+    in issue order, then PID order, until the window's visibility boundary. -/
+structure Accumulation where
+  integer : UInt64 := 0
+  leaves : Array UInt64 := #[]
+
+def Accumulation.append (a : Accumulation) (ty : ScalarType) (values : Array UInt64) : Accumulation :=
+  if ty.isFloat then { a with leaves := a.leaves ++ values }
+  else { a with integer := a.integer + CoTangent.pullbackCopy values.toList }
+
+def Accumulation.delta (a : Accumulation) (ty : ScalarType) : UInt64 :=
+  if ty.isFloat then (Butterfly.reduce (FieldOp.add.eval ty) a.leaves).getD 0 else a.integer
+
+@[expose] def applyDelta (ty : ScalarType) (empty : Bool) (old delta : UInt64) : UInt64 :=
+  if ty.isFloat then if empty then old else FieldOp.add.eval ty old delta
+  else old + delta
+
 structure Heap where
   reads : List (Nat × Nat) := []
   regions : List (Nat × Array UInt64) := []
-  windows : List (Nat × (Window × UInt64)) := []
+  windows : List (Nat × (Window × Accumulation)) := []
+  arguments : List (Nat × Window × Array UInt64) := []
 
 private def Heap.region (h : Heap) (id : Nat) : Except String (Array UInt64) :=
   expect (h.regions.lookup id) s!"missing allocation {id}"
 
-private def Heap.window (h : Heap) (id : Nat) : Except String (Window × UInt64) :=
+private def Heap.window (h : Heap) (id : Nat) : Except String (Window × Accumulation) :=
   expect (h.windows.lookup id) s!"missing window {id}"
 
 private def Heap.update (h : Heap) (v : Slice) (f : Nat → UInt64 → Except String UInt64) :
@@ -155,7 +174,45 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
   | .startRead id v => return ({ h with reads := (id, v.region) :: h.reads }, env)
   | .finishRead id _ => return ({ h with reads := h.reads.eraseP (·.1 == id) }, env)
   | .awaitTask _ => return (h, env)
-  | .borrow id w => return ({ h with windows := (id, w, 0) :: h.windows }, env)
+  | .borrow id w => return ({ h with windows := (id, w, {}) :: h.windows }, env)
+  | .lend id w =>
+    let xs ← if w.right == .read then do
+        let region ← h.region w.view.region
+        pure (region.extract w.view.first w.view.stop)
+      else pure #[]
+    return ({h with arguments := (id, w, xs) :: h.arguments}, env)
+  | .dispatch first k scalar =>
+    let mut sizes := #[]
+    let mut inputs := #[]
+    for i in [:k.params.size] do
+      let (w, xs) ← expect (h.arguments.lookup (first+i)) "missing slice loan"
+      sizes := sizes.push w.view.count
+      inputs := inputs.push xs
+    let results ← k.run inputs sizes scalar
+    let mut args := h.arguments
+    let mut j := 0
+    for p in k.params, i in [:k.params.size] do
+      if p.mode == .read then continue
+      let id := first+i
+      let (w, _) ← expect (args.lookup id) "missing kernel output"
+      args := (id, w, results[j]!) :: args.eraseP (·.1 == id)
+      j := j+1
+    return ({h with arguments := args}, env)
+  | .reclaim id commit =>
+    let (w, xs) ← expect (h.arguments.lookup id) "missing kernel argument"
+    if !commit then return (h, env)
+    let mut heap := h
+    if let some group := w.right.group? then
+      for (other, view, delta) in h.arguments.mergeSort (·.1 ≤ ·.1) do
+        if view.right.group? == some group then
+          heap ← heap.update view.view fun i old =>
+            pure (applyDelta view.view.ty false old delta[i - view.view.first]!)
+          heap := {heap with arguments := heap.arguments.eraseP (·.1 == other)}
+    else
+      if w.right == .write then
+        heap ← heap.update w.view fun i _ => pure xs[i - w.view.first]!
+      heap := {heap with arguments := heap.arguments.eraseP (·.1 == id)}
+    return (heap, env)
   | .shardSum v dest =>
     let m := p.layout.size n
     let xs ← h.region v.region
@@ -192,17 +249,21 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
     for pid in [:m] do
       if contributors.includes pid then
         contributions := contributions.push (← argument env n m pid rank value)
-    let sum := CoTangent.pullbackCopy contributions.toList
-    return ({ h with windows := (id, w, delta + sum) :: h.windows.eraseP (·.1 == id) }, env)
+    let pending := delta.append w.view.ty contributions
+    return ({ h with windows := (id, w, pending) :: h.windows.eraseP (·.1 == id) }, env)
   | .close id commit =>
     let (w, _) ← h.window id
     if !commit then return (h, env)
     let some group := w.right.group?
       | return ({ h with windows := h.windows.eraseP (·.1 == id) }, env)
     let mut heap := h
-    for (other, prior, delta) in h.windows do
+    -- Overlapping handles are committed by dynamic borrow ID, not by
+    -- close order or by the order of the last contribution to each one.
+    for (other, prior, pending) in h.windows.mergeSort (·.1 ≤ ·.1) do
       if prior.right.group? == some group then
-        heap ← heap.update prior.view fun _ x => pure (x + delta)
+        let delta := pending.delta prior.view.ty
+        heap ← heap.update prior.view fun _ x =>
+          pure (applyDelta prior.view.ty pending.leaves.isEmpty x delta)
         heap := { heap with windows := heap.windows.eraseP (·.1 == other) }
     return (heap, env)
   | .free id => return ({ h with regions := h.regions.eraseP (·.1 == id) }, env)
@@ -213,6 +274,7 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
 structure WindowInputs where
   snapshots : Std.HashMap (Nat × Nat) UInt64 := {}
   before : Std.HashMap Nat (Array UInt64) := {}
+  kernel : Std.HashMap Nat (Window × Array UInt64) := {}
 
 private def observe (inputs : WindowInputs) (op : MemoryOp) (i n m : Nat) (rank : Nat → Fin n)
     (env : Store) (h : Heap) : Except String WindowInputs := do
@@ -343,6 +405,15 @@ private def compute (p : Program) {n : Nat} (rank : Nat → Fin n) (capture : Ca
       | _ => pure ()
     if capture == .window then
       match action with
+      | .dispatch first k _ =>
+        for j in [:k.params.size] do
+          let arg ← expect (h.arguments.lookup (first+j)) "missing kernel data"
+          inputs := { inputs with kernel := inputs.kernel.insert (first+j) arg }
+      | .reclaim id true =>
+        -- Check the final words even if no read follows the wait.
+        let some (w, _) := inputs.kernel[id]? | throw "missing kernel loan"
+        if w.right != .read then
+          inputs := { inputs with before := inputs.before.insert i (← h.region w.view.region) }
       | .shardFill v _ | .shardSum v _ =>
         inputs := { inputs with before := inputs.before.insert i (← h.region v.region) }
       | _ => pure ()

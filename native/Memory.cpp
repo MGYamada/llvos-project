@@ -236,7 +236,7 @@ void Memory::clipRead(std::vector<Word> &d, const Control::ReadRange &range) {
     d.resize(next);
 }
 
-void Memory::borrow(Word id, const Word *d) {
+void Memory::borrow(Word id, const Word *d, Word length) {
     auto [it, ok] = windows.try_emplace(id);
     require(ok, "duplicate window");
     Window &w = it->second;
@@ -252,6 +252,22 @@ void Memory::borrow(Word id, const Word *d) {
         w.participants.push_back(static_cast<int>(d[8 + i]));
     }
     w.borrower = w.participants.front();
+    const Word end = 8 + d[6] + 4 * d[7];
+    if (length > end) {
+        require(w.right == add && length > end + 1 && (d[end] == f32 || d[end] == f64),
+                "invalid floating contribution layout");
+        auto &order = w.ordered.emplace();
+        order.type = d[end];
+        order.width = length - end - 1;
+        for (size_t i = 0; i < order.width; ++i) {
+            const Word rank = d[end + 1 + i];
+            require(rank < static_cast<Word>(world.size), "invalid floating contributor");
+            order.positions[static_cast<int>(rank)].push_back(i);
+        }
+        require(order.positions.size() == w.participants.size(), "inconsistent floating participants");
+        for (int rank : w.participants)
+            require(order.positions.count(rank), "missing floating participant");
+    }
     std::map<int, Word> lengths;
     bool useRma = false;
     for (Word i = 0; i < d[7]; ++i) {
@@ -429,9 +445,45 @@ Word Memory::transfer(Window &w, Word value, Word type) {
 // owner mutates its arena. All ranks traverse windows and fragments in the
 // same order, independent of the order in which user handles were returned.
 void Memory::accumulate(Window &w) {
+    std::vector<Word> ordered, incoming;
+    if (w.ordered) {
+        const auto &o = *w.ordered;
+        require(o.issues <= ordered.max_size() / o.width, "too many floating contributions");
+        // Check the common layout on every rank before the first send.
+        for (const auto &[rank, indices] : o.positions)
+            require(o.issues <= std::numeric_limits<int>::max() / indices.size(),
+                    "floating contribution payload exceeds the MPI count limit");
+    }
     for (const auto &f : w.parts) {
         Word sum = 0;
         for (int from : w.participants) {
+            if (w.ordered) {
+                auto &o = *w.ordered;
+                const auto &indices = o.positions.at(from);
+                const size_t count = o.issues * indices.size();
+                if (world.rank == from) {
+                    require(o.local.size() == count, "incomplete floating snapshot");
+                    if (from == f.rank) {
+                        trace.event("local-add", step, w.id, f.offset, f.length, w.delta);
+                        trace.data(step, w.id, o.local.data(), count);
+                    } else {
+                        require(f.route == messages, "remote addition must execute at the owner");
+                        message(w, f, f.offset, o.local.data(), static_cast<int>(count),
+                                from, f.rank, contributionTag);
+                    }
+                } else if (world.rank == f.rank) {
+                    incoming.resize(count);
+                    message(w, f, f.offset, incoming.data(), static_cast<int>(count),
+                            from, f.rank, contributionTag);
+                }
+                if (world.rank == f.rank) {
+                    const auto &values = from == f.rank ? o.local : incoming;
+                    ordered.resize(o.issues * o.width);
+                    for (size_t k = 0; k < count; ++k)
+                        ordered[(k / indices.size()) * o.width + indices[k % indices.size()]] = values[k];
+                }
+                continue;
+            }
             if (from == f.rank) {
                 if (world.rank == from) {
                     sum += w.delta;
@@ -449,10 +501,16 @@ void Memory::accumulate(Window &w) {
             }
         }
         if (world.rank == f.rank) {
+            if (w.ordered) {
+                WindowSum tree;
+                tree.consume(ordered.data(), ordered.size(), w.ordered->type);
+                sum = tree.finish(w.ordered->type);
+            }
             for (Word j = 0; j < f.length; ++j) {
                 Word &cell = w.arena->base[f.offset + j];
                 const Word before = cell;
-                cell += sum;
+                if (!w.ordered) cell += sum;
+                else if (!ordered.empty()) cell = fieldOp(before, sum, w.ordered->type, 0);
                 if (trace) trace.event("apply", step, w.id, w.region, &cell - w.arena->base,
                                        before, sum, cell);
             }
@@ -525,6 +583,7 @@ void Memory::close(Word id, bool commit) {
 void Memory::release(Word id) {
     auto &arena = arenas.at(id);
     for (const auto &item : windows) require(item.second.arena != &arena, "open window at release");
+    for (const auto &item : slices) require(item.second.arena != &arena, "live slice argument at release");
     for (const auto &item : tasks) require(item.second.arena != &arena, "unfinished task at release");
     for (const auto &item : stencilReads) require(item.second != &arena, "stencil read at release");
     if (arena.shared != MPI_WIN_NULL) {
@@ -549,6 +608,7 @@ void Memory::release(Word id) {
 void Memory::discard() {
     tasks.clear();
     stencilReads.clear();
+    slices.clear();
     for (auto &item : windows) {
         auto &w = item.second;
         if (w.rma != MPI_WIN_NULL) mpi(MPI_Win_free(&w.rma));
@@ -564,6 +624,19 @@ void Memory::execute(Word index, const Word *d, Word n, EdgeWorker worker, Range
     require(d && n >= 2, "empty memory command");
     const Word id = d[1];
     switch (d[0]) {
+    case 14:
+        require(n >= 11 && (n - 8) % 3 == 0 && d[7] == (n - 8) / 3,
+                "invalid slice argument descriptor");
+        lend(id, d);
+        break;
+    case 15:
+        require(n == 4 && d[2] && range && d[2] <= slices.size(), "invalid slice dispatch");
+        dispatch(id, d[2], d[3], range);
+        break;
+    case 16:
+        require(n == 3 && d[2] <= 1, "invalid slice wait");
+        reclaim(id, d[2] != 0);
+        break;
     case 0:
         require(n == 4, "invalid allocation");
         allocate(id, d[2] != 0, d[3]);
@@ -577,8 +650,8 @@ void Memory::execute(Word index, const Word *d, Word n, EdgeWorker worker, Range
         await(id);
         break;
     case 3:
-        require(n >= 8 && n == 8 + d[6] + d[7] * 4, "invalid window");
-        borrow(id, d);
+        require(n >= 8 && d[6] <= n - 8 && d[7] <= (n - 8 - d[6]) / 4, "invalid window");
+        borrow(id, d, n);
         break;
     case 4: {
         auto &w = windows.at(id);
@@ -604,11 +677,19 @@ void Memory::execute(Word index, const Word *d, Word n, EdgeWorker worker, Range
         require(n >= 4 && n == 4 + 2 * d[3] && w.right == add && !w.returned,
                 "invalid window addition");
         trace.event("add", step, id, d[2], d[3]);
+        if (w.ordered) {
+            auto &o = *w.ordered;
+            const auto it = o.positions.find(world.rank);
+            require((it == o.positions.end() ? 0 : it->second.size()) == d[3],
+                    "wrong number of floating contributors");
+            ++o.issues;
+        }
         for (Word i = 0; i < d[3]; ++i) {
             const auto pid = d[4 + 2 * i], arg = d[5 + 2 * i];
             // Snapshot a scalar at contribution time. The source can now die.
             const Word value = d[2] ? rt.fields.at(arg)->at(pid) : arg;
-            w.delta += value;
+            if (w.ordered) w.ordered->local.push_back(value);
+            if (trace || !w.ordered) w.delta += value;  // Only a checksum for FP.
             trace.event("snapshot", step, id, pid, value, w.delta);
         }
         break;

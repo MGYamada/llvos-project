@@ -12,7 +12,7 @@ open Lean
 
 private structure Parameter where
   name : String
-  type : ScalarType
+  type : String
   minimum : Nat
   value : Option Nat
   deriving ToJson
@@ -50,14 +50,21 @@ private structure Loan where
   windowCount : Option Nat := none
   deriving ToJson
 
+private structure Signature where
+  name : Option String
+  params : Array SliceParam
+  uniform : Option ScalarType
+  deriving ToJson
+
 private structure Call where
   block : Nat
   site : Nat
   operation : String
-  worker : Nat
+  worker : Option Nat
   line : Option Nat
   functions : Array String
   pids : Option (List Nat)
+  kernel : Option Signature := none
   deriving ToJson
 
 private structure Function where
@@ -95,6 +102,8 @@ private structure Report where
   policy : String
   layout : Layout
   parameter : Option Parameter
+  parameters : Array Parameter
+  extents : Array (Nat × String)
   prediction : Option Prediction
   observation : Option Observation := none
   workers : Array Function := #[]
@@ -108,10 +117,16 @@ private structure Graph where
   kind : String
   program : Program
   blocks : Array Control.Block
-  parameter : Option Parameter := none
-  symbolic : Std.HashSet Nat := {}
+  parameters : Array Parameter := #[]
+  extents : Array (Nat × String) := #[]
   prediction : Option Prediction := none
   images : Unit → List String := fun _ => []
+
+private def parametersOf (t : Control.Template) (values : Array Nat := #[]) : Array Parameter :=
+  t.parameters.mapIdx fun i p => ⟨p.name, p.type, t.bounds[i]!.minimum, values[i]?⟩
+
+private def extentsOf (t : Control.Template) : Array (Nat × String) :=
+  t.extents.map fun (region, i) => (region, t.parameters[i]!.name)
 
 private def graph (d : Toolchain.Document) (args : Array String)
     (rank? : Option (Nat × Nat)) (domains : Array Nat) : IO Graph := do
@@ -119,13 +134,10 @@ private def graph (d : Toolchain.Document) (args : Array String)
   -- Use the tags on the template, even when a fixed size equals the limit.
   if let .template t _ := d.input then
     if args.isEmpty && rank?.isNone then
-      let p ← IO.ofExcept (t.instantiate Control.Parameter.maximum none).check
-      let mut symbolic := {}
-      for b in t.blocks do
-        for a in b.steps do
-          if let .alloc i _ := a then symbolic := symbolic.insert i
-      let parameter := some ⟨t.parameter.name, .i64, t.bound.minimum, none⟩
-      return { kind := "template", program := p.program, blocks := p.code.blocks, parameter, symbolic }
+      let p ← IO.ofExcept (t.instantiate t.maximums none).check
+      return {
+        kind := "template", program := p.program, blocks := p.code.blocks
+        parameters := parametersOf t, extents := extentsOf t }
   let setting := fun key => if rank?.isSome then IO.getEnv key else pure none
   let input ← IO.ofExcept (d.input.prepare args (← setting "LLVOS_PLACEMENT")
     (← setting "LLVOS_HOST_LIMIT_BYTES") (← setting "LLVOS_WINDOW_DISABLE"))
@@ -147,13 +159,13 @@ private def graph (d : Toolchain.Document) (args : Array String)
     return { kind := "straight-line", program := p.program, blocks := #[block], prediction, images }
   | .control p invocation =>
     let prediction ← predict p.code.layout fun n r => do return (← Control.project p n r domains).rank.pids
-    let parameter := invocation.map fun i =>
-      Parameter.mk i.template.parameter.name .i64 i.template.bound.minimum (some i.value)
-    let kind := if parameter.isSome then "template" else "control"
+    let parameters := (invocation.map fun i => parametersOf i.template i.values).getD #[]
+    let extents := (invocation.map fun i => extentsOf i.template).getD #[]
+    let kind := if invocation.isSome then "template" else "control"
     let images := fun _ => match invocation with
       | some i => [i.encode]
       | none => p.code.encode :: (if p.needsV9 then [] else [p.code.encodeAt 8])
-    return { kind, program := p.program, blocks := p.code.blocks, parameter, prediction, images }
+    return { kind, program := p.program, blocks := p.code.blocks, parameters, extents, prediction, images }
 
 /-- Reconstruct the logical part of a bulk launch for this predicted
     fiber. Zero-length shards do not perform work. -/
@@ -175,36 +187,45 @@ private def callNames (g : Graph) (notes : Toolchain.CallNotes) : Option (Std.Ha
   let mut i := 0
   for b in g.blocks do
     for a in b.actions do
-      let some (_, worker) := a.op?.bind workerCall | continue
+      let some op := a.op? | continue
+      let worker := (workerCall op).map Prod.snd
+      unless worker.isSome || (op matches .memory (.dispatch ..)) do continue
       let (name, line) ← notes[i]?
       guard ((Parser.name '@' name).isOk && line > 0 && line < 2^64)
-      guard (names[worker]?.getD name == name)
-      names := names.insert worker name
+      if let some id := worker then
+        guard (names[id]?.getD name == name)
+        names := names.insert id name
       i := i + 1
   guard (i == notes.size)
   return names
 
 private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
-  let policy := if d.o2 then "O2" else "default"
+  let policy := d.policy.name
   let names := callNames g d.calls
   let containerVersion := if d.format == "source" then none else some 1
   let locations := if names.isNone || d.calls.isEmpty then "unknown"
     else if d.format == "source" then "source" else "metadata"
   let mut r : Report := {
     format := d.format, containerVersion, locations, kind := g.kind, abi := d.abi, policy
-    layout := g.program.layout, parameter := g.parameter, prediction := g.prediction }
+    layout := g.program.layout, parameters := g.parameters, extents := g.extents
+    parameter := if g.parameters.size == 1 then g.parameters[0]? else none
+    prediction := g.prediction }
   -- LLVM.parts numbers distinct stencils in first-visit order.
   let mut stencils : Array Stencil := #[]
   for op in g.program.ops do
     if let .memory (.stencil _ _ _ s) := op then
       if !stencils.contains s then stencils := stencils.push s
   let mut used : Std.HashSet Nat := {}
+  let symbolic := if g.parameters.any (·.value.isNone) then
+      g.extents.foldl (init := ({} : Std.HashSet Nat)) (fun s e => s.insert e.1)
+    else {}
   let width := fun (v : Slice) =>
-    if g.symbolic.contains v.region && v.stop == Control.Parameter.maximum then none else some v.count
+    if symbolic.contains v.region && v.stop == Control.Parameter.maximum then none else some v.count
   for b in g.blocks, block in [:g.blocks.size] do
     r := { r with blocks := r.blocks.push ⟨block, b.edges.map (·.dest)⟩ }
     let loan := fun site (v : Slice) access =>
       { block, site, region := v.region, access, first := v.first, count := width v : Loan }
+    let mut primary := none
     for a in b.actions do
       let some op := a.op? | continue
       match op with
@@ -214,13 +235,22 @@ private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
         r := { r with loans := r.loans.push (loan i v "write") }
       | .memory (.startRead i v) =>
         r := { r with loans := r.loans.push (loan i v "read") }
-      | .memory (.borrow i w) =>
+      | .memory (.borrow i w) | .memory (.lend i w) =>
+        if w.route == .kernel && w.right != .read && primary.isNone then primary := some w.view
         let access := match w.right with
           | .read => "read" | .write => "write" | .accumulate _ => "add"
         let mut l := { loan i w.view access with borrower := some w.user, route := some w.route }
         if let .readRange _ _ (.reg id) n _ := a then
           l := { l with offsetRegister := some id, windowCount := some n }
         r := { r with loans := r.loans.push l }
+      | .memory (.dispatch first k _) =>
+        let note := names.bind fun _ => d.calls[r.calls.size]?
+        let signature : Signature := ⟨note.map Prod.fst, k.params, k.uniform⟩
+        let pids := g.prediction.bind fun q => primary.map (bulkPids q)
+        let call : Call := ⟨block, first, "kernel", none, note.map Prod.snd, #[s!"@slice{first}"],
+          pids, some signature⟩
+        r := { r with calls := r.calls.push call }
+        primary := none
       | _ => pure ()
       let some (site, k) := workerCall op | continue
       let mut functions := #[s!"@worker{k}"]
@@ -243,7 +273,7 @@ private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
       | _ => pure ()
       let line := names.bind fun _ => d.calls[r.calls.size]?.map Prod.snd
       used := used.insert k
-      r := { r with calls := r.calls.push ⟨block, site, operation, k, line, functions, pids⟩ }
+      r := { r with calls := r.calls.push ⟨block, site, operation, some k, line, functions, pids, none⟩ }
   for w in g.program.workers, k in [:g.program.workers.size] do
     if used.contains k then
       let name := names.bind (·[k]?)
@@ -268,7 +298,8 @@ private def attach (r : Report) (g : Graph) (j : Json) : IO Report := do
     for c in r.calls do
       for name in c.functions do
         expected := expected.insert name
-        if name != s!"@worker{c.worker}" then edges := edges.insert (s!"@worker{c.worker}", name)
+        if let some id := c.worker then
+          if name != s!"@worker{id}" then edges := edges.insert (s!"@worker{id}", name)
     for f in log.functions do
       unless expected.contains f.name && f.before > 0 && f.after != some 0 &&
           f.inlinedInto.all (fun caller => edges.contains (f.name, caller)) do
@@ -282,11 +313,16 @@ private def attach (r : Report) (g : Graph) (j : Json) : IO Report := do
 private def text (r : Report) : String := Id.run do
   let mut lines := #[s!"LLVOS {r.format}  {r.kind}  ABI {r.abi}  JIT {r.policy}"]
   lines := lines.push s!"  layout {(toJson r.layout).compress}  call locations {r.locations}"
-  let mut endName := ""
-  if let some p := r.parameter then
-    endName := "%" ++ p.name
-    let value := p.value.map toString |>.getD "unbound"
-    lines := lines.push s!"  @boot(i64 {endName})  {value}  minimum {p.minimum}"
+  let endName := fun id => "%" ++ (r.extents.toList.lookup id).getD "?"
+  if !r.parameters.isEmpty then
+    let signature := String.intercalate ", " (r.parameters.toList.map fun p => s!"{p.type} %{p.name}")
+    lines := lines.push s!"  @boot({signature})"
+    for p in r.parameters do
+      let value := (p.value.map fun n => match p.type with
+        | "f32" => ScalarType.f32.format n.toUInt64
+        | "f64" => ScalarType.f64.format n.toUInt64
+        | _ => toString n).getD "unbound"
+      lines := lines.push s!"    %{p.name}  {value}  minimum {p.minimum}"
   if let some q := r.prediction then
     lines := lines.push s!"  predicted rank {q.rank} of {q.size}  PIDs {q.pids}"
   for w in r.workers do
@@ -299,12 +335,18 @@ private def text (r : Report) : String := Id.run do
     let fn := if c.functions.isEmpty then "no local call" else String.intercalate ", " c.functions.toList
     let localPids := (c.pids.map (fun ids => s!"  PIDs {ids}")).getD ""
     let line := (c.line.map toString).getD "unknown"
-    lines := lines.push s!"  block {c.block}  site {c.site}  line {line}  {c.operation} worker {c.worker} -> {fn}{localPids}"
+    let callee := match c.kernel with
+      | some k =>
+        let params := k.params.toList.map fun (p : SliceParam) => s!"{p.mode} {p.ty}"
+        let all := params ++ k.uniform.toList.map toString
+        s!"{k.name.getD "unknown"}({String.intercalate ", " all})"
+      | none => s!"worker {c.worker.getD 0}"
+    lines := lines.push s!"  block {c.block}  site {c.site}  line {line}  {c.operation} {callee} -> {fn}{localPids}"
   for v in r.regions do
     let storage := if v.shared then "shared" else "distributed"
-    lines := lines.push s!"  block {v.block}  region {v.id}  {storage} {v.element}[{(v.count.map toString).getD endName}]"
+    lines := lines.push s!"  block {v.block}  region {v.id}  {storage} {v.element}[{(v.count.map toString).getD (endName v.id)}]"
   for l in r.loans do
-    let stop := (l.count.map (fun n => toString (l.first + n))).getD endName
+    let stop := (l.count.map (fun n => toString (l.first + n))).getD (endName l.region)
     let extra := match l.offsetRegister, l.windowCount with
       | some i, some n => s!"  window from %v{i} count {n}"
       | _, _ => ""

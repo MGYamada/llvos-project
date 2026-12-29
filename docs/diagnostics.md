@@ -1,6 +1,8 @@
 # Source checker diagnostics
 
 Run `llvos --check FILE.llo --json` to check one source file without MPI.
+Use `llvos --check - --json` to check a buffer on stdin. The
+[installed C/C++ and editor clients](sdk.md) use the same schema.
 The command prints one JSON object on stdout, including on failure.
 For example, run `llvos --check tests/invalid/partial-cotangent.llo --json`.
 
@@ -37,6 +39,9 @@ For `llvos --check examples/profile.llo --json`, a successful structural
 check also includes `"unbound":[{"name":"N","type":"i64"}]`. Append
 `--llvos-arg=N=512` to check that binding. A successful concrete check
 omits `unbound`. Neither check runs the program or reserves memory.
+For multiple parameters, `unbound` lists the declarations in source
+order. To check a concrete binding, supply every `--llvos-arg=NAME=VALUE`
+once. Supplying a partial list is an error.
 
 Use `status` and `code` for decisions. The English wording can change.
 Each diagnostic has a one-based `line` or `null` if no location applies,
@@ -136,7 +141,7 @@ reports line 10 and suggests `close %second`.
 | Missing file or failed lookup on only one host | Use `llvos-lli --llvos-broadcast FILE` if rank zero has the input. Use `llvos-lli --llvos-per-rank FILE` to check the local copy on every rank after MPI initialization. |
 | MPI startup timed out in automatic mode | Check other ranks for a failed lookup or ordinary LLVM input. Use the same explicit input mode on every rank. For slow startup, increase `LLVOS_MPI_START_TIMEOUT_SECONDS` from its default of 5. |
 | Expected distributed bitcode or a `define llo @boot` entry | For ordinary LLVM, drop the LLVOS-specific flag. Use `llvos-lli` for distributed input. If using an alias, check `command -v lli`. |
-| Missing, duplicate or unknown `@boot` argument | Pass exactly one `--llvos-arg=NAME=VALUE` using the [declared name](control.md#boot-parameters) without `%`. Omit it for `@boot()`. |
+| Missing, duplicate or unknown `@boot` argument | Pass one `--llvos-arg=NAME=VALUE` per [declared parameter](control.md#boot-parameters), without `%`. Omit these flags for `@boot()`. |
 | Parameter out of range or too small for a slice | Use an unsigned decimal from 1 through 2^60−1 that accommodates the indicated split or window. A later dynamic offset can still fail at runtime. |
 | Inconsistent global program or launch options | Check that all ranks use matching binaries, input, JIT policy, trace modes and launch settings, including the same boot argument even with `--llvos-broadcast`. |
 | Rank preparation failed | Inspect the rank and reason on stderr. Check placement, arena limits and write access to any JIT dump directory. No rank enters the program after a failed readiness vote. |

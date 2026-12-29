@@ -67,7 +67,7 @@ def packets (trace : Trace) (kind : String) (peer : Fin n) : List (Event × Even
 def headers (x : Transfer n) : List Event :=
   let packet := fun tag count offset span =>
     Event.mk "packet" x.step x.handle #[tag, count, x.owner.val, offset, span]
-  if x.right.group?.isSome then [packet 2 1 x.offset x.count]
+  if x.right.group?.isSome then [packet 2 x.contributionWords x.offset x.count]
   else (chunks x.offset x.count).map fun (offset, len) => packet 1 len offset len
 
 /-- Actual active endpoints of local, shared and RMA operations. Fences

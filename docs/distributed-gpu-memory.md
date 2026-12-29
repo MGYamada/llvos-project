@@ -2,7 +2,26 @@
 
 This document describes the long-term goal. The [v0.1.0 plan](v0.1.0.md)
 first implements the entire model with CPU allocations, host tasks, MPI and
-shared memory. CUDA implementation and hardware qualification come later.
+shared memory. See the [offline tool guide](device-codegen.md) for the
+implemented code generation, ownership proofs and synthetic event checks.
+
+## Release boundary
+
+**v0.1.x stays CPU-only.** Development, CI and release checks exclude
+physical device discovery, CUDA context creation and kernel execution
+on local and remote GPUs. CPU reference execution, proofs, replay,
+LLVM verification, PTX and Tile IR generation and offline assembly are
+permitted. Label their results as offline.
+
+**v0.2.0 requires real NVIDIA A100 evidence.** Keep
+[#42](https://github.com/MGYamada/llvos-project/issues/42) open until the
+required NVPTX runs pass on one and two A100s. Include a fill, absolute
+indices, a partial block, an empty shard, two disjoint writers, matching
+waits, rejected stale events and a Window spanning a moving boundary.
+Check rejection on insufficient capacity or missing routes. Attach the
+revision, commands, hardware and tool versions, actual route, transfer
+records, output comparisons and replay logs. A CPU fallback, a skipped
+test, a simulated receipt or a compiled artifact leaves this gate open.
 
 ## Goal and observable behavior
 

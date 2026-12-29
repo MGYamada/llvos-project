@@ -365,7 +365,7 @@ define llo @boot() {
             ("add i64 %nodes", "add i64 %rank", "rank-dependent worker input"),
             ("add i64 %nodes", "add i32 3", "type or dominance"),
             ("i64 %a, f64 0.25", "i64 %a, f64 %size", "one uniform"),
-            ("i64 %a, f64 0.25", "i64 %a, f64 %a", "require i64")]:
+            ("i64 %a, f64 0.25", "i64 %a, f64 %a", "conflicting types i64, f64")]:
         path.write_text(source.replace(old, new))
         _, error = run([c.compiler, "--check", path], env=c.env, success=False)
         check(reason in error, error)
