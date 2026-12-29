@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LLVOS VERSION 0.1.3 LANGUAGES C CXX)
+project(LLVOS VERSION 0.1.4 LANGUAGES C CXX)
 
 find_package(MPI REQUIRED COMPONENTS C)
 if(NOT MPI_C_VERSION STREQUAL "5.0")
@@ -273,7 +273,7 @@ if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME lean COMMAND "${LAKE}" test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
   add_test(NAME version COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/version.py" "${PROJECT_VERSION}")
+    "${CMAKE_SOURCE_DIR}/tests/version.py" "${PROJECT_VERSION}" "${tool_bin}" "${LLVM_VERSION}")
   add_test(NAME installation COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/installation.py" "${CMAKE_COMMAND}" "${CMAKE_BINARY_DIR}"
     "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
