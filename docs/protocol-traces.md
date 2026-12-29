@@ -8,7 +8,7 @@ rank that owns PID zero?
 ## Capture and check
 
 Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and rebuild the program with adapter ABI 11. Use a fresh private directory
+and rebuild the program with adapter ABI 12. Use a fresh private directory
 visible to all ranks. Files contain the checked image and application values.
 For offline integer replay, the checker accepts complete version 9, 8, 7, 6 and 5 images
 and programs expressible in version 4 or, for Flat and ring layouts,

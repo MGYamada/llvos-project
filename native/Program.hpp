@@ -6,7 +6,7 @@
 
 namespace llvos {
 
-inline constexpr unsigned adapterVersion = 11;
+inline constexpr unsigned adapterVersion = 12;
 
 // At launch the canonical template becomes a binding, which is also
 // the identity used by trace replay. Bindings are never written to bitcode.

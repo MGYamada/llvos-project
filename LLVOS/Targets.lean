@@ -48,7 +48,7 @@ def save (src output : String) (bytes : ByteArray) (metadata : List (String × J
       unless info.type == .file do throw <| IO.userError s!"output {file} must be a regular file"
       if src != "-" && (← IO.FS.realPath src) == (← IO.FS.realPath file) then
         throw <| IO.userError "refusing to overwrite the input program"
-  let fields := [("version", toJson 1), ("adapter", toJson 11), ("llvm", toJson "23.1.7"),
+  let fields := [("version", toJson 1), ("adapter", toJson adapterVersion), ("llvm", toJson "23.1.7"),
     ("bytes", toJson bytes.size)]
   -- Stage both files next to their destinations. Replacing a directory
   -- entry by rename also preserves the source behind a hard link.

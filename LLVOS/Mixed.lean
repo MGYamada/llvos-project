@@ -3,6 +3,7 @@ module
 public import LLVOS.Reader
 public import LLVOS.Boot
 public import LLVOS.SSA.Inline
+public import LLVOS.Kernel.Parse
 
 public section
 
@@ -15,6 +16,7 @@ structure Source where
   source : Parser.Source
   protocols : List Line := []
   parameters : Array Control.Parameter := #[]
+  kernels : List (String × SliceKernel) := []
 
 private def bootParameters (head : Line) : Except Diagnostic (Array Control.Parameter) := head.check do
   let bad := diagnostic .syntaxError "expected 'define llo @boot() {' or a comma-separated list of typed @boot parameters"
@@ -121,7 +123,8 @@ private def dialectLines (lines boot : List Line) : Std.HashSet Nat := Id.run do
   for l in lines do
     if l.words.head? == some "define" then
       begin := some l.number
-      dialect := l.words[2]?.any (paired.contains ·) && l.words.contains ","
+      dialect := l.words[1]? == some "kernel" ||
+        (l.words[2]?.any (paired.contains ·) && l.words.contains ",")
     let some fromLine := begin | continue
     if l.words.contains "f32" || l.words.contains "f64" ||
         (l.words[1]? == some "=" && l.words[2]?.any (["eq", "ult"].contains ·)) then dialect := true
@@ -169,7 +172,7 @@ private def workerError? (d : Diagnostic) (lines : List Line) : Option Diagnosti
 /-- LLO-only files need no external LLVM reader. Otherwise remove exactly
     the top-level LLO lines, leaving blank lines at the original locations.
     The rest is one LLVM module, including unused helpers and metadata. -/
-def parse (text : String) (nativeBin : Option System.FilePath := none) : IO (Except Diagnostic Source) := do
+private def parseModule (text : String) (nativeBin : Option System.FilePath) : IO (Except Diagnostic Source) := do
   let legacy := Parser.parseWithReturn text
   if let .ok src := legacy then return .ok { source := src }
   let lines := Parser.tokenize (Reader.visible text)
@@ -210,13 +213,25 @@ def parse (text : String) (nativeBin : Option System.FilePath := none) : IO (Exc
     | .ok base =>
       if parameters.isEmpty && protocol.isEmpty && !(body.any fun l => ["br", "switch"].contains (l.words.headD "")) then
         return legacy.map (fun s => { source := s })
-      return .ok ⟨{ base with boot := body }, protocol, parameters⟩
+      return .ok ⟨{ base with boot := body }, protocol, parameters, []⟩
     | .error d => pure (workerError? d lines)
   let parsed := Parser.parse (String.intercalate "\n" layout.toList ++ stub)
   let .ok base := parsed | return parsed.map (fun s => { source := s })
   let ir ← Reader.canonical (String.intercalate "\n" llvm.toList) fallback nativeBin
   return do
     let imported ← importUsed { base with boot := body } (← ir)
-    return ⟨imported, protocol, parameters⟩
+    return ⟨imported, protocol, parameters, []⟩
+
+def parse (text : String) (nativeBin : Option System.FilePath := none) : IO (Except Diagnostic Source) := do
+  let (rest, kernels) ← match SliceKernel.extract text with
+    | .error d => return .error d
+    | .ok pair => pure pair
+  let parsed ← parseModule rest nativeBin
+  return do
+    let p ← parsed
+    for (name, _) in kernels do
+      if name == "@boot" || p.source.workers.any (·.1 == name) then
+        throw <| diagnostic .duplicateName s!"duplicate worker or kernel {name}" [name]
+    return {p with kernels}
 
 end LLVOS.Mixed

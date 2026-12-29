@@ -39,7 +39,7 @@ def Choice.check (c : Choice) : Except String Unit := do
     allowed, relative to launches, waits, releases and other observations. -/
 inductive Action where
   | resource (op : Op)
-  /-- One scalar input to a launch or spawn, evaluated at this site. The
+  /-- One scalar input to a launch, spawn or window addition. The
       template carries literal zero so the normal resource checker applies. -/
   | apply (op : Op) (arg : SSA.Value)
   /-- The checked loan covers the whole slice. Only the concrete read
@@ -66,12 +66,27 @@ def Action.scalar : Action → Bool
 def setArgument (op : Op) (value : UInt64) : Option Op :=
   match op with
   | .spawn i k (.lit 0) t => some (.spawn i k (.lit value) t)
+  | .memory (.add id users (.lit 0)) => some (.memory (.add id users (.lit value)))
+  | .memory (.dispatch id k (some 0)) => some (.memory (.dispatch id k (some value)))
   | .memory (.launch i v k (some 0)) => some (.memory (.launch i v k (some value)))
   | .memory (.stencil i v src s) =>
     if s.uniform? == some 0 then
       let args := s.args.map fun a => if a == .uniform 0 then .uniform value else a
       some (.memory (.stencil i v src { s with args }))
     else none
+  | _ => none
+
+/-- All occurrences of the uniform slot share one word. siteTypes also
+    verifies the parameter types and the width of the encoded template. -/
+def argumentType? (workers : Array Worker) (types : Array ScalarType) (op : Op) : Option ScalarType := do
+  match op with
+  | .memory (.add id ..) => types[id]?
+  | .memory (.dispatch _ k _) => k.uniform
+  | .spawn _ k .. | .memory (.launch _ _ k _) => return (← workers[k]?).input
+  | .memory (.stencil _ _ _ s) =>
+    let w ← workers[s.worker]?
+    let i ← (s.inputs w).findIdx? (· matches .uniform _)
+    w.params[i]?
   | _ => none
 
 structure Edge where
@@ -122,10 +137,15 @@ def fresh : Op → Option Nat
   | .memory op =>
     match op with
     | .alloc v => some v.region
-    | .startRead i .. | .stencil i .. | .launch i .. | .borrow i ..
+    | .startRead i .. | .stencil i .. | .launch i .. | .borrow i .. | .lend i ..
     | .sum _ i | .shardSum _ i => some i
     | _ => none
   | _ => none
+
+def argumentSite? (op : Op) : Option Nat :=
+  match op with
+  | .memory (.add id ..) | .memory (.dispatch id ..) => some id
+  | _ => fresh op
 
 /-- One slot mapping for all references, including implicit accumulation
     group identities, input reads, field arguments and launch destinations. -/
@@ -155,6 +175,13 @@ def rename (f : Nat → Nat) (op : Op) : Op :=
         | .accumulate id => .accumulate (f id)
         | r => r
       .borrow (f i) { w with view := view w.view, right }
+    | .lend i w =>
+      let right := match w.right with
+        | .accumulate id => .accumulate (f id)
+        | r => r
+      .lend (f i) { w with view := view w.view, right }
+    | .dispatch i k x => .dispatch (f i) k x
+    | .reclaim i commit => .reclaim (f i) commit
     | .sum i d => .sum (f i) (f d)
     | .put i x => .put (f i) x
     | .add i u x => .add (f i) u (arg x)

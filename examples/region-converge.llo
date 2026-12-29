@@ -14,10 +14,6 @@ define f64 @residual(f64 %neighbors, f64 %center) {
   %square = fmul f64 %d, %d
   ret f64 %square
 }
-define i64 @small(f64 %x) {
-  %ok = fcmp olt f64 %x, 0.0001
-  ret i64 %ok
-}
 define llo @boot() {
 entry:
   %a = alloc f64 9 across all
@@ -35,10 +31,7 @@ loop:
   %w = borrow.window read %d on 2
   %norm = window.sum f64 %w on all
   close %w
-  %test = spawn @small(f64 %norm) on all
-  %flags = wait %test
-  %votes = reduce.add i64 %flags on all
-  %stop = icmp eq i64 %votes, %nodes
+  %stop = fcmp olt f64 %norm, 0.0001
   %j = add i64 %i, 1
   br i1 %stop, label %done, label %loop
 done:

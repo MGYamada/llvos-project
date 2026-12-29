@@ -81,7 +81,7 @@ def floating(path):
     region = "%x = alloc f32 4 across all"
     for op, hint in [("%k = launch @identity(i64 %index) write %x", "f32"),
                      ("%k = launch @fp(f64 1.0) write %x", "f32"),
-                     ("%w = borrow.window add %x on 0", "window.load"),
+                     ("%w = borrow.window write %x on 0", "window.load"),
                      ("%s = shard.sum i64 %x", "window.load")]:
         problem(source(region, op), 7, hint)
     problem(source(region, "%w = borrow.window read %x on 0", "%v = window.load f32 %w"),
@@ -304,7 +304,8 @@ def parameters(path):
     d, = report("rejected", path, "--llvos-arg=length=5", "--llvos-arg=length=5")
     check(d["code"] == "duplicate-name", d)
     for old, new, line, reason in [
-            ("i64 %length)", "f64 %length)", 2, "type-mismatch"),
+            ("i64 %length)", "f16 %length)", 2, "type-mismatch"),
+            ("i64 %length)", "f64 %length)", 3, "type-mismatch"),
             ("%length)", "%length, i64 %length)", 2, "duplicate-name"),
             ("%length)", "%length, i64 %other,)", 2, "syntax"),
             ("%length)", "%size)", 2, "duplicate-name"),

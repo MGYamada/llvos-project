@@ -132,7 +132,61 @@ private def transfer (syn : Syntax) (idx : SSA.Index) (pred dest : Nat)
     throw <| mismatch label "owner or loan"
   return (result, ⟨dest, moves, drops⟩)
 
-private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : Context)
+private def launchKernel (s : Verify.State) (kernels : List (String × SliceKernel))
+    (job fn : String) (args : SliceKernel.Arguments) (dynamic : Bool) :
+    Except Diagnostic Verify.State := do
+  let some k := kernels.lookup fn | throw <| diagnostic .unknownWorker s!"unknown slice kernel {fn}" [fn]
+  unless k.params.size == args.params.size && k.uniform == args.scalar.map Prod.fst do
+    throw <| diagnostic .typeMismatch s!"incorrect argument list for kernel {fn}" [fn]
+  let mut c := s.context
+  c.fresh job
+  let first := c.next
+  let mut code := s.code
+  let mut count := none
+  for p in k.params, actual in args.params, src in args.names, i in [:k.params.size] do
+    unless actual == p do
+      throw <| diagnostic .typeMismatch
+        s!"{fn} argument {i+1} requires {p.mode} {p.ty}, got {actual.mode} {actual.ty}" [src]
+    let v ← c.view src
+    Parser.requireType p.ty v.ty src [src]
+    if p.mode != .read then
+      if let some len := count then
+        if len != v.count then throw <| diagnostic .invalidRange "kernel outputs must have equal lengths" [src]
+      count := some v.count
+    let right : Right := match p.mode with
+      | .read => .read
+      | .write => .write
+      | .add => .accumulate (c.epoch v.region true)
+    c.available ⟨v, right⟩
+    let w : Window := ⟨v, .all, right, .kernel⟩
+    c ← c.event .start
+    code := code.push (.memory (.lend c.next w))
+    c := (c.withType v.ty).set (Verify.kernelKey i job) (.window c.next w)
+    c := { c with next := c.next + 1 }
+  let mut scalar := none
+  if let some (ty, x) := args.scalar then
+    if dynamic then scalar := some 0
+    else
+      if x.startsWith "%" then throw <| diagnostic .invalidReference s!"expected a uniform {ty} register, got {x}" [x]
+      scalar := some (← Parser.typedLiteral ty x)
+  return {s with context := c, code := code.push (.memory (.dispatch first k scalar))}
+
+/-- A wait returns every named argument in declaration order. An earlier
+    additive return retains its loan until the last contributor waits. -/
+private def waitKernel (s : Verify.State) (job : String) : Except Diagnostic Verify.State := do
+  let mut c := s.context
+  let mut code := s.code
+  for i in [:c.next] do
+    let key := Verify.kernelKey i job
+    let some (.window ..) := c.env.lookup key | break
+    let (next, .memory (.close id commit)) ← c.close key |
+      throw <| diagnostic .resourceState s!"invalid kernel loan for {job}"
+    c := next
+    code := code.push (.memory (.reclaim id commit))
+  return {s with context := c, code}
+
+private def visit (source : Parser.Source) (kernels : List (String × SliceKernel))
+    (steps : Array (Nat × Step)) (ctx : Context)
     (parameters : Array Parameter) (initialShape : Shape) :
     Except Diagnostic (Verify.State × Array Action × Shape) := do
   let mut state : Verify.State := { context := ctx }
@@ -144,8 +198,8 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
   for (n, step) in steps do
     match step with
     | .scalar a => actions := actions.push a
-    | .read field pid =>
-      let (id, _) ← (state.context.typedField field .i64).mapError (·.onLine n)
+    | .read field pid ty =>
+      let (id, _) ← (state.context.typedField field ty).mapError (·.onLine n)
       actions := actions.push (.read id pid)
     | .resource l arg =>
       let mut l := l
@@ -177,7 +231,16 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
           actions := actions.push (.readRange id w reg count n)
           emitted := emitted + 1
           continue
-      state ← Verify.step source state l
+      if let job :: "=" :: "launch" :: fn :: "(" :: rest := l.words then
+        if let ")" :: rev := rest.reverse then
+          let args ← l.check (SliceKernel.arguments rev.reverse)
+          state ← l.check (launchKernel state kernels job fn args arg.isSome)
+        else state ← Verify.step source state l
+      else if let ["wait", job] := l.words then
+        if state.context.env.lookup (Verify.kernelKey 0 job) matches some (.window ..) then
+          state ← l.check (waitKernel state job)
+        else state ← Verify.step source state l
+      else state ← Verify.step source state l
       if !parameters.isEmpty then
         -- Split/merge operations disappear from numeric code. A split
         -- must still yield two nonempty slices after binding.
@@ -194,6 +257,7 @@ private def visit (source : Parser.Source) (steps : Array (Nat × Step)) (ctx : 
           state ← Verify.step source state ⟨n, ["stencil return", key]⟩
       for h : k in [emitted:state.code.size] do
         if let .print id := state.code[k] then actions := actions.push (.observe id)
+        else if state.code[k] matches .memory (.lend ..) then actions := actions.push (.resource state.code[k])
         else if let some x := arg then actions := actions.push (.apply state.code[k] x)
         else actions := actions.push (.resource state.code[k])
       emitted := state.code.size
@@ -260,13 +324,17 @@ private def locate (syn : Syntax) (idx : SSA.Index) (code : Code) (msg : String)
       let mut pos := 1
       for (n, step) in syn.steps[index]! do
         if let .resource l (some (.reg id)) := step then
-          unless SSA.available defs idx index pos (.int 64) (.reg id) do
-            let words := (b.body.find? (·.number == n)).map (·.words) |>.getD l.words
+          let words := (b.body.find? (·.number == n)).map (·.words) |>.getD l.words
+          let offset := l.words.contains "borrow.window"
+          let operand := words.findIdx (fun x => syn.registers[x]? == some id)
+          let ty := if offset then ScalarType.i64 else
+            (Parser.scalarType (words[operand-1]?.getD "")).toOption.getD .i64
+          unless SSA.available defs idx index pos (.ofScalar ty) (.reg id) do
             let name := (words.find? fun x => syn.registers[x]? == some id).getD ""
-            let role := if l.words.contains "borrow.window" then "window offset" else "worker input"
+            let role := if offset then "window offset" else "worker input"
             return ((diagnostic .typeMismatch
-              s!"{role} {name} requires a dominating i64 register (type or dominance)" [name]
-              (some s!"Define {name} as an i64 before this instruction on every incoming path")).onLine n).single
+              s!"{role} {name} requires a dominating {ty} register (type or dominance)" [name]
+              (some s!"Define {name} as {ty} before this instruction on every incoming path")).onLine n).single
         if step.definesRegister then pos := pos + 1
   if msg.startsWith "rank-dependent worker input" || msg.startsWith "rank-dependent window offset" then
     -- Only on rejection, recover the first marked argument from the same
@@ -314,8 +382,11 @@ private def invalidSSA (syn : Syntax) (source : Parser.Source) (msg : String) : 
         if let some defn := defs[id]?.join then
           if defn.ty != .int 1 then
             let name := loc.term.words[2]!
-            return ((diagnostic .typeMismatch s!"branch condition {name} is an {defn.ty} register, expected i1" [name]
-              (some s!"Compare it first with '%cond = icmp ne {defn.ty} {name}, 0', then use 'br i1 %cond'")).onLine loc.term.number).single
+            let (ty, compare) := match defn.ty with
+              | .int _ => (toString defn.ty, "icmp ne")
+              | .fp t => (toString t, "fcmp one")
+            return ((diagnostic .typeMismatch s!"branch condition {name} has type {ty}, expected i1" [name]
+              (some s!"Compare it first with '%cond = {compare} {ty} {name}, 0', then use 'br i1 %cond'")).onLine loc.term.number).single
       return (d.onLine loc.term.number).single
   return d.single
 
@@ -328,7 +399,7 @@ private def compileShape (s : Mixed.Source) : Except Diagnostics (Checked × Sha
   let mut shape := Shape.start s.parameters
   for i in idx.order do
     let some ctx := entries[i]! | throw (diagnostic .resourceState "missing block state").single
-    let (s', actions, updated) ← (visit s.source syn.steps[i]! {ctx with next} s.parameters shape).mapError fun d => Id.run do
+    let (s', actions, updated) ← (visit s.source s.kernels syn.steps[i]! {ctx with next} s.parameters shape).mapError fun d => Id.run do
       if let some l := syn.locations[i]!.body.find? (fun l => d.line == some l.number) then
         if let ["print", "i64", name] := l.words then
           if syn.registers.contains name && ctx.env.lookup name == none then
@@ -358,7 +429,7 @@ private def compileShape (s : Mixed.Source) : Except Diagnostics (Checked × Sha
     choices := s.protocols.toArray.map fun l => ⟨l.number, l.words[1]!⟩
     blocks := syn.locations.map fun b => ⟨b.term.number, b.name⟩
     extracts := syn.steps.map fun steps => steps.filterMap fun
-      | (line, .read field (some _)) => some ⟨line, field⟩
+      | (line, .read field (some _) _) => some ⟨line, field⟩
       | _ => none
   }
   return ({ p with source }, shape)

@@ -65,7 +65,7 @@ def main(cmake, build, llvm, mpi):
         text, _ = invoke("llvos", "doctor", "--help")
         check("--profile" in text and "application" in text, text)
         invoke("llvos", "doctor", "--profile", "unknown", success=False, expected_exit=1)
-        check(report["adapter"]["detail"] == "ABI 11" and report["LLVM library"]["detail"] == "23.1.7"
+        check(report["adapter"]["detail"] == "ABI 12" and report["LLVM library"]["detail"] == "23.1.7"
               and report["MPI library"]["detail"].startswith("MPI 5.0"), report)
         check(all(Path(report[name]["path"]).is_relative_to(prefix)
                   for name in ("llvos", "llvos-lli", "llvos-as", "llvos-link", "llvos-tool", "libllvos_runtime.a")), report)

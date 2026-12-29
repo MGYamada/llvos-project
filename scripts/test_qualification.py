@@ -39,15 +39,19 @@ class QualificationTests(unittest.TestCase):
         control = Campaign.schedule(4)
         inputs = Campaign.schedule(5)
         extents = Campaign.schedule(6)
+        linked_jobs = Campaign.schedule(7)
         current = Campaign.schedule(SUITE)
-        self.assertEqual(tuple(map(len, (original, previous, floating, control, inputs, extents, current))),
-                         (62, 73, 77, 82, 87, 91, 101))
+        self.assertEqual(tuple(map(len, (original, previous, floating, control, inputs, extents, linked_jobs, current))),
+                         (62, 73, 77, 82, 87, 91, 101, 104))
         self.assertEqual(previous[:62], original)
         self.assertEqual(floating[:73], previous)
         self.assertEqual(control[:77], floating)
         self.assertEqual(inputs[:82], control)
         self.assertEqual(extents[:87], inputs)
-        self.assertEqual(current[:91], extents)
+        self.assertEqual(linked_jobs[:91], extents)
+        self.assertEqual(current[:101], linked_jobs)
+        self.assertEqual(current[101:], [(name, name, (2, 1), None, {})
+                                         for name in ("gradient-descent", "matmul", "tensor-contract")])
         self.assertEqual([(key, opts["delivery"], opts.get("veto")) for key, *_, opts in inputs[82:]],
                          [("lli", "source", None), ("lli", "bitcode", None),
                           ("lli", "missing", "input"), ("lli", "corrupt", "input"),
@@ -62,7 +66,7 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual([(k, opts["cache"], opts["binding"]) for k, *_, opts in runs], [
                 ("parameters-" + suffix, status, values) for status, values in
                 [("miss", [5, 3, 7, 1]), ("hit", [5, 3, 7, 1]), ("miss", [1, 8, 23, 0])]])
-        self.assertEqual(current[99:], [
+        self.assertEqual(linked_jobs[99:], [
             ("device-split-lli", "device-split", (1, 1), None, dict(delivery="bitcode", length=n))
             for n in (513, 515)])
         self.assertEqual([(name, slots, probe, opts.get("policy"))

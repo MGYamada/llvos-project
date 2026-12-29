@@ -9,6 +9,13 @@ public section
 namespace LLVOS.SSA.Text
 open Parser (Line)
 
+/-- LLO and LLVM IR share the numeric SSA grammar, with different names
+    for the IEEE formats. Do not extend the LLVM reader's vocabulary. -/
+def numericToken : String → String
+  | "f32" => "float"
+  | "f64" => "double"
+  | other => other
+
 abbrev Names := Std.HashMap String Nat
 
 structure Block where
@@ -130,7 +137,8 @@ def predicate? : String → Option Predicate
   | _ => none
 
 def scalar (op : String) : Bool :=
-  (binary? op).isSome || ["icmp", "select", "zext", "trunc", "sext"].contains op
+  (binary? op).isSome || (Parser.fpOp? op).isSome ||
+    ["icmp", "select", "zext", "trunc", "sext", "fcmp", "sqrt", "uitofp", "fpext", "fptrunc"].contains op
 
 def expr (regs : Names) (rhs : List String) : Except Diagnostic Expr := do
   match rhs with

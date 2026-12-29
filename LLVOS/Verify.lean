@@ -274,18 +274,24 @@ def openInGroup (group : Nat) (entry : String × Binding) : Bool :=
   | .window _ other => other.right.group? == some group
   | _ => false
 
+def kernelKey (i : Nat) (job : String) := s!"kernel {i} {job}"
+
+def visibleJob (job : String) := (job.splitOn " ").getLast?.getD job
+
 def Context.uncommitted (c : Context) (w : Window) (message : String) : Diagnostic :=
   let handles := w.right.group?.toList.flatMap fun group =>
     (c.env.loans.filter (openInGroup group)).map Prod.fst
-  prerequisite .uncommittedEpoch message "close" handles
+  if w.route == .kernel then
+    prerequisite .uncommittedEpoch message "wait" (handles.map visibleJob).eraseDups
+  else prerequisite .uncommittedEpoch message "close" handles
 
 def Context.available (c : Context) (loan : Loan) : Except Diagnostic Unit := do
   let some (name, b) := c.env.loans.find? (conflicts loan) | return ()
   let range := s!"range [{loan.view.first},{loan.view.stop})"
   if let .returned _ w := b then
     throw <| c.uncommitted w s!"{range} still belongs to an uncommitted accumulation epoch"
-  let name := match b with | .inputRead _ _ job => job | _ => name
-  let action := match b with | .window .. => "close" | _ => "wait"
+  let name := match b with | .inputRead _ _ job => job | _ => visibleJob name
+  let action := match b with | .window _ w => if w.route == .kernel then "wait" else "close" | _ => "wait"
   throw <| prerequisite .loanConflict s!"{range} conflicts with {name}" action [name]
 
 def Context.view (c : Context) (v : String) : Except Diagnostic Slice := do
@@ -315,9 +321,9 @@ def Context.define (c : Context) (name : String) (b : Binding) : Except Diagnost
 
 /-- The first additive borrow issues an identity. Further contributors on
     this allocation join that epoch until the last handle closes. -/
-def Context.epoch (c : Context) (region : Nat) : Nat :=
+def Context.epoch (c : Context) (region : Nat) (kernel := false) : Nat :=
   (c.env.loans.findSome? fun (_, b) => match b with
-    | .window _ w => if w.view.region == region then w.right.group? else none
+    | .window _ w => if w.view.region == region && (w.route == .kernel) == kernel then w.right.group? else none
     | _ => none).getD c.next
 
 def Binding.settle (group : Nat) : Binding → Binding
@@ -390,9 +396,9 @@ def windowSpec (c : Context) (layout : Layout) (v : Slice) (access : String)
     | ["via", "rma"] => pure Route.rma
     | ["via", "shared"] => pure Route.shared
     | _ => throw <| diagnostic .windowMode "expected via local, shared, rma or messages"
-  if v.ty.isFloat && right != .read then
-    throw <| diagnostic .typeMismatch "floating windows require read access" []
-      (some s!"Use 'borrow.window read %region from OFFSET count 1 on PID' and 'window.load {v.ty} %w'")
+  if v.ty.isFloat && right == .write then
+    throw <| diagnostic .typeMismatch "floating windows require read or add access" []
+      (some s!"Use 'window.load {v.ty}' on a read window, 'window.add {v.ty}' on an additive window, or 'launch' to overwrite")
   let w : Window := ⟨range.val, user, right, route⟩
   w.checkMode.mapError (diagnostic .windowMode ·)
   return ⟨w, range.property⟩
@@ -438,7 +444,7 @@ def forms : String → List String
   | "window.load" => ["%v = window.load TYPE %w"]
   | "window.sum" => ["%v = window.sum TYPE %w"]
   | "window.put" => ["window.put i64 LITERAL to %w"]
-  | "window.add" => ["window.add i64 ARG to %w"]
+  | "window.add" => ["window.add TYPE ARG to %w"]
   | "close" => ["close %w"]
   | "spawn" => ["%g = spawn @worker(i64 ARG) on PID_OR_ALL", "%g = spawn @worker(f32 ARG) on PID_OR_ALL",
       "%g = spawn @worker(f64 ARG) on PID_OR_ALL"]
@@ -524,9 +530,7 @@ def bulk (p : Parser.Source) (c : Context) (b : Parser.Bulk) : Except Diagnostic
     let arg ← match a.kind with
       | .index => pure a.kind
       | .literal _ => pure <| Element.literal (← Parser.typedLiteral t a.value)
-      | .uniform _ => do
-        unless t == .i64 do throw <| diagnostic .typeMismatch "uniform bulk arguments require i64"
-        pure a.kind
+      | .uniform _ => pure a.kind
       | .output => do
         Parser.requireType t dst.ty b.dst [b.dst]
         pure a.kind
@@ -609,11 +613,11 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
     let (id, _) ← c.window win .write
     return .put id (← literalArg value "window.put takes a literal")
   | ["window.add", ty, value, "to", win] =>
-    memoryType "window.add" ty
     let some (.window id w) := c.env.lookup win |
       throw <| diagnostic .invalidReference s!"expected an open window, got {win}" [win]
     unless w.right.group?.isSome do throw <| wrongRight win w.right "add"
-    return .add id w.user (← argument c w.user value "window borrower" .i64)
+    Parser.requireType w.view.ty (← Parser.scalarType ty) win [win]
+    return .add id w.user (← argument c w.user value "window borrower" w.view.ty)
   | ["close", win] => return .close win
   | [v, "=", "spawn", fn, "(", ty, x, ")", "on", place] =>
     let (worker, w) ← findWorker p fn
@@ -655,7 +659,7 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
         (some "Provide one value per logical PID on each side")
     if ty.isFloat then return .fpField v left right ty (if op == "field.add" then .add else .mul)
     return .fieldAdd v left right
-  | ["broadcast root", v, root] =>
+  | ["broadcast root", v, root, _] =>
     let (id, _, _) ← c.field root
     return .broadcast v id (c.typeOf id)
   | [v, "=", "reduce.add", ty, src] =>
@@ -671,8 +675,6 @@ def resolve (p : Parser.Source) (c : Context) (words : List String) :
 
 /-- Reserved, unspellable key for the read half of a stencil. -/
 def inputKey (job : String) := "input " ++ job
-
-def visibleJob (job : String) := (job.splitOn " ").getLast?.getD job
 
 /-- Apply precisely one checked source step, including erased operations. -/
 def execute (layout : Layout) (c : Context) : Instruction → Except Diagnostic (Context × Option Op)
@@ -872,8 +874,11 @@ def Context.leftover (c : Context) (readers : Std.HashMap String (List String))
   | .inputRead .. => none -- the task itself identifies the missing wait
   | .pending .. => some <| prerequisite .unjoinedOperation
       s!"unjoined operation {name} at ret void" "wait" [name]
-  | .window .. => some <| prerequisite .unclosedWindow
-      s!"unclosed window {name} at ret void" "close" [name]
+  | .window _ w =>
+    if w.route == .kernel then
+      if name != kernelKey 0 (visibleJob name) then none else
+      some <| prerequisite .unjoinedOperation s!"unjoined kernel {visibleJob name} at ret void" "wait" [visibleJob name]
+    else some <| prerequisite .unclosedWindow s!"unclosed window {name} at ret void" "close" [name]
   | .returned _ w =>
     let d := c.uncommitted w s!"uncommitted contributions from {name} at ret void"
     some { d with names := name :: d.names }

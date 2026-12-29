@@ -338,7 +338,7 @@ def bootLines (lines : List Line) : List Line := Id.run do
       -- release the temporary as soon as all PIDs have its exact bits.
       let root := "root " ++ dst
       out := out.push { line with words := [root, "=", op, ty, src] }
-      out := out.push { line with words := ["broadcast root", dst, root] }
+      out := out.push { line with words := ["broadcast root", dst, root, ty] }
       out := out.push { line with words := ["release", root] }
     | _ => for expanded in expand line do out := out.push expanded
   return out.toList

@@ -37,7 +37,7 @@ private def usage := version ++ "\n\n" ++
   "Run with mpiexec -n SIZE llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE.\n" ++
   "For define llo @boot(), use mpirun -np SIZE (MPI standard 5.0).\n" ++
   "For @boot(i64 %N), pass --llvos-arg=N=512 to execution, inspection and replay.\n" ++
-  "For typed @boot parameters (i1..i64), repeat --llvos-arg=NAME=VALUE for each.\n" ++
+  "For typed @boot parameters (i1..i64, f32, f64), repeat --llvos-arg=NAME=VALUE for each.\n" ++
   "Without a value --check verifies only the structure. Link before binding.\n" ++
   "Device plans, trace checks and code generation are offline only in v0.1.x.\n" ++
   "Use the same LLVOS_PLACEMENT, LLVOS_HOST_LIMIT_BYTES and LLVOS_WINDOW_DISABLE\n" ++

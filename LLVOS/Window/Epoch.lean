@@ -78,7 +78,18 @@ def declarations (ops : Array Op) : Declarations :=
     match op with
     | .memory (.alloc v) => table.setIfInBounds v.region (some (.alloc v))
     | .memory (.borrow id w) => table.setIfInBounds id (some (.borrow id w))
+    | .memory (.lend id w) => table.setIfInBounds id (some (.lend id w))
     | _ => table
+
+/-- Dynamic IDs increase in issue order, even on repeated visits to the
+    same source launch. Only the last return publishes an additive group. -/
+def kernelGroup (table : Declarations) (id : Nat) (w : Window) : Array (Nat × Window) :=
+  match w.right.group? with
+  | none => #[(id, w)]
+  | some group => table.filterMap fun op => match op with
+    | some (.lend key other) =>
+      if other.right.group? == some group then some (key, other) else none
+    | _ => none
 
 def windowAt (table : Declarations) (id : Nat) : Option Window :=
   match table[id]?.join with

@@ -54,7 +54,7 @@ private def linked (dir : FilePath) : IO (Array Check) := do
     let [abi, llvm, llvmPath, mpi, mpiPath, library] ← probe runner #["--llvos-probe"]
       | throw <| IO.userError "incompatible runtime probe"
     return #[
-      check "adapter" runner (abi == "11") s!"ABI {abi}" reinstall,
+      check "adapter" runner (abi == toString adapterVersion) s!"ABI {abi}" reinstall,
       check "LLVM library" llvmPath (llvm == llvmVersion) llvm runtimeFix,
       check "MPI library" mpiPath (mpi == "5.0") s!"MPI {mpi}, {library}" runtimeFix]
   catch e =>
@@ -154,7 +154,7 @@ private def toolChecks (config : FilePath) (profile : String) : IO (Array Check)
     let library := if installed then prefixDir / "lib" / "libllvos_check.a" else root / "libllvos_check.a"
     items := items.push (check "libllvos_check.a" library (← archive library) "checking API v1" sdk)
     let plugin := root / "LLVOSPass.so"
-    items := items.push (check "LLVOSPass.so" plugin (← file plugin) "rank ABI 11" sdk)
+    items := items.push (check "LLVOSPass.so" plugin (← file plugin) s!"rank ABI {adapterVersion}" sdk)
     if installed then
       for header in ["check.h", "check.hpp"] do
         let path := prefixDir / "include" / "llvos" / header

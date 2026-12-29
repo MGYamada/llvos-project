@@ -130,8 +130,15 @@ private def memory (d : Protocol.Direct S n) (s : Window.Schedule d ops)
     out := out.push ⟨"task-wait", i, id, #[]⟩
     if v.shared then out := out.push ⟨"domain-sync", i, v.region, #[v.region]⟩
     out := out.push ⟨"task-done", i, id, #[count, v.count]⟩
-  | .borrow id w =>
+  | .borrow id w | .lend id w =>
     out := out.push ⟨"window", i, id, #[w.view.region, rightCode w.right, w.right.group?.getD 0]⟩
+  | .reclaim id last =>
+    if last then
+      let some (.lend _ w) := decls[id]?.join | throw "unknown kernel argument"
+      if w.view.shared && w.right != .read then
+        out := out.push ⟨"domain-sync", i, w.view.region, #[w.view.region]⟩
+      for (key, _) in Window.kernelGroup decls id w do out := out.push ⟨"unwindow", i, key, #[]⟩
+    out := out.push ⟨"closed-window", i, id, #[last.toNat]⟩
   | .free id =>
     let some (.alloc v) := decls[id]?.join | throw "unknown arena"
     if v.shared then

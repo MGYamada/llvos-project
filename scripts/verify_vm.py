@@ -96,8 +96,8 @@ def verify(root, name):
             all("first" in series and len(series["repetitions"]) == meta["samples"]
                 for series in timing["series"].values()), "Incomplete Linux measurements")
     report = json.loads((campaign / "report.json").read_text())
-    require(report["complete"] and report.get("suite") == 7 and len(report["jobs"]) == 101,
-            "Expected all 101 jobs from VM suite 7")
+    require(report["complete"] and report.get("suite") == 8 and len(report["jobs"]) == 104,
+            "Expected all 104 jobs from VM suite 8")
     require([job.get("delivery") for job in report["jobs"][82:87]] ==
             ["source", "bitcode", "missing", "corrupt", "deployed"], "Missing distributed toolchain jobs")
     require([(job["binary"], job.get("length")) for job in report["jobs"][87:91]] ==
@@ -110,8 +110,10 @@ def verify(root, name):
                     ("parameters-" + suffix, state, values) for state, values in
                     (("miss", [5, 3, 7, 1]), ("hit", [5, 3, 7, 1]), ("miss", [1, 8, 23, 0]))],
                 "Missing separate linking or typed argument cache jobs")
-    require([(job["binary"], job.get("length")) for job in report["jobs"][99:]] ==
+    require([(job["binary"], job.get("length")) for job in report["jobs"][99:101]] ==
             [("device-split-lli", n) for n in (513, 515)], "Missing moving boundary CPU jobs")
+    require([job["binary"] for job in report["jobs"][101:]] ==
+            ["gradient-descent", "matmul", "tensor-contract"], "Missing distributed numerical jobs")
     with tarfile.open(setup / "mpi.tar.gz") as bundle:
         for path in ("lib/libmpi.so.12", "bin/hydra_pmi_proxy"):
             require(digest(bundle.extractfile(path).read()) == report[path], f"Wrong {path}")

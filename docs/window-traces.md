@@ -8,7 +8,7 @@ original program and the observed placement.
 ## Run a check
 
 Use the [native build](../README.md) with the matching `llvos` compiler on
-your path. Rebuild the executable for adapter ABI 11. For a parameterized
+your path. Rebuild the executable for adapter ABI 12. For a parameterized
 program, repeat the [boot arguments](toolchain.md#binding-a-boot-parameter)
 when checking a capture. ABI 10 fixes a single extent. ABI 11 also
 binds independent lengths and scalar controls.
@@ -97,7 +97,8 @@ by their communication channels. It imposes no total wall-clock order.
 | Owner-local shards | Each `shard-read` or `shard-write` identifies a nonempty intersection by region, field, PID, local word offset and count. The next `data` records all words read or stored. |
 | Exclusive write | Each owner records the final contents of its borrowed slice at close, including untouched words and results that the program never reads. |
 | Messages | Ordered peer, tag, count, owner, offset, span and every payload word at both endpoints. Receives use MPI status and `MPI_Get_count`. |
-| CoTangent | Per-PID snapshot and running partial, one scalar per participating rank and fragment, local contributions, the actual owner address and before, delta and after values, plus local and total fragment counts at distributed acknowledgement. |
+| CoTangent | Per-PID snapshot, one integer partial or an ordered vector of floating words per participating rank and fragment, owner address and before, delta and after values, plus local and total fragment counts at distributed acknowledgement. |
+| [Slice kernels](slice-kernels.md) | Each argument's mode and extent, read fragments, per-lane outputs, wait and commit boundaries, and the final contents of every published owner fragment. |
 
 The [runtime hooks](../native/Memory.cpp) record successful MPI operations.
 For a Put, the origin records its payload after completion. A separate
@@ -136,16 +137,29 @@ to the same program. Four checks populate `Verified`.
    at most 65,536 words.
 3. [Receipt reconstruction](../LLVOS/Window/Receipt.lean) joins each
    actual receive or local partial to snapshots at its source rank. The keys
-   are reconstructed offline. Only one scalar travels per additive partial.
+   are reconstructed offline. Each integer partial carries one word.
+   For floating regions the running integer sum is a transport checksum.
+   Every raw leaf is also transferred and compared in order.
    `Delivered.keys` recovers the exact sequence from `Schedule.received`
    for each owner word through any instruction.
 4. [Owner accounting](../LLVOS/Window/Evidence.lean) independently joins
    recorded updates to snapshots by handle, checks multiplicities and
-   verifies each modular addition. `Covers.exactly_once` counts each source
-   key through a prefix. `Verified.owner_sum` equates the cumulative owner
+   verifies each update. `Covers.exactly_once` counts each source key
+   through a prefix. `Verified.owner_sum` equates the cumulative integer
    increments and received partials. `CheckedTrace.refines` connects the
-   duplicate-free received keys and recorded additive effect to the source
-   program at each allocated element. Ordinary writes may replace a word.
+   duplicate-free received keys to the source program. For floating
+   regions, `Covers.floating_update` checks the [ordered tree](window-protocol.md)
+   and the rounded owner addition. Ordinary writes may replace a word.
+
+For a slice call, `slice-open` corresponds to a lifetime loan. Each
+`slice-input` and `slice-output` header gives the primary source rank,
+logical offset and chunk length. The following `data` record contains
+the raw words. A `slice-wait` records whether that argument commits.
+On commit, `slice-stored` identifies the destination region, packed
+offset and chunk length, followed by the owner's actual data. Replay
+uses the independent kernel evaluator and matches the argument returns
+against the lifetime stream. These records are separate from scalar
+window partials.
 
 ## Tests and trust boundary
 

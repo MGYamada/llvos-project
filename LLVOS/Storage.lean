@@ -106,8 +106,13 @@ private def fixed (args : List Nat) : Command := { args := fun _ => args }
 def descriptor {d : Protocol.Direct S n} {w : Window} (id : Nat) (plan : Window.Plan d w) :
     List Nat :=
   let rows := plan.rows.flatMap fun r => r.words ++ [backendCode r.backend]
+  -- The owner must undo the physical grouping before any floating
+  -- addition. Each participating PID occupies one ordinal per issue.
+  let order := if w.view.ty.isFloat && w.right.group?.isSome then
+      w.view.ty.code :: ((S.nodes.list ()).filter (w.user.selected d)).map d.rank
+    else []
   [3, id, w.view.region, plan.borrower, rightCode w.right, w.right.group?.getD 0,
-    plan.ranks.length, plan.rows.length] ++ plan.ranks.map Fin.val ++ rows
+    plan.ranks.length, plan.rows.length] ++ plan.ranks.map Fin.val ++ rows ++ order
 
 /-- Rows use physical offsets in the local arena. The read separately
     enumerates every local PID, including those without any borrowed words. -/
@@ -160,6 +165,14 @@ private def prepare (d : Protocol.Direct S n) (t : Window.Builder d) (i : Nat)
   | .startRead id v => return (fixed [11, id, v.region], t)
   | .stencil id dst src k => return (stencil (shards φ dst.total) id dst src k.worker, t)
   | .finishRead id region => return (fixed [13, id, region], t)
+  | .lend id w =>
+    let rows := parts φ w.view
+    let args := [14, id, w.view.region, rightCode w.right, w.right.group?.getD 0,
+      w.view.ty.code, w.view.count, rows.length] ++
+      rows.flatMap fun s => [s.device, s.bytes.start / 8, s.bytes.length / 8]
+    return (fixed args, t)
+  | .dispatch id k x => return (fixed [15, id, k.params.size, (x.getD 0).toNat], t)
+  | .reclaim id commit => return (fixed [16, id, commit.toNat], t)
   | .awaitTask id => return (fixed [2, id], t)
   | .borrow id w =>
     let plan ← Window.prepare d id w domains legacyRma

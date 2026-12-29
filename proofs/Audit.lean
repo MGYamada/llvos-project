@@ -251,6 +251,8 @@ import LLVOS.Device.Ownership
 #print axioms LLVOS.Window.Native.Aligned.receive
 #print axioms LLVOS.Window.Native.checkAlignment
 #print axioms LLVOS.Window.Native.Covers.update
+#print axioms LLVOS.Window.Native.Covers.floating_update
+#print axioms LLVOS.Window.Native.Covers.floating_placement
 #print axioms LLVOS.Window.Native.Covers.owner_keys
 #print axioms LLVOS.Window.Native.Covers.exactly_once
 #print axioms LLVOS.Window.Native.Covers.source_keys

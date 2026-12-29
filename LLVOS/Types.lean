@@ -2,6 +2,7 @@ module
 
 public import LLVOS.IR
 public import LLVOS.SSA.Check
+public import LLVOS.Kernel.Check
 
 public section
 
@@ -109,6 +110,7 @@ private def memoryTypes (p : Program) (types : Array ScalarType) (op : MemoryOp)
     let args := s.inputs w
     unless args.size == w.params.size do throw "wrong number of stencil arguments"
     let mut read := (args.any Element.halo).toNat
+    let mut uniform := none
     for arg in args, ty in w.params do
       match arg with
       | .neighbors | .left | .right =>
@@ -121,13 +123,15 @@ private def memoryTypes (p : Program) (types : Array ScalarType) (op : MemoryOp)
       | .index => pure ()
       | .literal value => literal ty value
       | .uniform value =>
-        requireType .i64 ty
+        if let some expected := uniform then requireType expected ty
+        uniform := some ty
+        literal ty value
         unless s.uniform? == some value do throw "inconsistent uniform argument"
     appendType types id v.ty
   | .borrow id w =>
     requireType (← site types w.view.region) w.view.ty
-    if w.view.ty.isFloat && w.right != .read then
-      throw "floating windows require read access"
+    if w.view.ty.isFloat && w.right == .write then
+      throw "floating windows require read or add access"
     appendType types id w.view.ty
   | .sum handle id => appendType types id (← site types handle)
   | .shardSum v id =>
@@ -139,9 +143,20 @@ private def memoryTypes (p : Program) (types : Array ScalarType) (op : MemoryOp)
     requireType .i64 v.ty
     requireType .i64 (← site types field)
     return types
-  | .add _ _ value =>
-    argType types .i64 value
+  | .add id _ value =>
+    argType types (← site types id) value
     return types
+  | .lend id w =>
+    requireType (← site types w.view.region) w.view.ty
+    appendType types id w.view.ty
+  | .dispatch _ k scalar =>
+    k.check
+    match k.uniform, scalar with
+    | some ty, some v => literal ty v
+    | none, none => pure ()
+    | _, _ => throw "kernel scalar argument mismatch"
+    return types
+  | .reclaim .. => return types
   | .finishRead .. | .awaitTask .. | .close .. | .put .. | .free .. => return types
 
 private def siteStep (p : Program) (types : Array ScalarType) (op : Op) :

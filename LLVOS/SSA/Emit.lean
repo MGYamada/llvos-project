@@ -47,7 +47,24 @@ def Expr.llvm : Expr → String
     s!"{op} {s.llvm} {x.typed s} to {t.llvm}"
   | .fcmp op t x y => s!"fcmp {op.mnemonic} {t.llvm} {x.typed t}, {y.typed t}"
   | .fpSelect t c x y => s!"select i1 {c.llvm}, {t.llvm} {x.typed t}, {t.llvm} {y.typed t}"
-  | .external .. => unreachable!
+  | .external .. | .fpExternal .. => unreachable!
+
+def fpResult (i : Nat) (ty : ScalarType) (rhs : String) (normalize := true) : String :=
+  if !normalize then s!"  %v{i} = {rhs}\n" else
+  let t := ty.llvm
+  let nan := if ty == .f32 then "f0x7fc00000" else "f0x7ff8000000000000"
+  s!"  %raw{i} = {rhs}\n  %nan{i} = fcmp uno {t} %raw{i}, %raw{i}\n" ++
+  s!"  %v{i} = select i1 %nan{i}, {t} {nan}, {t} %raw{i}\n"
+
+/-- A control or slice register can be observed independently. Normalize
+    arithmetic and conversions, preserving copied or selected payloads. -/
+def Expr.emit (e : Expr) (i : Nat) : String :=
+  match e with
+  | .fp _ ty .. | .sqrt ty _ | .fpCast _ ty _ => fpResult i ty e.llvm
+  | _ => s!"  %v{i} = {e.llvm}\n"
+
+def Graph.usesSqrt (g : Graph) (ty : ScalarType) : Bool :=
+  g.any fun b => b.body.any fun (_, e) => if let .sqrt t _ := e then t == ty else false
 
 def Phi.llvm (p : Phi) (label : Nat → String) : String :=
   let args := p.inputs.toList.map fun (j, v) =>
@@ -71,6 +88,15 @@ def unpack (i : Nat) : ScalarType → String
   | .i64 => ""
   | .f32 => s!"  %lo{i} = trunc i64 %arg{i} to i32\n  %v{i} = bitcast i32 %lo{i} to float\n"
   | .f64 => s!"  %v{i} = bitcast i64 %arg{i} to double\n"
+
+/-- Pack a typed operand for a word callback. Literal operands are already
+    encoded bits. No conversion is allowed to quiet a copied NaN. -/
+def pack (name : String) (ty : ScalarType) (v : Value) : String × String :=
+  match ty, v with
+  | .i64, _ | _, .lit _ => ("", v.llvm)
+  | .f32, _ =>
+    (s!"  %{name}lo = bitcast float {v.llvm} to i32\n  %{name} = zext i32 %{name}lo to i64\n", s!"%{name}")
+  | .f64, _ => (s!"  %{name} = bitcast double {v.llvm} to i64\n", s!"%{name}")
 
 def returnWord (ty : ScalarType) (v : String) : String :=
   match ty with

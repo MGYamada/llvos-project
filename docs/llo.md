@@ -52,13 +52,13 @@ with `ret void` is the simplest boot program. A graph can use `br`, `switch`,
 
 The optional system declaration names the single logical system. Put
 protocol declarations and worker definitions before the distributed entry
-`define llo @boot() {` or give it a list of named integer parameters.
+`define llo @boot() {` or give it a list of typed scalar parameters.
 Ordinary LLVM modules can omit this entry entirely. Supply each read-only
 [boot parameter](control.md#boot-parameters) with `--llvos-arg=NAME=VALUE`.
 All ranks must agree on the values. The [profile loop](../examples/profile.llo)
 uses `@boot(i64 %N)` for an allocation and its loop bound.
 [Multiple parameters](../examples/parameters.llo) allow independent
-`i64` extents and `i1` through `i64` scalar controls.
+`i64` extents, `i1` through `i64` integer controls and `f32` or `f64` coefficients.
 
 | Declaration | Logical nodes and default placement |
 | --- | --- |
@@ -194,13 +194,14 @@ and narrower integer operations. LLVM `icmp` yields an `i1`.
 | `%n, %s, %w, %e = iexchange i64 %v to neighbors` | Issue four grid shifts in the listed order. Each ticket needs its own wait. |
 | `%v = field.add i64 %a, %b` | Add two full fields modulo 2^64 at each logical PID, producing a new full field. |
 | `%s = reduce.add i64 %v` | Sum a full field modulo 2^64. PID 0 receives the result. |
-| `%s = reduce.add TYPE %v on all` | Copy the same sum to every PID as a full field. TYPE is `i64`, `f32` or `f64`. |
+| `%s = reduce.add TYPE %v on all` | Produce a replicated field and a uniform register on every rank. TYPE is `i64`, `f32` or `f64`. |
 | `print i64 %v` | Print one record per participating PID. |
 | `release %v` | Retire a field that has no active loans. Owned fields also expire at return. |
 
-ARG can be a literal, a covering field, `%pid`, `%nodes`, `%rank` or `%size`.
-An `i64` worker can also take a uniform integer computed in the boot graph.
-The last two refer to physical MPI coordinates. Worker arguments are copied
+ARG can be a literal, a covering field or a uniform register from the
+boot graph with the worker's input type. Integer workers can also receive
+`%pid`, `%nodes`, `%rank` or `%size`. The last two refer to physical
+MPI coordinates. Worker arguments are copied
 by value. Names are single-assignment even after release. Exchange requires
 a full field and a direction supported by its layout. `next` and `prev`
 are ring directions. The optional `via host` suffix is the only
@@ -318,10 +319,14 @@ its input bits unchanged. An empty rank contributes no value.
 By default only PID 0 receives the result. Append `on all` to broadcast
 its exact bits after the final addition. All ranks participate, including
 those with no PIDs. The new field can feed another worker, pointwise
-arithmetic or an exchange. For example, given a full `f64` field `%v`,
+arithmetic or an exchange. Its name also denotes a uniform register for
+scalar arithmetic, comparisons, phis and launch arguments. For example,
+given a full `f64` field `%v`,
 
 ```llvm
 %s = reduce.add f64 %v on all
+%norm = sqrt f64 %s
+%done = fcmp olt f64 %norm, 0.0001
 %q = field.mul f64 %v, %s
 %t = iexchange f64 %s to next
 %shifted = wait %t
@@ -398,10 +403,12 @@ The order, rounding, signed zeros and NaN rules match `reduce.add`,
 regardless of placement or PID count. A singleton keeps its original bits.
 Append `on all` to `window.sum` to copy that same bit pattern from the
 borrower's rank to every PID. The read window still has a single borrower,
-which can be any PID. For `i64`, the result is also a uniform register
+which can be any PID. For all three types, the result is also a uniform register
 available on ranks with no PIDs. [Region relaxation](../examples/region-converge.llo)
 uses the replicated residual to stop after seven steps.
-Shard operations, `window.put` and `window.add` require integer storage.
+Shard operations and `window.put` require integer storage. Use
+[`window.add`](#cotangent-accumulation) for ordered floating contributions
+and [slice kernels](slice-kernels.md) for indexed reads and per-element outputs.
 
 An LLO worker may use `%flag = fcmp olt f64 %x, 0.0001` (also available
 for `f32`). It produces an `i64` equal to 1 for ordered less-than and
@@ -424,7 +431,8 @@ one arena in logical order. Some ranks can own zero elements.
 | `%x = alloc.shared TYPE L across all` | Allocate in each MPI shared-memory domain. L is a literal. |
 | `%a, %b = split %x at K` | Consume the owner and create nonempty adjacent owners for [0,K) and [K,L), relative to x. |
 | `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
-| `%job = launch @f(TYPE ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
+| `%job = launch @f(TYPE ARG) write %a` | Run a worker at each owned element. ARG is a literal, a uniform register or `%index`, the absolute logical element index. |
+| `%job = launch @k(read TYPE %a, write TYPE %b, add TYPE %c)` | [Launch a slice kernel](slice-kernels.md). Read arbitrary positions of `%a`. Write and add one value per output index. |
 | `%job = launch @f(TYPE element %x) write %y` | Set each `y[i]` to `f(x[i])` using a separate, equally long input region. This reads no halo. |
 | `%job = launch @f(TYPE neighbors %x) write %y` | Set each `y[i]` to `f(x[i-1] + x[i+1])`. Out-of-bounds inputs are zero. |
 | `%job = launch @f(TYPE neighbors %x, TYPE %w) write %y` | Pass `w[i]` as a second argument. `%w` can be `%x` or `%y`. |
@@ -437,7 +445,7 @@ one arena in logical order. Some ranks can own zero elements.
 | `%s = window.sum TYPE %w` | Sum a read window into a field belonging to its borrower. |
 | `%s = window.sum TYPE %w on all` | Broadcast the borrower's sum as a full field. |
 | `window.put i64 K to %w` | Fill a write window with the literal K. |
-| `window.add i64 ARG to %w` | Snapshot one scalar per contributor and queue it for each element of the additive window. |
+| `window.add TYPE ARG to %w` | Snapshot one `i64`, `f32` or `f64` value per contributor and queue it for each element of the additive window. |
 | `close %w` | Consume this handle. The last additive handle on the allocation commits the group and returns all its loans. |
 | `release %x` | Consume a complete, unloaned allocation. All allocations must be released before return. |
 
@@ -540,7 +548,8 @@ allowed. Single-input integer `neighbors` requires at least two words.
 For a singleton in the other forms both exterior neighbors are zero.
 
 A multi-argument launch may also pass literals, `%index` and one uniform
-`i64` register, in any parameter position. The index is absolute even
+`i64`, `f32` or `f64` register, in any parameter position. Repeated uses
+of the register must have the same type. The index is absolute even
 on noncontiguous placements. For example,
 `launch @axpy(f64 %x, f64 %p, i64 %scale) write %y` reads two local
 words and sends no halos. The worker can convert `%scale` with
@@ -574,8 +583,9 @@ The overlap rule is independent of which rank or backend owns the data.
 | Accumulate in group g | Rejected | Rejected | Allowed only in g |
 
 For `borrow.window add`, use `on PID` or `on all`. Each participating PID
-may contribute through `window.add` using a literal, a built-in coordinate
-or a field that covers the participants. Values are copied at that instruction.
+may contribute through `window.add` using a literal, a uniform register
+or a field that covers the participants. Integer windows also accept
+built-in coordinates. The type must match the region. Values are copied at that instruction.
 The borrower cannot read or overwrite the running total through an additive
 handle. Multiple calls from the same writer count separately.
 
@@ -583,8 +593,23 @@ The first additive borrow opens an epoch on its allocation. Subsequent
 additive windows there join it, including on overlapping subranges. Closing
 one window relinquishes its handle. All affected ranges remain reserved until
 the last handle in the epoch closes. Unrelated allocations and disjoint
-ordinary ranges may progress independently. LLO fixes the reduction law to
-i64 addition modulo 2^64. A new epoch gets a fresh identity.
+ordinary ranges may progress independently. A new epoch gets a fresh identity.
+
+* `i64` uses addition modulo 2^64. Each rank can combine its own
+  contributions before sending a partial to each owner.
+* For `f32` and `f64`, concatenate the contributions for one handle in
+  instruction order. Within an instruction use ascending logical PID.
+  Reduce this single sequence with the [same tree as `reduce.add`](#floating-point-reduction-order).
+  Each owner adds the resulting delta to each affected element once.
+  A handle with no contributions leaves the original bits untouched,
+  including negative zero and NaN payloads. Apply overlapping handles
+  in dynamic borrow order regardless of the order of `close`.
+  A literal on an `on all` window contributes once **per PID**.
+
+[Gradient descent](../examples/gradient-descent.llo) collects one derivative
+per PID and uses a uniform `f64` register for the next iterate. A
+[slice argument with `add` access](slice-kernels.md#ownership-and-publication)
+instead supplies one distinct contribution per output index.
 
 In [cotangent.llo](../examples/cotangent.llo) the first four elements each
 receive 0 + 1 + 2 + 3 + 4. The last four also receive 2. The final array is
@@ -600,11 +625,10 @@ The [window protocol](window-protocol.md) proves that the receiving owner
 gets each add position and PID exactly once per affected word. Try
 [epochs.llo](../examples/epochs.llo) for repeated values, a second epoch
 and two allocations with independent commit points.
-The native implementation sends rank-local partials to owners, which alone
-write the destination. At commit, a distributed group checks the number of
-fragments applied by all owners before returning its loans. Reordering
-floating-point sums would need a separate
-numerical contract.
+Only owners write the destination. For floating windows they reconstruct
+the original leaves from unrounded payloads. At commit, a distributed
+group checks the number of fragments applied by all owners before
+returning its loans.
 
 ### Window routes
 

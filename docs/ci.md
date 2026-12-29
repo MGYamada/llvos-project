@@ -50,13 +50,14 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
 * The positive build uses `mpicc`, `mpicxx` and `mpiexec` from `MPI_ROOT`,
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
-* [CTest](../CMakeLists.txt) must run all 31 required suites, including
+* [CTest](../CMakeLists.txt) must run all 32 required suites, including
   [Lake, CMake and CLI version agreement](../tests/version.py),
   [LLVM reader and host parity](../tests/llvm_input.py),
   [LLVOS command identity, PATH isolation and optional LLVM aliases](../tests/llvm_cli.py),
   [distributed bitcode interoperability, optimizer stdin and output preservation](../tests/distributed_bitcode.py),
   [JIT execution, automatic startup timeouts and coordinated input refusals](../tests/lli_distributed.py),
   [boot parameters, bit-exact block sums and replay at multiple sizes](../tests/boot_args.py),
+  [slice ownership, matrix and tensor elements, iterative solves and coordinated kernel failures](../tests/slices.py),
   [source annotations, rank predictions and observed JIT inlining](../tests/inspection.py),
   [relocated SDK and runtime installations, license files, dependency diagnostics and linking](../tests/installation.py),
   [installed C/C++, language server and LLVM plugin checks](../tests/sdk_clients.py),
@@ -163,7 +164,7 @@ without downloading Mathlib.
 ## Private VM qualification
 
 Use a trusted Apple Silicon Mac with the [two-guest prerequisites](multihost.md#build-and-replay)
-and a running Apple container service. Suite 6 also uses LLVM 23.1.7 on
+and a running Apple container service. Suite 8 also uses LLVM 23.1.7 on
 the Mac to check and replay imported workers. Set `LLVM_CONFIG` if
 the [reader](control.md#ordinary-modules) cannot find it. From a fresh clone, run
 `bash scripts/ci.sh vm`. The job runs the Linux tests, captures cross-host
@@ -197,9 +198,10 @@ a trusted **private** mirror on `main`. Use a dedicated `llvos-vm` runner and
 restrict access to the `vm-qualification` environment. Keep self-hosted
 runners off the public repository, following
 [GitHub's runner guidance](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
-The current [101-job suite 7 campaign](multihost.md#distributed-input-delivery)
+The current [104-job suite 8 campaign](multihost.md#distributed-input-delivery)
 includes separate worker linking, typed inputs, ORC cache checks and
-CPU runs with a shifting Window boundary. Run it on the same revision
+CPU runs with a shifting Window boundary, ordered gradients and slice kernels.
+Run it on the same revision
 as the single-host jobs. [v0.1.3](v0.1.3-release-notes.md#upgrade-and-verification)
 used the 87-job suite 5 campaign. [v0.1.2](v0.1.2-release-notes.md#upgrade-and-verification)
 used the [82-job suite 4 campaign](multihost.md#candidate-campaign).

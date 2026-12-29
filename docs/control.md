@@ -181,7 +181,8 @@ are not copied into the image.
 
 ## Boot parameters
 
-Declare read-only integer inputs of width 1 through 64. For example,
+Declare read-only integer inputs of width 1 through 64 or floating
+inputs of type `f32` or `f64`. For example,
 `define llo @boot(i64 %N, i64 %M, i32 %seed, i1 %enabled) {` declares
 the four inputs of [parameters.llo](../examples/parameters.llo). The
 single-size form is `define llo @boot(i64 %N) {`.
@@ -196,16 +197,25 @@ use the unsigned range of their declared width, including zero. `i1`
 accepts `true` and `false` as well as 1 and 0. `@boot()` retains its
 no-argument interface.
 
+For `@boot(f64 %alpha, f32 %tol)`, try `--llvos-arg=alpha=0.5` and
+`--llvos-arg=tol=f0x39800000`. Use the same [floating literals](llo.md#floating-point-values)
+as in the source. Each rank rounds a decimal once to its declared precision.
+Binding and replay compare the resulting bits, so equivalent spellings
+agree and `+0` and `-0` remain distinct. Text inspection prints floating
+arguments as `f0x` literals. The numeric `value` in JSON is the unsigned
+bit pattern.
+
 * Use the parameter as the length in `%x = alloc f64 %N across all`
   or in integer control instructions such as `%more = icmp ult i64 %next, %N`.
   An extent must be `i64`. Several allocations can share a length or use
   distinct lengths. `alloc.shared`, `alloc.local`,
   split positions and window counts still require literals.
-* For the original single `i64` signature, compute a control
-  register first. For example, `%last = sub i64 %N, 1` can supply the
-  offset of a one-element read from the whole region. Passing the boot
-  parameter directly in these positions is rejected. Other signatures
-  can use a matching typed input directly at a scalar use. Widen
+* For the original single `i64` signature, compute a control register
+  before using the parameter as a window offset. For example,
+  `%last = sub i64 %N, 1` gives the offset of the last element in a
+  region of length `%N`. A [slice kernel](slice-kernels.md) can take
+  the single `i64` parameter directly as its final scalar.
+  Other signatures can use a matching input directly at a scalar use. Widen
   narrower integers explicitly, for example `%wide = zext i32 %seed to i64`.
 * `llvos --check FILE` without a binding checks structure and reports
   the [unbound parameters](diagnostics.md#version-1). The checker tracks
@@ -265,21 +275,48 @@ The graph can compute with the worker integer operations. Its initial
 `%nodes` (logical system size). In a `spawn` argument, the original
 `%pid` and `%rank` still refer to the logical instance and the physical
 rank executing that instance. A bulk `launch` can use `%index`.
-An ordinary computed `i64` supplied to either operation must be uniform.
+Computed `i64`, `f32` and `f64` arguments to a spawn, a launch or
+`window.add` must be uniform. A field can carry a different value per
+PID where the operation accepts fields.
 
-* `%s = reduce.add i64 %v on all` and `%s = window.sum i64 %w on all`
+* `%s = reduce.add TYPE %v on all` and `%s = window.sum TYPE %w on all`
   each produce a replicated field and an
   ordinary scalar register with the same bits, even on ranks with no
   PIDs. `release %s` ends ownership of the field. The register remains
   usable in comparisons, arithmetic and uniform worker arguments.
-* `%s = reduce.add i64 %v` produces a field at PID 0. Read its value
-  with `%x = extract i64 %s on 0` on the owning rank. In general
+* `%s = reduce.add TYPE %v` produces a field at PID 0. Read its value
+  with `%x = extract TYPE %s on 0` on the owning rank. In general
   `extract` requires a field covering that PID and a path confined to
   its owner under the actual placement.
 * [feedback.llo](../examples/feedback.llo) uses a running sum, a
   `switch` for an early exit and a loop-carried integer. The final
   result controls a bulk write. On 1, 2 or 3 ranks the output is 212.
   On 4 or 5 ranks it is 20.
+
+### Floating control registers
+
+Use `fadd`, `fsub`, `fmul`, `fdiv`, `sqrt`, `fcmp`, `select` and `phi`
+on `f32` or `f64` in boot blocks. Convert with `uitofp i64`, `fpext`
+and `fptrunc`. A boot `fcmp` returns `i1`, suitable for `br`. The
+[gradient example](../examples/gradient-descent.llo) updates a coefficient
+on the back edge, using a residual computed by the distributed program.
+
+```llvm
+  %grad = window.sum f64 %r on all
+  close %r
+  %step = fmul f64 %grad, %rate
+  %next = fsub f64 %theta, %step
+  %square = fmul f64 %step, %step
+  %stop = fcmp olt f64 %square, 1.0e-8
+  br i1 %stop, label %done, label %loop
+```
+
+Each arithmetic operation or conversion rounds in its declared result
+type and canonicalizes a computed NaN. Loads, broadcasts, `phi` and
+`select` preserve the chosen bits. A comparison that depends on
+`%rank` or a local `extract` still follows the [rank rules](#rank-protocols).
+To print a computed scalar once, spawn an identity worker on PID 0 and
+wait for its result. Plain `print` reads a live field and leaves it available.
 
 ## Linear joins and loops
 
@@ -455,7 +492,7 @@ checks the observed route, data protocol, windows and lifetimes against
 that path. Use `--check-lifetime-trace FILE SIZE DIRECTORY --rejected`
 for a failed preparation vote.
 
-The native adapter uses ABI 11. The trace envelope remains version 1.
+The native adapter uses ABI 12. The trace envelope remains version 1.
 The ABI 10 capture includes a single `i64` template, normalized value
 and launch policy. ABI 11 records a typed vector and the dynamic extent
 mapping. Replay requires the same names and values even for a parameter
@@ -465,7 +502,7 @@ protocol, the compiler
 [lowers a single return block](../LLVOS/Control/Lower.lean) to the
 straight-line image when all actions have a direct representation.
 It restores `print` at its original position and can pass a replicated
-integer to `spawn` through its live field. A use of that scalar after
+scalar to `spawn` through its live field. A use of that scalar after
 `release`, a dynamic `launch`, or a rank-local read keeps the graph.
 The resulting straight-line image must pass `Program.check`.
 

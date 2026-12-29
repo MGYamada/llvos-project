@@ -140,10 +140,14 @@ def plugin(cwd, prefix, llvm, mpi, env, invoke):
     for path, stage in [(rank, "llvos-jit-o2"), (bc, "llvos-kernels")]:
         _, err = invoke(*apply, f"-passes={stage}", path, "-disable-output", success=False)
         check("requires" in err and stage in err, err)
-    for old, new in [('!"11"', '!"10"'), ('!"23.1.7"', '!"99.0.1"')]:
+    matrix_ir = invoke("llvos", "--emit-llvm", ROOT / "examples/matmul.llo", 3, 1)[0]
+    rank.write_text(matrix_ir)
+    optimized = invoke(*apply, "-passes=llvos-kernels,verify", rank, "-S", "-o", "-")[0]
+    check("define internal void @slice" in optimized and "define void @llvos_entry" in optimized, optimized[-750:])
+    for old, new in [('!"12"', '!"11"'), ('!"23.1.7"', '!"99.0.1"')]:
         rank.write_text(ir.replace(old, new))
         _, err = invoke(*apply, "-passes=llvos-kernels", rank, "-disable-output", success=False)
-        check("expected rank ABI 11 and LLVM 23.1.7" in err, err)
+        check("expected rank ABI 12 and LLVM 23.1.7" in err, err)
     malformed = invoke(llvm / "llvm-dis", bc, "-o", "-")[0].replace("|P|0|", "|P|9|")
     rank.write_text(malformed)
     _, err = invoke(*apply, "-passes=llvos-jit-o2", rank, "-disable-output", success=False)

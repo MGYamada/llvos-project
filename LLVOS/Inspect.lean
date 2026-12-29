@@ -50,14 +50,21 @@ private structure Loan where
   windowCount : Option Nat := none
   deriving ToJson
 
+private structure Signature where
+  name : Option String
+  params : Array SliceParam
+  uniform : Option ScalarType
+  deriving ToJson
+
 private structure Call where
   block : Nat
   site : Nat
   operation : String
-  worker : Nat
+  worker : Option Nat
   line : Option Nat
   functions : Array String
   pids : Option (List Nat)
+  kernel : Option Signature := none
   deriving ToJson
 
 private structure Function where
@@ -180,11 +187,14 @@ private def callNames (g : Graph) (notes : Toolchain.CallNotes) : Option (Std.Ha
   let mut i := 0
   for b in g.blocks do
     for a in b.actions do
-      let some (_, worker) := a.op?.bind workerCall | continue
+      let some op := a.op? | continue
+      let worker := (workerCall op).map Prod.snd
+      unless worker.isSome || (op matches .memory (.dispatch ..)) do continue
       let (name, line) ← notes[i]?
       guard ((Parser.name '@' name).isOk && line > 0 && line < 2^64)
-      guard (names[worker]?.getD name == name)
-      names := names.insert worker name
+      if let some id := worker then
+        guard (names[id]?.getD name == name)
+        names := names.insert id name
       i := i + 1
   guard (i == notes.size)
   return names
@@ -215,6 +225,7 @@ private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
     r := { r with blocks := r.blocks.push ⟨block, b.edges.map (·.dest)⟩ }
     let loan := fun site (v : Slice) access =>
       { block, site, region := v.region, access, first := v.first, count := width v : Loan }
+    let mut primary := none
     for a in b.actions do
       let some op := a.op? | continue
       match op with
@@ -224,13 +235,22 @@ private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
         r := { r with loans := r.loans.push (loan i v "write") }
       | .memory (.startRead i v) =>
         r := { r with loans := r.loans.push (loan i v "read") }
-      | .memory (.borrow i w) =>
+      | .memory (.borrow i w) | .memory (.lend i w) =>
+        if w.route == .kernel && w.right != .read && primary.isNone then primary := some w.view
         let access := match w.right with
           | .read => "read" | .write => "write" | .accumulate _ => "add"
         let mut l := { loan i w.view access with borrower := some w.user, route := some w.route }
         if let .readRange _ _ (.reg id) n _ := a then
           l := { l with offsetRegister := some id, windowCount := some n }
         r := { r with loans := r.loans.push l }
+      | .memory (.dispatch first k _) =>
+        let note := names.bind fun _ => d.calls[r.calls.size]?
+        let signature : Signature := ⟨note.map Prod.fst, k.params, k.uniform⟩
+        let pids := g.prediction.bind fun q => primary.map (bulkPids q)
+        let call : Call := ⟨block, first, "kernel", none, note.map Prod.snd, #[s!"@slice{first}"],
+          pids, some signature⟩
+        r := { r with calls := r.calls.push call }
+        primary := none
       | _ => pure ()
       let some (site, k) := workerCall op | continue
       let mut functions := #[s!"@worker{k}"]
@@ -253,7 +273,7 @@ private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
       | _ => pure ()
       let line := names.bind fun _ => d.calls[r.calls.size]?.map Prod.snd
       used := used.insert k
-      r := { r with calls := r.calls.push ⟨block, site, operation, k, line, functions, pids⟩ }
+      r := { r with calls := r.calls.push ⟨block, site, operation, some k, line, functions, pids, none⟩ }
   for w in g.program.workers, k in [:g.program.workers.size] do
     if used.contains k then
       let name := names.bind (·[k]?)
@@ -278,7 +298,8 @@ private def attach (r : Report) (g : Graph) (j : Json) : IO Report := do
     for c in r.calls do
       for name in c.functions do
         expected := expected.insert name
-        if name != s!"@worker{c.worker}" then edges := edges.insert (s!"@worker{c.worker}", name)
+        if let some id := c.worker then
+          if name != s!"@worker{id}" then edges := edges.insert (s!"@worker{id}", name)
     for f in log.functions do
       unless expected.contains f.name && f.before > 0 && f.after != some 0 &&
           f.inlinedInto.all (fun caller => edges.contains (f.name, caller)) do
@@ -297,7 +318,10 @@ private def text (r : Report) : String := Id.run do
     let signature := String.intercalate ", " (r.parameters.toList.map fun p => s!"{p.type} %{p.name}")
     lines := lines.push s!"  @boot({signature})"
     for p in r.parameters do
-      let value := p.value.map toString |>.getD "unbound"
+      let value := (p.value.map fun n => match p.type with
+        | "f32" => ScalarType.f32.format n.toUInt64
+        | "f64" => ScalarType.f64.format n.toUInt64
+        | _ => toString n).getD "unbound"
       lines := lines.push s!"    %{p.name}  {value}  minimum {p.minimum}"
   if let some q := r.prediction then
     lines := lines.push s!"  predicted rank {q.rank} of {q.size}  PIDs {q.pids}"
@@ -311,7 +335,13 @@ private def text (r : Report) : String := Id.run do
     let fn := if c.functions.isEmpty then "no local call" else String.intercalate ", " c.functions.toList
     let localPids := (c.pids.map (fun ids => s!"  PIDs {ids}")).getD ""
     let line := (c.line.map toString).getD "unknown"
-    lines := lines.push s!"  block {c.block}  site {c.site}  line {line}  {c.operation} worker {c.worker} -> {fn}{localPids}"
+    let callee := match c.kernel with
+      | some k =>
+        let params := k.params.toList.map fun (p : SliceParam) => s!"{p.mode} {p.ty}"
+        let all := params ++ k.uniform.toList.map toString
+        s!"{k.name.getD "unknown"}({String.intercalate ", " all})"
+      | none => s!"worker {c.worker.getD 0}"
+    lines := lines.push s!"  block {c.block}  site {c.site}  line {line}  {c.operation} {callee} -> {fn}{localPids}"
   for v in r.regions do
     let storage := if v.shared then "shared" else "distributed"
     lines := lines.push s!"  block {v.block}  region {v.id}  {storage} {v.element}[{(v.count.map toString).getD (endName v.id)}]"

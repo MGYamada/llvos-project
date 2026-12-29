@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from launch import Campaign
+from control import bad
 from native import ROOT, check, rows, run
 
 
@@ -561,7 +562,8 @@ def convergence(c):
         if n == 4:
             # The borrower is PID 2 on rank 3. Rank 2 owns no PIDs.
             records = events(capture, 2, "broadcast")
-            check(len(records) == 14 and records[-2][2] == 3, records)
+            # One residual per iteration, with no vote reduction for the test.
+            check(len(records) == 7 and records[-1][2] == 3, records)
             # Claim that PID 0's owner broadcast the residual. Both
             # the bits and every recorded destination stay unchanged.
             trace = capture / "rank-2.llvproto"
@@ -706,6 +708,158 @@ wait %j{ty}""")
                 check("rank 1" in err and "broadcast" in err, err)
 
 
+def uniform_registers(c):
+    source = (ROOT / "examples/gradient-descent.llo").read_text()
+    image = c.build("gradient", source)
+    tools = Path(c.env["LLVOS_LINK_CONFIG"]).parent / "bin"
+    bc, exe = c.root / "gradient.bc", c.root / "gradient-opt"
+    run([tools / "llvos-opt", "-O2", image[0], "-o", bc], env=c.env)
+    run([c.compiler, bc, "-o", exe], env=c.env)
+    for program, n, opts in [(image, 1, {}), (image, 3, {}),
+                             ((bc, exe), 4, {"LLVOS_PLACEMENT": "3,1,1,3,0"})]:
+        out, _, _ = c.launch(program, n, **opts)
+        check([x for row in rows(out).values() for _, x in row] == ["f0x3fffffc000000000"], out)
+    bad(c, source.replace("phi f64", "phi f32"), "phi")
+    bad(c, source.replace("window.sum f64 %r on all", "window.sum f64 %r"), "borrower")
+    bad(c, source.replace("i64 %nodes", "i64 %rank"), "rank-dependent")
+    bad(c, source.replace("fdiv f64", "fdiv fast f64"), "fast")
+
+    for ty, large, fmt, nan, quiet, sign in [
+        ("f32", 2**24, "f", "ffa01234", "7fc00000", "80000000"),
+        ("f64", 2**53, "d", "fff0000000001234", "7ff8000000000000", "8000000000000000"),
+    ]:
+        def bits(x):
+            return "f0x" + struct.pack(">" + fmt, x).hex()
+
+        source = "system @s = ring 5\n" + cancellation(ty, large) + f"""define {ty} @copy({ty} %v) {{
+  ret {ty} %v
+}}
+define {ty} @scale({ty} %x, {ty} %a) {{
+  %y = fmul {ty} %x, %a
+  ret {ty} %y
+}}
+define llo @boot() {{
+  %job = spawn @terms{ty}(i64 %pid) on all
+  %xs = wait %job
+  %sum = reduce.add {ty} %xs on all
+  release %sum
+  %one = sqrt {ty} %sum
+  %half = fdiv {ty} %one, 2.0
+  %buf = alloc {ty} 7 across all
+  %t = launch @copy({ty} %half) write %buf
+  wait %t
+  %many = borrow.window add %buf from 1 count 4 on all
+  %single = borrow.window add %buf from 3 count 3 on 4
+  window.add {ty} %xs to %many
+  release %xs
+  window.add {ty} %half to %single
+  window.add {ty} 0.0 to %many
+  window.add {ty} 0.25 to %single
+  close %single
+  close %many
+  %dst = alloc {ty} 7 across all
+  %j = launch @scale({ty} %buf, {ty} %half) write %dst
+  wait %j
+"""
+        for i in range(7):
+            source += f"""  %w{i} = borrow.window read %dst from {i} count 1 on 0
+  %v{i} = window.load {ty} %w{i}
+  close %w{i}
+  print {ty} %v{i}
+"""
+        source += f"""  %n = fdiv {ty} 0.0, 0.0
+  %c = fcmp uno {ty} %n, %n
+  %x = select i1 %c, {ty} f0x{nan}, {ty} %n
+  %a = spawn @copy({ty} %n) on 0
+  wait %a
+  %b = spawn @copy({ty} %x) on 0
+  wait %b
+  %init = launch @copy({ty} -0.0) write %buf
+  wait %init
+  %empty = borrow.window add %buf on all
+  close %empty
+  %read = borrow.window read %buf on 0
+  %zero = window.sum {ty} %read
+  close %read
+  print {ty} %zero
+  release %dst
+  release %buf
+  ret void
+}}"""
+        expected = [bits(x) for x in (0.25, 0.75, 0.75, 1.125, 1.125, 0.625, 0.25)]
+        expected += ["f0x" + x for x in (quiet, nan, sign)]
+        image = c.build("add-" + ty, source)
+        for n, opts in [(1, {}), (2, {}), (4, {"LLVOS_PLACEMENT": "1,3,0,3,0"})]:
+            out, _, capture = c.launch(image, n, **opts)
+            check([v for row in rows(out).values() for _, v in row] == expected, out)
+        # Swapping two opposite contributions preserves the delivery
+        # checksum. Ordered replay must still reject the modified payload.
+        changed = False
+        for trace in capture.glob("*.llvtrace"):
+            original = trace.read_text()
+            lines = original.splitlines()
+            for i, line in enumerate(lines):
+                if not line.startswith("recv ") or line.split()[4] != "2":
+                    continue
+                data = lines[i+1].split()
+                if len(data) < 5 or data[3] == data[4]:
+                    continue
+                data[3], data[4] = data[4], data[3]
+                lines[i+1] = " ".join(data)
+                trace.write_text("\n".join(lines) + "\n")
+                try:
+                    run([c.compiler, "--check-traces", image[0], n, capture, "--lifetime"],
+                        env=c.settings(**opts), success=False)
+                finally:
+                    trace.write_text(original)
+                changed = True
+                break
+            if changed:
+                break
+        check(changed, "missing multi-leaf packet")
+        # A four-leaf tree cancels both pairs. A left fold instead
+        # leaves 1. In the next cell, applying handles in close order
+        # instead of borrow order loses the unit contribution.
+        huge = large * 2
+        ordered = f"""system @s = ring 5
+define llo @boot() {{
+  %buf = alloc {ty} 2 across all
+  %tree = borrow.window add %buf from 0 count 1 on 3
+  %first = borrow.window add %buf from 1 count 1 on 1
+  %second = borrow.window add %buf from 1 count 1 on 2
+  %third = borrow.window add %buf from 1 count 1 on 4
+  window.add {ty} {huge}.0 to %tree
+  window.add {ty} 1.0 to %tree
+  window.add {ty} -{huge}.0 to %tree
+  window.add {ty} 1.0 to %tree
+  window.add {ty} 1.0 to %third
+  window.add {ty} -{huge}.0 to %second
+  window.add {ty} {huge}.0 to %first
+  close %third
+  close %second
+  close %first
+  close %tree
+  %l = borrow.window read %buf from 0 count 1 on 0
+  %x = window.load {ty} %l
+  close %l
+  print {ty} %x
+  %r = borrow.window read %buf from 1 count 1 on 0
+  %y = window.load {ty} %r
+  close %r
+  print {ty} %y
+  release %buf
+  ret void
+}}"""
+        image = c.build("ordered-" + ty, ordered)
+        for n, opts in [(1, {}), (4, {"LLVOS_PLACEMENT": "1,3,0,3,0"})]:
+            out, _, _ = c.launch(image, n, **opts)
+            check([v for row in rows(out).values() for _, v in row] == [bits(0), bits(1)], out)
+        bad(c, source.replace("window.add " + ty + " %xs", "window.add i64 %xs"), "type mismatch")
+        bad(c, source.replace("%half = fdiv", "%half = fadd").replace(
+            f"%one = sqrt {ty} %sum", f"%one = uitofp i64 %rank to {ty}"), "rank-dependent")
+    print("Floating registers, ordered window additions and gradient descent passed", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="llvos-fp-") as tmp:
         campaign = Campaign(Path(tmp), *map(Path, sys.argv[1:3]))
@@ -720,4 +874,5 @@ if __name__ == "__main__":
         region_sums(campaign)
         all_reduce(campaign)
         floating_regions(campaign)
+        uniform_registers(campaign)
         print(f"Passed {campaign.count} traced MPI launches and untraced mixed-width exchange")

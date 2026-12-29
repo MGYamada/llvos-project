@@ -134,7 +134,7 @@ The interface covers LLVM **23.1.7**, one distributed input and the
 [existing worker subset](control.md#llvm-workers). Use ordinary LLVM
 commands for response files, arbitrary pass pipelines and other tool
 modes. A distributed entry accepts zero or more
-[named integer parameters](control.md#boot-parameters). Multiple
+[typed scalar parameters](control.md#boot-parameters). Multiple
 distributed images in one module are rejected. The tools leave `clang`,
 `llc`, system binaries and the LLVM library ABI unchanged. The native
 build targets macOS ARM64 with shared LLVM and Linux ARM64 with static
@@ -242,8 +242,11 @@ any order. Names are case sensitive. Every declared input must be bound
 exactly once. Omitting all flags during checking reports the unbound
 signature. One `i64` retains its positive size range. With other
 signatures, an `i64` used as an extent must be in 1 through 2^60 − 1 and
-meet all slice bounds. Scalar-only inputs accept unsigned decimal bit
+meet all slice bounds. Scalar-only integers accept unsigned decimal bit
 patterns from 0 through 2^width − 1. `i1` also accepts `true` and `false`.
+For `f32` and `f64`, use a [decimal or exact bit literal](control.md#boot-parameters).
+Matching the argument vector across ranks and during replay includes the
+exact floating bits.
 
 ```sh
 mpiexec -n 3 llvos-lli --llvos-broadcast examples/parameters.llo \
@@ -418,7 +421,7 @@ Readers reject unknown codes. Fixed programs use ABI 9. A single `i64`
 keeps the ABI 10 name, minimum extent, symbolic slices and control
 graph. ABI 11 stores an ordered list of typed parameters, a minimum for
 each, and a mapping from each dynamic allocation to its parameter.
-Rebuild and relink all ranks with adapter ABI 11.
+Rebuild and relink all ranks with adapter ABI 12.
 The [Lean reader](../LLVOS/Toolchain.lean)
 decodes, checks and compares the canonical encoding. ABI 8 images remain
 readable and are upgraded for execution. A dynamic read stores its offset

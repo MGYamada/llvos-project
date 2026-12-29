@@ -112,7 +112,58 @@ def main(tools, llvm, mpi):
         out, _ = invoke(mpi, "-n", 3, lli, *vals, shape_bc)
         check(rows(out)[0, 0][0][1] == 2**64 - 2, out)
 
+        floats = d / "floats.llo"
+        floats.write_text("""system @s = ring 5
+define f64 @copy64(f64 %v) {
+  ret f64 %v
+}
+define f32 @copy32(f32 %v) {
+  ret f32 %v
+}
+define llo @boot(f64 %alpha, f32 %tol, i64 %N) {
+  %w = fpext f32 %tol to f64
+  %v = fmul f64 %alpha, %w
+  %a = spawn @copy64(f64 %v) on 0
+  wait %a
+  %b = spawn @copy64(f64 %alpha) on 0
+  wait %b
+  %s = alloc f32 %N across all
+  %init = launch @copy32(f32 %tol) write %s
+  wait %init
+  %r = borrow.window read %s from 0 count 1 on 0
+  %t = window.load f32 %r
+  close %r
+  print f32 %t
+  release %s
+  ret void
+}
+""")
+        fp_bc = d / "floats.bc"
+        invoke(opt, "-O2", floats, "-o", fp_bc)
+        for alpha, tol, expected in [
+                ("0.5", "0.25", ["f0x3fc0000000000000", "f0x3fe0000000000000", "f0x3e800000"]),
+                ("-0.0", "f0x3f800000", ["f0x8000000000000000", "f0x8000000000000000", "f0x3f800000"]),
+                ("f0xfff0000000004321", "f0xff801234",
+                 ["f0x7ff8000000000000", "f0xfff0000000004321", "f0xff801234"])]:
+            flags = [f"--llvos-arg=alpha={alpha}", f"--llvos-arg=tol={tol}", "--llvos-arg=N=7"]
+            ref = rows(invoke(cli, "--run-ref", floats, 3, *flags)[0])
+            check([r for _, r in ref[0, 0]] == expected, ref)
+            out, _ = invoke(mpi, "-n", 3, lli, "--llvos-broadcast", fp_bc, *flags)
+            check(rows(out) == ref, out)
+        reject(fp_bc, "alpha", "--llvos-arg=alpha=f0x0", *flags[1:])
+        reject(fp_bc, "tol", flags[0], "--llvos-arg=tol=1.0e99", flags[2])
+        # Identically rounded spellings agree. +0 and -0 have distinct
+        # program identities and must disagree before any computation.
+        for other, ok in [("f0x8000000000000000", True), ("0.0", False)]:
+            prefix = [mpi, "-n", 1, lli, fp_bc, "--llvos-arg=alpha=-0", *flags[1:]]
+            out, err = invoke(*prefix, ":", "-n", 1, lli, fp_bc, f"--llvos-arg=alpha={other}",
+                              *flags[1:], success=ok, expected_exit=0 if ok else 2)
+            if not ok:
+                check(not out and "inconsistent global program" in err, (out, err))
+
         invalid = d / "invalid.llo"
+        invalid.write_text(floats.read_text().replace("alloc f32 %N", "alloc f32 %tol"))
+        reject(invalid, "allocation length")
         for old, new, why in [("i64 %N,", "i32 %N,", "allocation length"),
                               ("i32 %seed", "i65 %seed", "must be i1..i64"),
                               ("i1 %enabled)", "i1 %seed)", "duplicate @boot"),

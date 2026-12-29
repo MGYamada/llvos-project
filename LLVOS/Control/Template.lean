@@ -86,6 +86,7 @@ inductive Step where
   | startRead (id : Nat) (view : View)
   | stencil (ticket : Nat) (dst : View) (source : Nat) (worker : Stencil) (arg : Option SSA.Value)
   | borrow (id : Nat) (view : View) (user : Target) (right : Right) (route : Route)
+  | lend (id : Nat) (view : View) (right : Right)
   | readRange (id : Nat) (view : View) (user : Target) (route : Route)
       (offset : SSA.Value) (count line : Nat)
   | shardSum (view : View) (dest : Nat)
@@ -103,6 +104,7 @@ private def Step.capture? (s : Shape) (a : Action) : Option Step := do
   | .startRead i v => return .startRead i (← captureView s v)
   | .stencil i v r k => return .stencil i (← captureView s v) r k arg
   | .borrow i w => return .borrow i (← captureView s w.view) w.user w.right w.route
+  | .lend i w => return .lend i (← captureView s w.view) w.right
   | .shardSum v d => return .shardSum (← captureView s v) d
   | .shardFill v f => return .shardFill (← captureView s v) f
   | _ => none
@@ -118,6 +120,7 @@ private def Step.bind (n : Nat) : Step → Action
   | .startRead i v => .resource (.memory (.startRead i (v.bind n)))
   | .stencil i v r k a => applyArg (.stencil i (v.bind n) r k) a
   | .borrow i v u r m => .resource (.memory (.borrow i ⟨v.bind n, u, r, m⟩))
+  | .lend i v r => .resource (.memory (.lend i ⟨v.bind n, .all, r, .kernel⟩))
   | .readRange i v u m o c l => .readRange i ⟨v.bind n, u, .read, m⟩ o c l
   | .shardSum v d => .resource (.memory (.shardSum (v.bind n) d))
   | .shardFill v f => .resource (.memory (.shardFill (v.bind n) f))
@@ -125,10 +128,11 @@ private def Step.bind (n : Nat) : Step → Action
 private def Step.minimum : Step → Nat
   | .fixed .. | .alloc .. => 1
   | .readRange _ v _ _ _ count _ => v.first + v.count?.getD count
-  | .launch _ v .. | .startRead _ v | .stencil _ v .. | .borrow _ v ..
+  | .launch _ v .. | .startRead _ v | .stencil _ v .. | .borrow _ v .. | .lend _ v ..
   | .shardSum v _ | .shardFill v _ => v.first + v.count?.getD 1
 
 private def directArgument : Action → Bool
+  | .apply (.memory (.dispatch ..)) _ => false
   | .apply _ (.reg id) | .readRange _ _ (.reg id) .. | .scratch (.store _ _ (.reg id)) =>
     id == Parameter.register
   | _ => false
@@ -202,7 +206,7 @@ def usesShared (t : Template) : Bool :=
 private def Step.region? : Step → Option Nat
   | .fixed .. => none
   | .alloc i _ => some i
-  | .readRange _ v .. | .launch _ v .. | .startRead _ v | .stencil _ v .. | .borrow _ v ..
+  | .readRange _ v .. | .launch _ v .. | .startRead _ v | .stencil _ v .. | .borrow _ v .. | .lend _ v ..
   | .shardSum v _ | .shardFill v _ => some v.region
 
 def maximums (t : Template) : Array Nat :=
@@ -214,8 +218,11 @@ def instantiate (t : Template) (values : Array Nat) (policy : Option Launch) : C
     m.insert region (values[idx]?.getD 0)
   let init := t.parameters.mapIdx fun i p =>
     let n := values[i]?.getD 0
-    let expr : SSA.Expr := if p.bits == 64 then Parameter.initializer n else
-      .binary .add p.bits (.lit 0) (.lit n.toUInt64)
+    -- A select copies the supplied bits, including -0 and NaN payloads.
+    let expr : SSA.Expr := match p.float? with
+      | some t => .fpSelect t (.lit 1) (.lit n.toUInt64) (.lit 0)
+      | none => if p.bits == 64 then Parameter.initializer n else
+          .binary .add p.bits (.lit 0) (.lit n.toUInt64)
     (Parameter.register + i, expr)
   let scalar := t.scalar.modify 0 fun b =>
     { b with body := init ++ b.body }
@@ -254,6 +261,10 @@ def arguments (t : Template) (args : Array String) :
   (params.zip t.bounds).mapM fun (p, bound) => do
     let some raw := fields[p.name]? |
       throw <| diagnostic .invalidArgument s!"missing @boot argument '{p.name}'" [] hint
+    if let some ty := p.float? then
+      let value ← (Parser.floatLiteral ty raw).mapError fun d =>
+        {d with reason := s!"@boot argument {p.name}: {d.reason}"}
+      return value.toNat
     if p.type == "i1" && raw == "true" then return 1
     if p.type == "i1" && raw == "false" then return 0
     let some n := decimalNat? raw |

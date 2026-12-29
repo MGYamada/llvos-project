@@ -238,7 +238,7 @@ def constants (g : SSA.Graph) (rank size nodes : Nat) (rankOnly := false)
     let before := valid
     for b in g do
       for (id, e) in b.body do
-        if e matches .external .. then continue
+        if e matches .external .. | .fpExternal .. then continue
         if 3 ≤ id && id < 3 + unbound then continue
         if !valid.testBit id && e.uses.all (fun x => known valid x.2) then
           values := values.set! id (e.eval values)

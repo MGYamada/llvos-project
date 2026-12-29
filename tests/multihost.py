@@ -26,7 +26,7 @@ BUILD = PROJECT / "build/native"
 LAYOUTS = [(1,), (2,), (1, 1), (2, 1)]
 TRACES = ("WINDOW", "PROTOCOL", "LIFETIME", "HOST")
 PROBES = {"window": "mpi", "protocol": "protocol", "lifetime": "lifetime", "fp": "protocol"}
-SUITE = 7
+SUITE = 8
 JIT_KEYS = ("lli", "profile-lli", "linked-lli", "parameters-lli", "device-split-lli")
 PARAMETERS = ("N", "M", "seed", "enabled")
 POLICIES = {
@@ -152,6 +152,8 @@ def measure(directory, placement, shared, veto):
             op, _, _, *args = row.split()
             if op == "apply":
                 totals["updates"] += 1
+            if op in ("slice-input", "slice-output") and hosts[r] != hosts[int(args[0])]:
+                totals[op] += int(args[2])
             if op not in ("load", "store", "send", "get", "put"):
                 continue
             peer = int(args[0])
@@ -558,6 +560,13 @@ class Campaign:
                 check_decisions(name, capture, out)
             if name == "feedback":
                 check(rows(out) == {(0, 0): [(9, 212)]}, out)
+            expected = {
+                "gradient-descent": ["f0x3fffffc000000000"],
+                "matmul": ["f0x4064600000000000"],
+                "tensor-contract": ["f0x4065800000000000", "f0x4068c00000000000"],
+            }
+            if name in expected:
+                check([x for stream in rows(out).values() for _, x in stream] == expected[name], out)
             if name == "jacobi-f64":
                 check(rows(out) == {(0, 0): [(6, "f0x4021000000000000")]}, out)
             if name == "llvm-worker":
@@ -642,6 +651,12 @@ class Campaign:
             check(not c["reduce"], c)
         if name == "chunked":
             check(c["put"] == 2 and c["messages"] == 2, c)
+        if name == "gradient-descent":
+            check(c["partials"] and c["updates"], c)
+        if name in ("matmul", "tensor-contract"):
+            check(c["slice-input"], c)
+            if name == "tensor-contract":
+                check(c["slice-output"], c)
         if name in ("grid", "grid-periodic"):
             # PID mod 2 separates every adjacent pair. At 2+1 only the
             # two open horizontal edges incident to column two cross hosts.
@@ -728,6 +743,9 @@ class Campaign:
             for length in (513, 515):
                 jobs.append(("device-split-lli", "device-split", (1, 1), None,
                              dict(delivery="bitcode", length=length)))
+        if suite >= 8:
+            for name in ("gradient-descent", "matmul", "tensor-contract"):
+                add(name, (2, 1))
         return jobs
 
     def run(self):

@@ -98,6 +98,9 @@ private def dispatch (live : Std.HashMap Nat Allocation) (rank serial ticket : N
   return (⟨ticket, events⟩, calls)
 
 private def kind : MemoryOp → String
+  | .lend .. => "slice-begin"
+  | .dispatch .. => "slice-dispatch"
+  | .reclaim .. => "slice-return"
   | .alloc .. => "allocate"
   | .launch .. | .stencil .. => "launch"
   | .awaitTask .. => "wait"

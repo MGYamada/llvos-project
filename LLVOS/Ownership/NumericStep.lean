@@ -55,14 +55,16 @@ private theorem Sound.settle (h : Sound env m) (g : Nat) :
     | none => simp
     | some s => cases s <;> simp [settled]; split <;> simp [Slot.loan]
 
-private theorem open_window {w} (ok : Check.window env i = .ok w) :
+private theorem open_window {w kernel} (ok : Check.window env i kernel = .ok w) :
     env.slots[i]? = some (.window w) := by
   unfold Check.window at ok
   split at ok <;> try contradiction
-  next atI => cases ok; exact atI
+  next atI =>
+    split at ok <;> try contradiction
+    cases ok; exact atI
 
-private theorem Sound.close (h : Sound env m) {commit}
-    (ok : Check.close env i commit = .ok env') :
+private theorem Sound.close (h : Sound env m) {commit kernel}
+    (ok : Check.close env i commit kernel = .ok env') :
     Sound env' m ∧ Change (sites env) (sites env') (some (.memory (.close i commit))) := by
   obtain ⟨w, win, ok⟩ := bind_ok.mp ok
   have live := open_window win
@@ -111,13 +113,14 @@ private theorem Sound.close (h : Sound env m) {commit}
     ∃ x, env.slots[id-1]? = some (.inputRead x) ∧ x.region = src
   | .memory (.finishRead id _) =>
     (∃ x, env.slots[id]? = some (.inputRead x)) ∧ env.slots[id+1]? = some .consumed
-  | .memory (.borrow _ w) => Admits env ⟨w.view, w.right⟩
+  | .memory (.borrow _ w) | .memory (.lend _ w) => Admits env ⟨w.view, w.right⟩
+  | .memory (.dispatch i k _) => kernelReady env i k = true
   | .memory (.sum i _) => ∃ w, env.slots[i]? = some (.window w) ∧ w.right = .read
   | .memory (.put i _) => ∃ w, env.slots[i]? = some (.window w) ∧ w.right = .write
   | .memory (.add i users _) =>
     ∃ w g, env.slots[i]? = some (.window w) ∧ w.right = .accumulate g ∧ w.user = users
   | .memory (.awaitTask i) => ∃ v, env.slots[i]? = some (.task v)
-  | .memory (.close i _) => ∃ w, env.slots[i]? = some (.window w)
+  | .memory (.close i _) | .memory (.reclaim i _) => ∃ w, env.slots[i]? = some (.window w)
   | .memory (.free i) => ∃ n shared, Admits env ⟨⟨i, n, 0, n, shared, none⟩, .write⟩
   | _ => True
 
@@ -214,7 +217,25 @@ theorem Sound.memory (h : Sound env m) {a : MemoryOp}
       obtain ⟨g, eq⟩ : ∃ g, w.right = .accumulate g := by
         cases e : w.right <;> simp [e, CoTangent.Borrow.group?] at group ⊢
       exact ⟨h, ⟨w, g, open_window win, eq, beq_iff_eq.mp who⟩, rfl⟩
-  | close id commit =>
+  | lend id w =>
+    rw [Check.memory] at ok
+    split at ok <;> try contradiction
+    obtain ⟨_, held, ok⟩ := bind_ok.mp ok
+    have granted := reserve_ok held
+    have done_ : fresh env id (.window w) = .ok env' := by
+      split at ok
+      · split at ok <;> first | exact ok | contradiction
+      · exact ok
+    have issued := sites_fresh done_
+    obtain ⟨_, rfl⟩ := fresh_ok done_
+    exact ⟨h.push rfl (by simpa [Slot.loan] using granted), granted, issued⟩
+  | dispatch id k arg =>
+    rw [Check.memory] at ok
+    split at ok <;> try contradiction
+    next ready =>
+      cases ok
+      exact ⟨h, ready, rfl⟩
+  | close id commit | reclaim id commit =>
     obtain ⟨closed, changed⟩ := h.close ok
     obtain ⟨w, win, _⟩ := bind_ok.mp ok
     exact ⟨closed, ⟨w, open_window win⟩, changed⟩

@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.Window.Trace
+public import LLVOS.Window.Conformance
 public import LLVOS.Reference
 
 public section
@@ -149,11 +150,20 @@ private def issue (b : Batch d) (inputs : Reference.WindowInputs) (i : Nat) (r :
     deltas := deltas.insert key delta
   return (deltas, out)
 
-/-- A rank sends one scalar per fragment. The owner applies one sum per
-    word after consuming the final participant, in handle order. The
-    physical offset and the prior logical value are checked independently. -/
+@[expose] def leaves (inputs : Reference.WindowInputs) (sites pids : List Nat) : Array UInt64 :=
+  ((requests sites pids).map fun key => inputs.snapshots.getD key 0).toArray
+
+/-- The order is fixed by the source, before placement. Never treat a
+    permutation of floating-point inputs as a proof of equal results. -/
+@[expose] def orderedDelta (inputs : Reference.WindowInputs) (b : Batch d) : UInt64 :=
+  (Butterfly.reduce (FieldOp.add.eval b.window.view.ty)
+    (leaves inputs b.sites (b.window.user.pids d))).getD 0
+
+/-- Integer transfers contain a partial. Floating transfers contain every
+    leaf, with the raw-word checksum used only for delivery accounting. -/
 private def commit (ix : Index d) (r : Fin n) (moves : Array (Transfer n))
-    (partials : Partials) (prior : Array UInt64) (events : Trace) : Except String Trace := do
+    (inputs : Reference.WindowInputs) (partials : Partials)
+    (prior : Array UInt64) (events : Trace) : Except String Trace := do
   let mut current := prior
   let mut out := events
   let mut sum : UInt64 := 0
@@ -161,18 +171,24 @@ private def commit (ix : Index d) (r : Fin n) (moves : Array (Transfer n))
     if r != x.source && r != x.target then continue
     unless x.right.group?.isSome && x.target == x.owner do throw "non-additive commit transfer"
     let delta := partials.getD (x.handle, x.source.val) 0
+    let b ← ix.batch x.handle
+    let ty := b.window.view.ty
+    let payload := if ty.isFloat then
+        (leaves inputs b.sites (x.users.localPids d x.source)).map UInt64.toNat
+      else #[delta.toNat]
     if x.source == x.target then
       out := out.push ⟨"local-add", x.step, x.handle, #[x.offset, x.count, delta.toNat]⟩
+      if ty.isFloat then out := out.push (data x payload)
     else
-      out := packet out x r 2 x.offset x.count #[delta.toNat]
+      out := packet out x r 2 x.offset x.count payload
     if r == x.target then
-      sum := sum + delta
-      let b ← ix.batch x.handle
+      if !ty.isFloat then sum := sum + delta
       if b.plan.ranks.getLast? == some x.source then
+        if ty.isFloat then sum := orderedDelta inputs b
         let start ← ix.start x
         for j in [:x.count] do
           let some old := current[start+j]? | throw "commit outside reference allocation"
-          let value := old + sum
+          let value := Reference.applyDelta ty b.sites.isEmpty old sum
           current := current.set! (start+j) value
           out := out.push ⟨"apply", x.step, x.handle,
             #[x.region, x.offset+j, old.toNat, sum.toNat, value.toNat]⟩
@@ -199,10 +215,44 @@ private def rightCode : Right → Nat
   | .write => 1
   | .accumulate _ => 2
 
+private def kernelData (events : Trace) (kind : String) (i id : Nat)
+    (parts : List (Memory.Shard S)) (xs : Array UInt64) (rank : Nat) (all : Bool)
+    (stored : Option Slice := none) : Except String Trace := do
+  let mut out := events
+  let mut start := 0
+  for part in parts do
+    let length := part.bytes.length / 8
+    if all || part.device == rank then
+      for (j, count) in chunks 0 length do
+        let (header, offset) := match stored with
+          | none => (#[part.device, start+j, count], start+j)
+          | some v => (#[v.region, part.bytes.start / 8 + j, count], v.first+start+j)
+        out := out.push ⟨kind, i, id, header⟩
+        out := out.push ⟨"data", i, id, ← words xs none offset count⟩
+    start := start + length
+  return out
+
+private def dispatch (d : Protocol.Direct S n) (inputs : Reference.WindowInputs)
+    (r : Fin n) (i first : Nat) (k : SliceKernel) (events : Trace) : Except String Trace := do
+  let mut out := events
+  let mut outputs := #[]
+  for j in [:k.params.size] do
+    let id := first+j
+    let some (w, xs) := inputs.kernel[id]? | throw "missing kernel snapshot"
+    let parts := Storage.parts d.placement.toHom w.view
+    if w.right == .read then out ← kernelData out "slice-input" i id parts xs r.val true
+    else outputs := outputs.push (id, parts, xs)
+  let some (_, primary, _) := outputs[0]? | throw "missing primary output"
+  let owners := fun ps : List (Memory.Shard S) => ps.map fun p => (p.device, p.bytes.length)
+  for (id, parts, xs) in outputs do
+    out ← kernelData out "slice-output" i id primary xs r.val (owners primary != owners parts)
+  return out
+
 private def project (ix : Index d) (program : Array Op) (inputs : Reference.WindowInputs)
     (domains : Array Nat) (r : Fin n) : Except String Trace := do
   let mut events := #[]
   let mut partials : Partials := {}
+  let decls := declarations program
   for op in program, i in [:program.size] do
     let .memory action := op | continue
     let moves := ix.moves[i]?.getD #[]
@@ -210,6 +260,19 @@ private def project (ix : Index d) (program : Array Op) (inputs : Reference.Wind
     let mut fences := #[]
     let mut result : Option Event := none
     match action with
+    | .lend id w =>
+      events := events.push ⟨"slice-open", i, id, #[w.view.region, rightCode w.right,
+        w.right.group?.getD 0, w.view.ty.code, w.view.count]⟩
+    | .dispatch id k _ => events ← dispatch d inputs r i id k events
+    | .reclaim id last =>
+      events := events.push ⟨"slice-wait", i, id, #[last.toNat]⟩
+      if last then
+        let some (.lend _ w) := decls[id]?.join | throw "missing slice argument"
+        if w.right != .read then
+          let some final := inputs.before[i]? | throw "missing kernel result at wait"
+          for (key, arg) in kernelGroup decls id w do
+            events ← kernelData events "slice-stored" i key (Storage.parts d.placement.toHom arg.view)
+              final r.val false (some arg.view)
     | .shardSum v field | .shardFill v field =>
       let kind := match action with | .shardSum .. => "shard-read" | _ => "shard-write"
       let some values := inputs.before[i]? | throw "missing reference state for shard access"
@@ -254,7 +317,7 @@ private def project (ix : Index d) (program : Array Op) (inputs : Reference.Wind
         events ← stored b r prior events
       if last && !moves.isEmpty then
         let some prior := inputs.before[i]? | throw "missing reference state at commit"
-        events ← commit ix r moves partials prior events
+        events ← commit ix r moves inputs partials prior events
     | _ => continue
     let mut spans := #[]
     for o in controls do

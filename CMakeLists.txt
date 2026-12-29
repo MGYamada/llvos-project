@@ -72,7 +72,7 @@ add_custom_target(llvos ALL
 
 add_library(llvos_runtime STATIC
   native/EmbeddedMain.cpp native/DefaultPolicy.c native/Launch.cpp native/Jit.cpp native/ObjectCache.cpp
-  native/Runtime.cpp native/Control.cpp native/Memory.cpp native/Mpi.cpp native/RankTrace.cpp)
+  native/Runtime.cpp native/Control.cpp native/Memory.cpp native/Slice.cpp native/Mpi.cpp native/RankTrace.cpp)
 target_compile_features(llvos_runtime PRIVATE cxx_std_17)
 target_compile_options(llvos_runtime PRIVATE -Wall -Wextra)
 # Invalidate generated code across local rebuilds as well as releases.
@@ -311,7 +311,7 @@ if(BUILD_TESTING)
   add_test(NAME launch COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/launch.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
   set_tests_properties(launch PROPERTIES TIMEOUT 180)
-  foreach(suite IN ITEMS shards stdout field_add life shard_ops stencil)
+  foreach(suite IN ITEMS shards stdout field_add life shard_ops stencil slices)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
     set_tests_properties(${suite} PROPERTIES TIMEOUT 240)

@@ -134,7 +134,7 @@ opt="$("$LLVM_CONFIG" --bindir)/opt"
 | Pass | Required input | Change |
 | --- | --- | --- |
 | `llvos-jit-o2` | Distributed carrier from `llvos-as` or `llvos-link` | Rechecks the image with the installed checker, updates its O2 policy byte and verifies the result. The output can be launched and replayed. |
-| `llvos-kernels` | Specialized rank IR with `!llvos.rank` for ABI 11 and LLVM 23.1.7 | Applies InstCombine and SimplifyCFG to internal numeric worker, range, edge and stencil definitions. Leaves `llvos_entry` unchanged. Rejects indirect calls and calls outside the supported kernels and LLVM intrinsics. |
+| `llvos-kernels` | Specialized rank IR with `!llvos.rank` for ABI 12 and LLVM 23.1.7 | Applies InstCombine and SimplifyCFG to internal numeric worker, range, edge, stencil and slice kernel definitions. Leaves `llvos_entry` unchanged. Rejects indirect calls and calls outside the supported kernels and LLVM intrinsics. |
 
 Rank IR is a projection for a particular placement. The second pass
 produces LLVM IR for analysis and further compilation. Launch the

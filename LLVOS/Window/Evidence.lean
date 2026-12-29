@@ -76,10 +76,15 @@ def expectedStamps (b : Batch d) : List Stamp :=
 def valueOf (inputs : Reference.WindowInputs) : Snapshot :=
   fun key => inputs.snapshots.getD key 0
 
+def increment (o : Observations) (inputs : Reference.WindowInputs) (b : Batch d) : UInt64 :=
+  if b.window.view.ty.isFloat then orderedDelta inputs b
+  else sumKeys (valueOf inputs) (o.keys b.id)
+
 structure Accounted (o : Observations) (inputs : Reference.WindowInputs) (b : Batch d) : Prop where
   issues : (o.keys b.id).Perm (requests b.sites (b.window.user.pids d))
   arithmetic : ∀ u ∈ o.updates, u.stamp.handle = b.id →
-    u.delta = sumKeys (valueOf inputs) (o.keys b.id) ∧ u.result = u.prior + u.delta
+    u.delta = increment o inputs b ∧
+      u.result = Reference.applyDelta b.window.view.ty b.sites.isEmpty u.prior u.delta
 
 def additiveIds (s : Schedule d ops) : List Nat :=
   s.batches.filterMap fun b => if b.window.right.group?.isSome then some b.id else none
@@ -106,9 +111,10 @@ def checkBatches (o : Observations) (inputs : Reference.WindowInputs)
     if add : b.window.right.group?.isSome = true then
       let ks ← certifyPermutation (o.keys b.id) (requests b.sites (b.window.user.pids d))
         s!"window {b.id} has missing or extra snapshots"
-      let delta := sumKeys (valueOf inputs) (o.keys b.id)
+      let delta := increment o inputs b
       if good : ∀ u ∈ o.updates, u.stamp.handle = b.id →
-          u.delta = delta ∧ u.result = u.prior + u.delta then
+          u.delta = delta ∧
+            u.result = Reference.applyDelta b.window.view.ty b.sites.isEmpty u.prior u.delta then
         return ⟨by
           intro c hc h
           rcases List.mem_cons.mp hc with rfl | hc
@@ -134,7 +140,48 @@ def checkCoverage (s : Schedule d ops) (inputs : Reference.WindowInputs) (o : Ob
 
 variable {s : Schedule d ops} {o : Observations} {inputs : Reference.WindowInputs}
 
-theorem Covers.update (h : Covers s inputs o) {u : Update} (hu : u ∈ o.updates) :
+def IntegerRegion (s : Schedule d ops) (region : Nat) : Prop :=
+  ∀ b ∈ s.batches, b.window.view.region = region → b.window.view.ty = .i64
+
+/-- The arithmetic of a floating owner update uses the logical tree. An
+    empty loan is an exact copy, even for a signaling NaN or signed zero. -/
+theorem Covers.floating_update (h : Covers s inputs o) {b : Batch d}
+    (hb : b ∈ s.batches) (add : b.window.right.group?.isSome = true)
+    (fp : b.window.view.ty.isFloat = true) {u : Update}
+    (hu : u ∈ o.updates) (id : u.stamp.handle = b.id) :
+    u.delta = orderedDelta inputs b ∧
+      u.result = if b.sites.isEmpty then u.prior else FieldOp.add.eval b.window.view.ty u.prior u.delta := by
+  simpa [increment, Reference.applyDelta, fp] using (h.batches b hb add).arithmetic u hu id
+
+/-- Different rank counts and different assignments to ranks preserve a
+    floating update when the prior bits and the ordered source snapshots
+    agree. The proof never assumes associativity of floating addition. -/
+theorem Covers.floating_placement {T : FinSystem} {m : Nat} {e : Protocol.Direct T m}
+    {s' : Schedule e ops} {o' : Observations} {inputs' : Reference.WindowInputs}
+    (h : Covers s inputs o) (h' : Covers s' inputs' o')
+    {b : Batch d} {b' : Batch e} (hb : b ∈ s.batches) (hb' : b' ∈ s'.batches)
+    (add : b.window.right.group?.isSome = true) (add' : b'.window.right.group?.isSome = true)
+    (fp : b.window.view.ty.isFloat = true) (ty : b.window.view.ty = b'.window.view.ty)
+    (sites : b.sites = b'.sites) (pids : b.window.user.pids d = b'.window.user.pids e)
+    (bits : ∀ key ∈ requests b.sites (b.window.user.pids d), valueOf inputs key = valueOf inputs' key)
+    {u v : Update} (hu : u ∈ o.updates) (hv : v ∈ o'.updates)
+    (id : u.stamp.handle = b.id) (id' : v.stamp.handle = b'.id) (old : u.prior = v.prior) :
+    u.delta = v.delta ∧ u.result = v.result := by
+  obtain ⟨du, ru⟩ := h.floating_update hb add fp hu id
+  obtain ⟨dv, rv⟩ := h'.floating_update hb' add' (ty ▸ fp) hv id'
+  have same : leaves inputs b.sites (b.window.user.pids d) =
+      leaves inputs' b'.sites (b'.window.user.pids e) := by
+    rw [← sites, ← pids]
+    unfold leaves
+    exact congrArg List.toArray (List.map_congr_left bits)
+  have delta : u.delta = v.delta := by
+    rw [du, dv]
+    unfold orderedDelta
+    rw [same, ty]
+  exact ⟨delta, by rw [ru, rv, sites, ty, old, delta]⟩
+
+theorem Covers.update (h : Covers s inputs o) {u : Update} (hu : u ∈ o.updates)
+    (integer : IntegerRegion s u.stamp.region) :
     u.delta = sumKeys (valueOf inputs) (o.keys u.stamp.handle) ∧ u.result = u.prior + u.delta := by
   have mem := h.stamps.mem_iff.mp (List.mem_map.mpr ⟨u, hu, rfl⟩)
   obtain ⟨b, hb, ht⟩ := List.mem_flatMap.mp mem
@@ -144,8 +191,10 @@ theorem Covers.update (h : Covers s inputs o) {u : Update} (hu : u ∈ o.updates
       obtain ⟨_, _, eq⟩ := List.mem_map.mp ht
       have id := congrArg Stamp.handle eq.symm
       change u.stamp.handle = b.id at id
+      have ty := integer b hb (congrArg Stamp.region eq)
       rw [id]
-      exact (h.batches b hb add).arithmetic u hu id
+      simpa [increment, ty, ScalarType.isFloat, Reference.applyDelta] using
+        (h.batches b hb add).arithmetic u hu id
   · contradiction
 
 private theorem permuteGroups {α β : Type} {f g : α → List β} {xs : List α}
@@ -199,7 +248,7 @@ theorem Covers.source_keys (h : Covers s inputs o)
 
 theorem sumSelected {α : Type} (xs : List α) (keep : α → Bool) (amount : α → UInt64)
     (keys : α → List Key) (snapshot : Snapshot)
-    (valid : ∀ x ∈ xs, amount x = sumKeys snapshot (keys x)) :
+    (valid : ∀ x ∈ xs, keep x = true → amount x = sumKeys snapshot (keys x)) :
     CoTangent.pullbackCopy ((xs.filter keep).map amount) =
       sumKeys snapshot (xs.flatMap fun x => if keep x then keys x else []) := by
   induction xs with
@@ -208,25 +257,32 @@ theorem sumSelected {α : Type} (xs : List α) (keep : α → Bool) (amount : α
     have tail := ih fun v hv => valid v (List.mem_cons_of_mem u hv)
     simp only [List.filter_cons, List.flatMap_cons]
     split
-    · rw [List.map_cons, CoTangent.pullbackCopy_cons, tail, valid u (by simp)]
+    · rw [List.map_cons, CoTangent.pullbackCopy_cons, tail, valid u (by simp) (by assumption)]
       simp only [sumKeys, List.map_append, CoTangent.pullbackCopy_append]
     · simpa using tail
 
 /-- Sum the recorded deltas themselves. This concerns the additive effect
     only. A subsequent ordinary write may replace the resulting word. -/
-theorem Covers.delta_keys (h : Covers s inputs o) (region through : Nat) (a : Address) :
+theorem Covers.delta_keys (h : Covers s inputs o) (region through : Nat) (a : Address)
+    (integer : IntegerRegion s region) :
     CoTangent.pullbackCopy (o.deltasAt region through a) =
       sumKeys (valueOf inputs) (o.keysAt region through a) := by
   unfold Observations.deltasAt Observations.keysAt
   rw [List.flatMap_map]
   exact sumSelected o.updates (fun u => u.stamp.atOwner region through a) Update.delta
-    (fun u => o.keys u.stamp.handle) (valueOf inputs) (fun _ hu => (h.update hu).1)
+    (fun u => o.keys u.stamp.handle) (valueOf inputs) (by
+      intro u hu keep
+      have eq : u.stamp.region = region := by
+        simp only [Stamp.atOwner, Bool.and_eq_true, beq_iff_eq] at keep
+        exact keep.1.1
+      exact (h.update hu (eq.symm ▸ integer)).1)
 
 theorem Covers.source_delta (h : Covers s inputs o)
     {region total i : Nat} {a : Address} (size : extent (declarations ops) region = some total)
+    (integer : IntegerRegion s region)
     (loc : (cells (shards d.placement.toHom total))[i]? = some a) :
     CoTangent.pullbackCopy (o.deltasAt region ops.size a) =
       sumKeys (valueOf inputs) (logicalKeys ops (ids d) region i) := by
-  rw [h.delta_keys, sumKeys_perm _ (h.source_keys size loc)]
+  rw [h.delta_keys _ _ _ integer, sumKeys_perm _ (h.source_keys size loc)]
 
 end LLVOS.Window.Native

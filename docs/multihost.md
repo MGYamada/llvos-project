@@ -17,7 +17,7 @@ below also works during development.
 The opt-in [driver](../scripts/test-apple-mpi.sh) uses the Apple `container`
 CLI on an Apple Silicon Mac. The tested configuration used version 1.6.1,
 Lean 4.36.0, Python 3.9 or later and two Debian trixie ARM64 guests.
-For suites 4 through 7, install LLVM 23.1.7 on the Mac as well. The host imports
+For suites 4 through 8, install LLVM 23.1.7 on the Mac as well. The host imports
 the mixed LLVM workers for reference execution and offline replay. The
 driver checks the examples before building the guests. Allow
 eight virtual CPUs, 10 GiB of guest memory and about 20 GiB of free disk.
@@ -85,8 +85,15 @@ remain enabled. This setting is specific to this test environment.
 
 ## Distributed input delivery
 
-[Suite 7](../tests/multihost.py) runs 101 CPU jobs. It retains all 91
-jobs from suite 6 and adds ten more across two Linux ARM64 guests.
+[Suite 8](../tests/multihost.py) runs 104 CPU jobs. The three new jobs
+run [gradient descent](../examples/gradient-descent.llo),
+[matrix multiplication](../examples/matmul.llo) and
+[tensor contraction](../examples/tensor-contract.llo) with two ranks on
+one guest and one rank on the other. Check the exact outputs, cross-host
+contributions, slice inputs and redistributed outputs as well as replay.
+
+Suite 7 retains all 91 jobs from suite 6 and adds ten more across two
+Linux ARM64 guests.
 
 * Two jobs assemble the ordinary worker separately, use `llvos-link`
   and `llvos-opt -O3`, then broadcast the resulting bitcode or run a

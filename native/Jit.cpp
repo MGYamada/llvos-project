@@ -31,7 +31,7 @@ static void check(LLVMErrorRef error) {
 // a whole-module O2 pipeline over the MPI callbacks or control graph.
 static bool kernel(LLVMValueRef f, bool all) {
     const std::string_view name(LLVMGetValueName(f));
-    return name.find("range") == 0 || name.find("stencil") == 0 ||
+    return name.find("range") == 0 || name.find("stencil") == 0 || name.find("slice") == 0 ||
            (all && (name.find("worker") == 0 || name.find("edge") == 0));
 }
 

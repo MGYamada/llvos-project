@@ -36,6 +36,7 @@ def kernels (p : Program) : Except String (Array Kernel) := do
     let .memory action := op | continue
     let (id, input) ← match action with
       | .launch _ _ id _ => pure (id, false)
+      | .dispatch .. => throw "slice kernels currently require the CPU backend"
       | .stencil _ _ _ s =>
         unless s.args == #[.element] do
           throw "GPU launch supports a single element input without halos"

@@ -1,5 +1,5 @@
 #include "Detection.hpp"
-#include "Policy.hpp"
+#include "Program.hpp"
 #include "llvos/check.h"
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/Constants.h>
@@ -66,7 +66,7 @@ struct SavePolicy : PassInfoMixin<SavePolicy> {
 
 bool isKernel(const Function &f) {
     if (f.isDeclaration() || !f.hasInternalLinkage()) return false;
-    for (auto prefix : {"worker", "range", "stencil", "edge"}) {
+    for (auto prefix : {"worker", "range", "stencil", "edge", "slice"}) {
         auto name = f.getName();
         if (name.consume_front(prefix) && !name.empty() &&
             name.find_first_not_of("0123456789") == StringRef::npos) return true;
@@ -86,8 +86,8 @@ struct Kernels : PassInfoMixin<Kernels> {
             auto *s = dyn_cast_or_null<MDString>(node->getOperand(i));
             return s && s->getString() == value;
         };
-        if (node->getNumOperands() != 2 || !matches(0, "11") || !matches(1, LLVM_VERSION_STRING))
-            return reject(m, "expected rank ABI 11 and LLVM " LLVM_VERSION_STRING);
+        if (node->getNumOperands() != 2 || !matches(0, std::to_string(llvos::adapterVersion)) || !matches(1, LLVM_VERSION_STRING))
+            return reject(m, "expected rank ABI 12 and LLVM " LLVM_VERSION_STRING);
         for (auto &f : m) {
             if (!isKernel(f)) continue;
             for (auto &b : f) for (auto &i : b) {
@@ -112,7 +112,7 @@ struct Kernels : PassInfoMixin<Kernels> {
 } // namespace
 
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-    return {LLVM_PLUGIN_API_VERSION, "LLVOS", "1 (LLVM " LLVM_VERSION_STRING ", rank ABI 11)",
+    return {LLVM_PLUGIN_API_VERSION, "LLVOS", "1 (LLVM " LLVM_VERSION_STRING ", rank ABI 12)",
             [](PassBuilder &pb) {
                 pb.registerPipelineParsingCallback([](StringRef name, ModulePassManager &pm,
                                                        ArrayRef<PassBuilder::PipelineElement> inner) {

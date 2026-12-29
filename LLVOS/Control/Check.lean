@@ -35,6 +35,7 @@ def restore (state : Entry) (next : Nat) : Except String Check.Env := do
 
 def movable : Check.Slot → Bool
   | .region .. | .returned .. | .consumed => false
+  | .window w => w.route != .kernel
   | _ => true
 
 def Edge.lookup (e : Edge) (id : Nat) : Nat :=
@@ -93,12 +94,12 @@ def checkScalar (c : Code) (idx : SSA.Index) (defs : SSA.Defs) (types : Array Sc
   let some (_, expr) := c.scalar[i]!.body[k]? | throw "extra scalar action"
   match a, expr with
   | .resource .., _ | .observe .., _ | .apply .., _ | .readRange .., _ => throw "expected a scalar action"
-  | .calc, .external .. => throw "missing external effect"
+  | .calc, .external .. | .calc, .fpExternal .. => throw "missing external effect"
   | .calc, _ => pure ()
   | .scratch (.load ..), .external 64 => pure ()
-  | .read site pid, .external 64 =>
+  | .read site pid, .external 64 | .read site pid, .fpExternal _ =>
     let (members, _) ← Check.field env site
-    unless types[site]? == some .i64 do throw "control requires an integer field"
+    unless types[site]?.map SSA.Ty.ofScalar == some expr.ty do throw "control read type mismatch"
     if let some user := pid then
       unless members.includes user do throw "control read outside field membership"
     else
@@ -138,15 +139,9 @@ def checkBlock (c : Code) (p : Program) (idx : SSA.Index) (defs : SSA.Defs)
         unless offset matches .reg .. do throw "expected an offset register"
         (SSA.use defs idx i (k+1) (.int 64) offset).mapError fun why => s!"line {line}: window offset requires a dominating i64 register ({why})"
       if let .apply _ arg := a then
-        SSA.use defs idx i (k+1) (.int 64) arg
         let some _ := setArgument op 0 | throw "invalid dynamic argument template"
-        let worker := match op with
-          | .spawn _ w .. | .memory (.launch _ _ w _) => some w
-          | _ => none
-        -- Stencil parameter types are checked individually by siteTypes.
-        unless (op matches .memory (.stencil ..)) ||
-            worker.bind (fun w => p.workers[w]?.map (·.input)) == some .i64 do
-          throw "dynamic argument requires an i64 worker"
+        let some ty := argumentType? p.workers types op | throw "missing dynamic parameter"
+        SSA.use defs idx i (k+1) (.ofScalar ty) arg
       if op matches .print .. then throw "a print must be a rank-local observation"
       env ← Check.step p env op
       if let some ev := op.event? then

@@ -65,6 +65,20 @@ def main(tools, llvm, mpi):
             check(rows(result) == ref, result)
             execute(cli, "--check-traces", original if i == 0 else job, 3, capture, "--lifetime")
 
+        # Keep slice syntax in the LLO entry while linking its input
+        # initializer from an ordinary LLVM library.
+        matrix = (ROOT / "examples/matmul.llo").read_text()
+        init = matrix[matrix.index("define f64 "):matrix.index("define kernel ")]
+        kernel = write("matrix.llo", matrix.replace(init, ""))
+        initializer = write("init.ll", init.replace("f64", "double"))
+        matrix_bc = d / "matrix.bc"
+        execute(link, kernel, initializer, "-o", matrix_bc)
+        report = json.loads(execute(cli, "--inspect", matrix_bc, "--json")[0])
+        check(report["calls"][-1]["kernel"]["name"] == "@gemm" and
+              report["workers"][0]["name"] == "@oneBased", report)
+        out, _ = execute(mpi, "-n", 3, tools / "llvos-lli", "--llvos-broadcast", matrix_bc)
+        check(rows(out) == {(0, 0): [(9, "f0x4064600000000000")]}, out)
+
         # Resolve a call from an ordinary definition in the entry through
         # a second library. All helpers are checked after LLVM resolution.
         mixed = write("mixed.llo", """declare i64 @step(i64)

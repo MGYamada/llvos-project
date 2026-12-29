@@ -71,10 +71,27 @@ void Control::translate(std::vector<Word> &d) {
         break;
     case 4: case 9: use(1); bind(2); break;      // window read, shard.sum
     case 6:
+        if (argumentSite != UINT64_MAX) {
+            require(!d.at(2), "cannot replace a field contribution");
+            const Word value = resolve(d.at(1), 0);
+            for (size_t i = 5; i < d.size(); i += 2) {
+                require(!d[i], "nonzero argument template");
+                d[i] = value;
+            }
+        }
         use(1);
         if (d.at(2)) for (size_t i = 5; i < d.size(); i += 2) use(i);
         break;
     case 10: case 13: use(1); use(2); break;     // shard.fill, finishRead
+    case 14:                                    // slice argument
+        bind(1); use(2);
+        if (d.at(3) == 2) use(4);
+        break;
+    case 15:                                    // slice dispatch
+        d.at(3) = resolve(d.at(1), d.at(3));
+        use(1);
+        break;
+    case 16: use(1); break;                      // return one argument
     default: throw std::runtime_error("invalid control memory command");
     }
 }
