@@ -136,8 +136,12 @@ flags, the image length and the global image in bounded chunks. Each rank compar
 bytes against its own image after applying the launch policy. A mismatch causes coordinated exit
 with status 2 before user code. Ranks still check readiness after local ORC
 preparation. All participants must speak the same startup protocol.
-Revision 9 adds a collective bounds check for dynamic reads and passes
-local input pointers to compiled bulk workers. Rebuild the compiler and
+Revision 10 binds [boot parameters](control.md#boot-parameters) locally
+on every rank. With broadcast, an initial vote covers transfer of the
+unbound template. Agreement on the complete binding and policy precedes
+shared communicator discovery. Revision 9 introduced collective bounds
+checks for dynamic reads and local input pointers for compiled bulk workers.
+Rebuild the compiler and
 runtime together and relink distributed programs. The JIT splits long entry points into
 ordered functions of at most 512 projected steps. The same callback table
 and runtime state pass through every part. The optimization pipeline inlines

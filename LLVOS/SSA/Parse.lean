@@ -217,12 +217,15 @@ def defineName (regs lbl : Names) (dst : String) : Except Diagnostic Names := do
 /-- LLVM has already parsed and verified the containing module. Rebuild
     only our closed, effect-free set of numeric operations and check it
     again, so a decoded worker never trusts the optimizer or source text. -/
-def worker (arg : String) (input output : ScalarType) (bs : Array Block) : Except Diagnostic Worker := do
+def worker (arg : String) (input output : ScalarType) (bs : Array Block)
+    (checkAttributes : Names → Graph → Except Diagnostic Unit := fun _ _ => pure ()) :
+    Except Diagnostic Worker := do
   let lbl ← labels bs
   let mut regs ← defineName {} lbl arg
   for b in bs do
     for l in b.body do
-      let dst :: "=" :: _ := l.words | throw <| syntaxAt l "side effects are not allowed in a worker"
+      let dst :: "=" :: _ := l.words |
+        throw <| syntaxAt l s!"side effects are not allowed in a worker: {l.words.headD ""}"
       regs ← l.check <| defineName regs lbl dst
   let mut g : Graph := #[]
   for b in bs do
@@ -248,6 +251,8 @@ def worker (arg : String) (input output : ScalarType) (bs : Array Block) : Excep
       | _ => terminator regs lbl b.term.words
     g := g.push ⟨phis, code, term⟩
   discard <| (validate g false input output).mapError (diagnostic .invalidArgument ·)
+  -- Source promises can be discharged only while SSA names are still available.
+  checkAttributes regs g
   return { Worker.identity with graph? := some g, input, output }
 
 end LLVOS.SSA.Text

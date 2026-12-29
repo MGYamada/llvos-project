@@ -1,6 +1,7 @@
 #include "Jit.hpp"
 #include "Launch.hpp"
 #include <lean/lean.h>
+#include <llvm-c/Core.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
 #include <unistd.h>
@@ -17,11 +19,39 @@
 
 extern "C" {
 lean_object *runtime_initialize_llvos_LLVOS_Launcher(uint8_t);
-lean_object *llvos_configure(lean_object *, lean_object *, lean_object *, lean_object *);
+lean_object *llvos_configure_args(lean_object *, lean_object *, lean_object *, lean_object *, lean_object *);
 lean_object *llvos_specialize(lean_object *, lean_object *, uint32_t, uint32_t, uint64_t);
 }
 
 namespace llvos {
+
+static constexpr Word adapterVersion = 10;
+
+// Ask the actual loader and libraries used by this runner. These two MPI
+// inquiries are legal before MPI_Init. No rank or communicator is created.
+static const char *loadedFrom(const void *address) {
+    Dl_info info{};
+    return dladdr(address, &info) && info.dli_fname ? info.dli_fname : "unknown";
+}
+
+int probeRuntime() {
+    unsigned llvmMajor, llvmMinor, llvmPatch;
+    LLVMGetVersion(&llvmMajor, &llvmMinor, &llvmPatch);
+    int major, minor, length;
+    char library[MPI_MAX_LIBRARY_VERSION_STRING];
+    if (MPI_Get_version(&major, &minor) != MPI_SUCCESS ||
+        MPI_Get_library_version(library, &length) != MPI_SUCCESS) {
+        std::fputs("cannot query the loaded MPI library\n", stderr);
+        return 1;
+    }
+    const std::string version(library, length);
+    std::printf("%u\n%u.%u.%u\n%s\n%d.%d\n%s\n%s\n",
+                static_cast<unsigned>(adapterVersion), llvmMajor, llvmMinor, llvmPatch,
+                loadedFrom(reinterpret_cast<const void *>(&LLVMGetVersion)),
+                major, minor, loadedFrom(reinterpret_cast<const void *>(&MPI_Get_version)),
+                version.substr(0, version.find_first_of("\r\n")).c_str());
+    return std::fflush(stdout) == 0 ? 0 : 1;
+}
 
 std::string World::discoverShared(bool hostLimit, bool usesShared) {
     boundedHost = hostLimit;
@@ -69,11 +99,14 @@ static void initializeEmbedded() {
     lean_dec_ref(init);
 }
 
-static void configure(Program &program, const char *hostLimit) {
-    if (!hostLimit && !std::getenv("LLVOS_PLACEMENT") && !std::getenv("LLVOS_WINDOW_DISABLE"))
+static void configure(Program &program, const char *hostLimit, const std::vector<std::string> &arguments) {
+    if (arguments.empty() && !program.isTemplate() &&
+        !hostLimit && !std::getenv("LLVOS_PLACEMENT") && !std::getenv("LLVOS_WINDOW_DISABLE"))
         return;
-    auto value = llvos_configure(lean_mk_string(program.image.c_str()), option(std::getenv("LLVOS_PLACEMENT")),
-                                 option(hostLimit), option(std::getenv("LLVOS_WINDOW_DISABLE")));
+    auto args = lean_mk_empty_array();
+    for (const auto &arg : arguments) args = lean_array_push(args, lean_mk_string(arg.c_str()));
+    auto value = llvos_configure_args(lean_mk_string(program.image.c_str()), option(std::getenv("LLVOS_PLACEMENT")),
+                                      option(hostLimit), option(std::getenv("LLVOS_WINDOW_DISABLE")), args);
     program.image = lean_string_cstr(value);
     lean_dec_ref(value);
 }
@@ -108,7 +141,6 @@ static bool unanimous(bool local) {
 // LLVM modules. A mismatching rank still participates in every broadcast.
 static bool exchangeImage(const World &world, Program &program, bool broadcast, bool windows,
                           bool protocol, bool lifetime, bool hosts) {
-    constexpr Word adapterVersion = 9;
     constexpr Word optimize = 32, distribute = 64;
     auto &image = program.image;
     // Receivers derive shared-memory requirements from the verified image
@@ -230,19 +262,21 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner, cons
     auto agree = [&](bool distributing) {
         const bool same = exchangeImage(world, program, distributing, windows, protocol, lifetime, hosts);
         if (!unanimous(same)) {
-            if (image.compare(0, 7, "error: ") == 0)
+            if (program.startsWith("error: "))
                 std::fprintf(stderr, "LLVOS rank %d input %s\n", world.rank, image.c_str());
             else if (!same && input.file)
                 std::fprintf(stderr, "LLVOS rank %d: %s: input or launch settings differ from rank 0\n",
                              world.rank, input.file);
             if (world.rank == 0) {
                 std::fprintf(stderr, "LLVOS inconsistent global program, launch options, adapter ABI or trace mode across ranks\n");
+                if (program.isBinding())
+                    std::fprintf(stderr, "Check that every rank supplies the same --llvos-arg name and value.\n");
                 if (input.file && !input.broadcast)
                     std::fprintf(stderr, "Check each local copy or use --llvos-broadcast if rank 0 has the input.\n");
             }
             return false;
         }
-        if (image.compare(0, 7, "error: ") != 0) return true;
+        if (!program.startsWith("error: ")) return true;
         if (!world.rank)
             std::fprintf(stderr, "LLVOS %s %s\n", input.file ? "rank 0 input" : "launch", image.c_str());
         return false;
@@ -251,9 +285,9 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner, cons
     if (input.broadcast && !agree(true)) return 2;
     const auto validation = Clock::now();
     try {
-        if (image.compare(0, 7, "error: ") != 0) {
+        if (!program.startsWith("error: ")) {
             if (input.broadcast && world.rank != 0) input.check(program);
-            configure(program, hostLimit);
+            configure(program, hostLimit, input.arguments);
         }
     } catch (const std::exception &e) {
         program.image = std::string("error: ") + e.what();
@@ -298,7 +332,7 @@ static int run(World &world, Jit &jit, int provided, std::thread::id owner, cons
             world.protocolTrace.open(RankTrace::Kind::protocol, protocolDirectory, world.size,
                                      world.rank, runId, domains, image.c_str());
         preparing = Clock::now();
-        entry = jit.prepare(specialize(world, domains, image), program.o2, world.rank);
+        entry = jit.prepare(specialize(world, domains, image), program, world, domains);
         if (world.trace) std::fprintf(stderr, "LLVOS JIT rank=%d policy=%s\n",
                                      world.rank, program.o2 ? "O2" : "default");
     } catch (const std::exception &e) {

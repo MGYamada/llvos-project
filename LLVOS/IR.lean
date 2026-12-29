@@ -9,8 +9,9 @@ public import Lean.Data.Json.FromToJson.Basic
 
 @[expose] public section
 
-/-! The serializable LLO 1 fragment. Use Program.check before execution. Each register is a numeric index allocated
-    once by the verifier. No user-supplied text is copied into LLVM IR. -/
+/-! The serializable LLO 1 fragment. Use Program.check before execution.
+    Registers in executable LLVM IR use numeric indices allocated by the
+    verifier. Source names may appear in separate, optional metadata. -/
 
 namespace LLVOS
 
@@ -164,11 +165,14 @@ def Worker.params (w : Worker) : Array ScalarType := #[w.input] ++ w.extra
 def Worker.legacyPair (w : Worker) : Bool :=
   w.extra == #[w.input] && w.output == w.input
 
-def Worker.needsV9 (w : Worker) : Bool :=
-  (!w.extra.isEmpty && !w.legacyPair) || w.body.any (· matches .sqrt ..) ||
-  w.graph?.any fun g => w.input.isFloat || w.output.isFloat || g.any fun b =>
+def SSA.Graph.usesFloat (g : SSA.Graph) : Bool :=
+  g.any fun b =>
     b.phis.any (fun p => p.ty matches .fp ..) ||
     b.body.any fun (_, e) => e matches .fp .. | .sqrt .. | .fpCast .. | .fcmp .. | .fpSelect ..
+
+def Worker.needsV9 (w : Worker) : Bool :=
+  (!w.extra.isEmpty && !w.legacyPair) || w.body.any (· matches .sqrt ..) ||
+  w.graph?.any fun g => w.input.isFloat || w.output.isFloat || g.usesFloat
 
 def Worker.usesSqrt (w : Worker) (t : ScalarType) : Bool :=
   w.body.any (fun c => match c with | .sqrt ty _ => ty == t | _ => false) ||

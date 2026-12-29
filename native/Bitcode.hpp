@@ -21,7 +21,8 @@ public:
     ~Bitcode();
 
     std::optional<Program> read(const std::string &bytes);
-    void create(const Program &program, const std::string &name);
+    void create(const Program &program, const std::string &name, const std::string &calls);
+    std::string_view callNotes() const;
     void setO2(const Program &program);
     std::string ir() const;
 };

@@ -32,7 +32,7 @@ if(APPLE)
   set(host_cc "/usr/bin/cc")
 endif()
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/llvos.llvm"
-  CONTENT "${LLVM_BINDIR}\n${host_cc}\n")
+  CONTENT "${LLVM_BINDIR}\n${host_cc}\n${MPIEXEC_EXECUTABLE}\n${LLVM_CONFIG}\n")
 option(LLVOS_STATIC_LLVM "Use LLVM component archives in the generated executable" OFF)
 if(LLVOS_STATIC_LLVM)
   llvm_config(archives --link-static --libfiles orcjit native irreader passes)
@@ -138,11 +138,9 @@ foreach(target llvos_input llvos_command llvos-driver llvos_tool llvos_run)
   target_compile_options(${target} PRIVATE -Wall -Wextra)
   target_include_directories(${target} SYSTEM PRIVATE "${LLVM_INCLUDES}" "${LEAN_PREFIX}/include")
 endforeach()
-foreach(target llvos_command llvos-driver llvos_tool)
-  target_compile_definitions(${target} PRIVATE LLVOS_LINK_CONFIG="${CMAKE_BINARY_DIR}/llvos.link")
-endforeach()
 target_compile_definitions(llvos_command PRIVATE LLVOS_LLVM_BIN="${LLVM_BINDIR}")
-target_compile_definitions(llvos-driver PRIVATE LLVOS_CLI="${CMAKE_SOURCE_DIR}/.lake/build/bin/llvos"
+target_compile_definitions(llvos_input PRIVATE LLVOS_LLVM_BIN="${LLVM_BINDIR}")
+target_compile_definitions(llvos-driver PRIVATE
   LLVOS_VERSION="${PROJECT_VERSION}" LLVOS_LLVM_VERSION="${LLVM_VERSION}")
 set(driver_flags ${flags})
 list(REMOVE_ITEM driver_flags "$<TARGET_FILE:llvos_runtime>" ${MPI_C_LIBRARIES} ${mpi_link_flags})
@@ -162,6 +160,9 @@ add_custom_command(OUTPUT "${tool_bin}/llvos-run"
     $<TARGET_OBJECTS:llvos_input> ${lean_archives}
   COMMAND_EXPAND_LISTS VERBATIM)
 add_custom_target(llvos_tools ALL DEPENDS llvos-driver "${tool_bin}/llvos-tool" "${tool_bin}/llvos-run")
+set(lean_cli "${CMAKE_SOURCE_DIR}/.lake/build/bin/llvos")
+add_custom_command(TARGET llvos_tools POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" -E create_symlink "${lean_cli}" "${tool_bin}/llvos-cli" VERBATIM)
 foreach(tool llvos llvos-as llvos-dis llvos-opt llvos-lli)
   add_custom_command(TARGET llvos_tools POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E create_symlink llvos-driver "${tool_bin}/${tool}" VERBATIM)
@@ -182,12 +183,59 @@ foreach(tool llvm-as llvm-dis opt lli)
     COMMAND "${CMAKE_COMMAND}" -E create_symlink ../../bin/llvos-driver "${compat_bin}/${tool}" VERBATIM)
 endforeach()
 
+# The build tree and the movable installation share a private layout.
+# All LLVOS-owned paths are relative to that root. Keep external tools
+# and libraries pinned to the exact dependencies selected at configure time.
+set(llvos_home lib/llvos)
+install(TARGETS llvos-driver RUNTIME DESTINATION "${llvos_home}/bin" COMPONENT Runtime)
+install(PROGRAMS "${tool_bin}/llvos-tool" "${tool_bin}/llvos-run"
+  DESTINATION "${llvos_home}/bin" COMPONENT Runtime)
+install(PROGRAMS "${lean_cli}" DESTINATION "${llvos_home}/bin" RENAME llvos-cli COMPONENT Runtime)
+install(FILES "${CMAKE_BINARY_DIR}/llvos.llvm" DESTINATION "${llvos_home}" COMPONENT Runtime)
+install(TARGETS llvos_runtime ARCHIVE DESTINATION "${llvos_home}" COMPONENT SDK)
+install(FILES ${lean_archives} DESTINATION "${llvos_home}" COMPONENT SDK)
+install(FILES examples/hello.llo examples/profile.llo DESTINATION share/llvos/examples COMPONENT SDK)
+
+set(installed_flags "")
+foreach(flag IN LISTS flags)
+  if(flag STREQUAL "$<TARGET_FILE:llvos_runtime>")
+    set(flag "@llvos/$<TARGET_FILE_NAME:llvos_runtime>")
+  elseif(flag IN_LIST lean_archives)
+    get_filename_component(archive "${flag}" NAME)
+    set(flag "@llvos/${archive}")
+  endif()
+  list(APPEND installed_flags "${flag}")
+endforeach()
+list(JOIN installed_flags "\n" installed_link_file)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/install/llvos.link" CONTENT "${installed_link_file}\n")
+install(FILES "${CMAKE_BINARY_DIR}/install/llvos.link" DESTINATION "${llvos_home}" COMPONENT SDK)
+
+function(install_driver_link name directory target component)
+  set(staging "${CMAKE_BINARY_DIR}/install/${directory}")
+  file(MAKE_DIRECTORY "${staging}")
+  file(CREATE_LINK "${target}" "${staging}/${name}" SYMBOLIC)
+  install(PROGRAMS "${staging}/${name}" DESTINATION "${directory}" COMPONENT "${component}")
+endfunction()
+foreach(tool llvos llvos-lli)
+  install_driver_link("${tool}" bin "../${llvos_home}/bin/llvos-driver" Runtime)
+endforeach()
+foreach(tool llvos-as llvos-dis llvos-opt)
+  install_driver_link("${tool}" bin "../${llvos_home}/bin/llvos-driver" SDK)
+endforeach()
+foreach(tool llvm-as llvm-dis opt lli)
+  install_driver_link("${tool}" compat/bin "../../${llvos_home}/bin/llvos-driver" Compatibility)
+endforeach()
+
 include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME lean COMMAND "${LAKE}" test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
   add_test(NAME version COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/version.py" "${PROJECT_VERSION}")
+  add_test(NAME installation COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/installation.py" "${CMAKE_COMMAND}" "${CMAKE_BINARY_DIR}"
+    "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
+  set_tests_properties(installation PROPERTIES TIMEOUT 240)
   add_test(NAME llvm_input COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/llvm_input.py" "${CMAKE_BINARY_DIR}/llvos.link"
     "${LLVM_BINDIR}" "${host_cc}")
@@ -196,10 +244,12 @@ if(BUILD_TESTING)
       "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}")
     set_tests_properties(${suite} PROPERTIES TIMEOUT 180)
   endforeach()
-  add_test(NAME lli_distributed COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/lli_distributed.py" "${tool_bin}" "${LLVM_BINDIR}"
-    "${MPIEXEC_EXECUTABLE}")
-  set_tests_properties(lli_distributed PROPERTIES TIMEOUT 360)
+  foreach(suite lli_distributed boot_args inspection)
+    add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}"
+      "${MPIEXEC_EXECUTABLE}")
+    set_tests_properties(${suite} PROPERTIES TIMEOUT 360)
+  endforeach()
   add_test(NAME llvm_worker COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/llvm_worker.py" "${MPIEXEC_EXECUTABLE}"
     "${CMAKE_BINARY_DIR}/llvos.link" "${LLVM_BINDIR}/llvm-as")

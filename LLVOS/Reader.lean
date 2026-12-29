@@ -14,7 +14,18 @@ open System
 def linkConfig : IO FilePath := do
   if let some config ← IO.getEnv "LLVOS_LINK_CONFIG" then return config
   let bin := (← IO.appPath).parent.getD "."
+  let sibling := bin / ".." / "llvos.link"
+  if ← (sibling.withExtension "llvm").pathExists then return sibling
   return bin / ".." / ".." / ".." / "build" / "native" / "llvos.link"
+
+/-- Only installed LLVOS archives use this prefix. Preserve external
+    library paths and individual flags verbatim, including spaces. -/
+def linkArguments (config : FilePath) : IO (List String) := do
+  let args := ((← IO.FS.readFile config).splitOn "\n").filter (· != "")
+  return args.map fun arg =>
+    if arg.startsWith "@llvos/" then
+      ((config.parent.getD ".") / (arg.drop 7).toString).toString
+    else arg
 
 /-- Only unquoted tokens can introduce LLO. LLVM strings (including quoted
     identifiers) can span lines. An escaped quote is written as a hex byte. -/
@@ -54,10 +65,14 @@ structure Tools where
   bin : FilePath
   cc : String
 
-private def tools : IO Tools := do
+def tools (nativeBin : Option FilePath := none) : IO Tools := do
   let cc := (← IO.getEnv "CC").getD "cc"
   let override ← IO.getEnv "LLVM_CONFIG"
   if override.isNone then
+    -- Standalone llvos-lli + llvos-run deployments have no SDK. Their
+    -- parent directory need not be related to the tools at all.
+    if let some bin := nativeBin then
+      if (← IO.getEnv "LLVOS_LINK_CONFIG").isNone then return ⟨bin, cc⟩
     let config := (← linkConfig).withExtension "llvm"
     if ← config.pathExists then
       if let bin :: compiler :: _ := (← IO.FS.readFile config).splitOn "\n" then
@@ -113,8 +128,9 @@ def disassemble (bytes : ByteArray) : IO (Except Diagnostic ByteArray) := do
 
 /-- Parse mixed modules with the same verifier. Only the canonicalized
     function bodies used as workers enter the subset importer. -/
-def canonical (text : String) (fallback : Option Diagnostic := none) : IO (Except Diagnostic String) := do
-  let t ← try tools catch e =>
+def canonical (text : String) (fallback : Option Diagnostic := none)
+    (nativeBin : Option FilePath := none) : IO (Except Diagnostic String) := do
+  let t ← try tools nativeBin catch e =>
     if let some d := fallback then return .error d
     throw e
   IO.FS.withTempDir fun dir => do

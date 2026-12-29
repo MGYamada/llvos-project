@@ -17,9 +17,9 @@ below also works during development.
 The opt-in [driver](../scripts/test-apple-mpi.sh) uses the Apple `container`
 CLI on an Apple Silicon Mac. The tested configuration used version 1.6.1,
 Lean 4.36.0, Python 3.9 or later and two Debian trixie ARM64 guests.
-For suites 4 and 5, install LLVM 23.1.7 on the Mac as well. The host imports
-the mixed LLVM worker for reference execution and offline replay. The
-driver checks that example before building the guests. Allow
+For suites 4 through 6, install LLVM 23.1.7 on the Mac as well. The host imports
+the mixed LLVM workers for reference execution and offline replay. The
+driver checks the examples before building the guests. Allow
 eight virtual CPUs, 10 GiB of guest memory and about 20 GiB of free disk.
 The first build needs network access. The script checks the Lean and LLVM
 archive hashes, pins the Debian image index, and uses the project's
@@ -85,7 +85,14 @@ remain enabled. This setting is specific to this test environment.
 
 ## Distributed input delivery
 
-[Suite 5](../tests/multihost.py) keeps all 82 suite 4 jobs and adds five
+[Suite 6](../tests/multihost.py) runs 91 jobs. Four jobs use the
+[profile loop](../examples/profile.llo) with two ranks on the builder
+and one on the second host. They reuse one O2 bitcode file and one
+linked executable at `N=256` and `N=512`. Each rank supplies the same
+`--llvos-arg=N=VALUE`. The checks cover the block sums, cross-host
+reads and replay of all four trace families with the recorded size.
+
+The other 87 jobs come from suite 5, which keeps all 82 suite 4 jobs and adds five
 2+1 jobs for [the mixed worker](../examples/llvm-worker.llo). Only the
 first guest has the input. The test installs identical copies of the
 `llvos-lli` driver and its sibling `llvos-run` on separate root disks. It
@@ -104,6 +111,12 @@ their [runtime dependencies](toolchain.md#running-on-multiple-ranks) at
 matching paths. Ensure rank zero can read the input. With a shared
 filesystem use `llvos-lli --llvos-per-rank FILE` to require a readable copy
 on every host and coordinate any lookup failure.
+
+For mixed source, the guest running rank zero has the LLVM tools in
+the directory selected at build time. The [local deployment test](../tests/lli_distributed.py)
+also copies the two executables, puts an unrelated `llvos.llvm` file
+in their parent directory and checks that rank zero still finds the
+right tools. Receiving ranks run with an unusable `LLVM_CONFIG`.
 
 ## Recording another allocation
 

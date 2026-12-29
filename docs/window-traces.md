@@ -8,9 +8,11 @@ original program and the observed placement.
 ## Run a check
 
 Use the [native build](../README.md) with the matching `llvos` compiler on
-your path. Rebuild the executable for image and adapter version 9.
+your path. Rebuild the executable for adapter ABI 10. For a parameterized
+program, repeat the [boot argument](toolchain.md#binding-a-boot-parameter)
+when checking a capture. The ABI 10 binding fixes the concrete extent.
 The Window trace format remains at version 1. Replay accepts complete
-integer captures from versions 8, 7, 6 and 5, the version 4 subset, and the version 3
+integer captures from versions 9, 8, 7, 6 and 5, the version 4 subset, and the version 3
 subset for Flat and ring jobs. Floating fields require at least version 6.
 Floating regions and `reduce.add … on all` require at least version 7.
 [Control graphs](control.md#inspection-and-replay) require at least version 8 and
@@ -18,7 +20,7 @@ reconstruct the Window schedule on the selected path. The
 standalone Window checker also reads complete version 2 captures with the
 original three-field program and no launch overrides. For versions 2–4
 the checker reconstructs the earlier RMA-first policy for ordinary reads
-and writes. Versions 5 through 9 use the [per-fragment size rule](llo.md#window-routes).
+and writes. Versions 5 through 10 use the [per-fragment size rule](llo.md#window-routes).
 Replay rejects mixed image versions and incomplete event sequences,
 including writes without owner observations.
 

@@ -96,10 +96,13 @@ def verify(root, name):
             all("first" in series and len(series["repetitions"]) == meta["samples"]
                 for series in timing["series"].values()), "Incomplete Linux measurements")
     report = json.loads((campaign / "report.json").read_text())
-    require(report["complete"] and report.get("suite") == 5 and len(report["jobs"]) == 87,
-            "Expected all 87 jobs from VM suite 5")
-    require([job.get("delivery") for job in report["jobs"][82:]] ==
+    require(report["complete"] and report.get("suite") == 6 and len(report["jobs"]) == 91,
+            "Expected all 91 jobs from VM suite 6")
+    require([job.get("delivery") for job in report["jobs"][82:87]] ==
             ["source", "bitcode", "missing", "corrupt", "deployed"], "Missing distributed toolchain jobs")
+    require([(job["binary"], job.get("length")) for job in report["jobs"][87:]] ==
+            [(key, n) for key in ("profile-lli", "profile-deployed") for n in (256, 512)],
+            "Missing parameterized boot jobs")
     with tarfile.open(setup / "mpi.tar.gz") as bundle:
         for path in ("lib/libmpi.so.12", "bin/hydra_pmi_proxy"):
             require(digest(bundle.extractfile(path).read()) == report[path], f"Wrong {path}")

@@ -491,13 +491,16 @@ def windowImageV2 (p : CheckedProgram) : String :=
     ("workers", toJson p.program.workers), ("ops", toJson p.program.ops)]
   (Json.mkObj [("version", toJson 2), ("program", legacy)]).compress
 
-def decode (text : String) : Except String CheckedProgram := do
+def decodeVersioned (text : String) : Except String (CheckedProgram × Nat) := do
   let json ← Json.parse text
   let version ← (json.getObjValAs? Nat "version").mapError fun _ => "missing or invalid LLVOS image version"
   unless version == imageVersion || version == 8 do throw s!"unsupported LLVOS image version {version}"
   let p ← json.getObjValAs? Program "program"
   if version == 8 && p.needsV9 then throw "program requires LLVOS image version 9"
-  p.check
+  return (← p.check, version)
+
+def decode (text : String) : Except String CheckedProgram :=
+  (decodeVersioned text).map Prod.fst
 
 end CheckedProgram
 end LLVOS

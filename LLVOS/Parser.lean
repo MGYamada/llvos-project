@@ -31,6 +31,12 @@ def name (sigil : Char) (s : String) : Except Diagnostic Unit := do
       xs.all (fun ch => ch.isAlphanum || ch == '_' || ch == '.') do
     throw <| diagnostic .invalidIdentifier s!"invalid identifier '{s}'" [s]
 
+/-- The source and template readers reserve the same built-in names. -/
+def parameterName (arg : String) : Except Diagnostic Unit := do
+  name '%' arg
+  if ["%rank", "%size", "%nodes", "%pid", "%index"].contains arg then
+    throw <| diagnostic .duplicateName s!"reserved @boot parameter {arg}" [arg]
+
 def number (s : String) (limit : Nat) : Except Diagnostic Nat := do
   let some x := decimalNat? s | throw <| diagnostic .invalidNumber s!"expected an unsigned integer, got '{s}'"
   if x > limit then throw <| diagnostic .invalidNumber s!"integer '{s}' exceeds {limit}"

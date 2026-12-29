@@ -5,7 +5,7 @@ from xml.etree import ElementTree
 
 
 REQUIRED = {"lean", "version", "llvm_input", "llvm_worker", "control", "native", "launch", "grid", "window_profile",
-            "llvm_cli", "distributed_bitcode", "lli_distributed",
+            "llvm_cli", "distributed_bitcode", "lli_distributed", "boot_args", "inspection", "installation",
             "shards", "stdout", "field_add", "floating", "life", "shard_ops", "stencil",
             "protocol_profile", "lifetime_profile", "protocol_progress"}
 

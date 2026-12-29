@@ -1,0 +1,30 @@
+; Set --llvos-arg=N=512 for two complete blocks of 256 square roots.
+declare double @llvm.sqrt.f64(double)
+
+define double @sample(i64 %index) {
+entry:
+  %x = uitofp i64 %index to double
+  %y = call double @llvm.sqrt.f64(double %x)
+  ret double %y
+}
+
+define llo @boot(i64 %N) {
+entry:
+  %f = alloc f64 %N across all
+  %t = launch @sample(i64 %index) write %f
+  wait %t
+  br label %read
+read:
+  %first = phi i64 [ 0, %entry ], [ %next, %read ]
+  %w = borrow.window read %f from %first count 256 on 0
+  %s = window.sum f64 %w
+  close %w
+  print f64 %s
+  release %s
+  %next = add i64 %first, 256
+  %more = icmp ult i64 %next, %N
+  br i1 %more, label %read, label %done
+done:
+  release %f
+  ret void
+}

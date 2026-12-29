@@ -13,8 +13,25 @@ open Parser (Line)
 structure Source where
   source : Parser.Source
   protocols : List Line := []
+  parameter : Option String := none
 
-private def calls (body : List Line) : List (String × Nat) :=
+private def bootParameter (head : Line) : Except Diagnostic (Option String) := head.check do
+  match head.words.drop 3 with
+  | ["(", ")", "{"] => return none
+  | ["(", ty, arg, ")", "{"] =>
+    unless ty == "i64" do
+      throw <| diagnostic .typeMismatch s!"@boot parameter {arg} must be i64, got {ty}" [arg]
+    Parser.parameterName arg
+    return some arg
+  | _ =>
+    let names := head.words.filter (·.startsWith "%")
+    if let some name := names.find? (fun x => names.count x > 1) then
+      throw <| diagnostic .duplicateName s!"duplicate @boot parameter {name}" [name]
+    throw <| diagnostic .syntaxError "expected 'define llo @boot() {' or 'define llo @boot(i64 %N) {'"
+
+/-- Worker names and original call lines in source block order. This
+    information is optional once all calls have numeric worker IDs. -/
+def calls (body : List Line) : List (String × Nat) :=
   body.filterMap fun l => match l.words with
     | _ :: "=" :: "spawn" :: fn :: _ | _ :: "=" :: "launch" :: fn :: _ => some (fn, l.number)
     | _ => none
@@ -124,14 +141,17 @@ private def workerError? (d : Diagnostic) (lines : List Line) : Option Diagnosti
 /-- LLO-only files need no external LLVM reader. Otherwise remove exactly
     the top-level LLO lines, leaving blank lines at the original locations.
     The rest is one LLVM module, including unused helpers and metadata. -/
-def parse (text : String) : IO (Except Diagnostic Source) := do
+def parse (text : String) (nativeBin : Option System.FilePath := none) : IO (Except Diagnostic Source) := do
   let legacy := Parser.parseWithReturn text
-  if let .ok src := legacy then return .ok ⟨src, []⟩
+  if let .ok src := legacy then return .ok { source := src }
   let lines := Parser.tokenize (Reader.visible text)
-  let (before, rest) := lines.span (fun l => l.words != ["define", "llo", "@boot", "(", ")", "{"])
-  let start :: rest := rest | return legacy.map (fun s => ⟨s, []⟩)
+  let (before, rest) := lines.span (fun l => l.words.take 3 != ["define", "llo", "@boot"])
+  let start :: rest := rest | return legacy.map (fun s => { source := s })
+  let parameter ← match bootParameter start with
+    | .ok name => pure name
+    | .error d => return .error d
   let (boot, ending) := rest.span (fun l => l.words != ["}"])
-  let last :: after := ending | return legacy.map (fun s => ⟨s, []⟩)
+  let last :: after := ending | return legacy.map (fun s => { source := s })
   let directives := before.filter (fun l => ["protocol", "system"].contains (l.words.headD ""))
   let protocol := directives.filter (·.words.head? == some "protocol")
   let system := directives.filter (·.words.head? == some "system")
@@ -160,15 +180,15 @@ def parse (text : String) : IO (Except Diagnostic Source) := do
   let body := Parser.bootLines boot
   let fallback ← match Parser.parse (String.intercalate "\n" simple.toList ++ stub) with
     | .ok base =>
-      if protocol.isEmpty && !(body.any fun l => ["br", "switch"].contains (l.words.headD "")) then
-        return legacy.map (fun s => ⟨s, []⟩)
-      return .ok ⟨{ base with boot := body }, protocol⟩
+      if parameter.isNone && protocol.isEmpty && !(body.any fun l => ["br", "switch"].contains (l.words.headD "")) then
+        return legacy.map (fun s => { source := s })
+      return .ok ⟨{ base with boot := body }, protocol, parameter⟩
     | .error d => pure (workerError? d lines)
   let parsed := Parser.parse (String.intercalate "\n" layout.toList ++ stub)
-  let .ok base := parsed | return parsed.map (fun s => ⟨s, []⟩)
-  let ir ← Reader.canonical (String.intercalate "\n" llvm.toList) fallback
+  let .ok base := parsed | return parsed.map (fun s => { source := s })
+  let ir ← Reader.canonical (String.intercalate "\n" llvm.toList) fallback nativeBin
   return do
     let imported ← importUsed { base with boot := body } (← ir)
-    return ⟨imported, protocol⟩
+    return ⟨imported, protocol, parameter⟩
 
 end LLVOS.Mixed

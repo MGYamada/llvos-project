@@ -6,6 +6,7 @@ from random import Random
 import sys
 import tempfile
 
+from diagnostics import report as check_report
 from launch import Campaign
 from native import ROOT, check, rows, run
 
@@ -386,6 +387,167 @@ define i32 @main() {
               diag["line"] == len(candidate.splitlines()) + 2, diag)
 
 
+def clang_workers(c, config, assembler):
+    fixture = ROOT / "tests/fixtures/clang"
+    boot = (fixture / "boot.llo").read_text()
+    # Use the host compiler as an independent unsigned-long oracle. The
+    # pinned Linux CI toolchain contains the LLVM tools but not Clang.
+    driver = c.root / "driver.c"
+    driver.write_text(r"""#include <stdio.h>
+extern unsigned long twice(unsigned long);
+int main(void) {
+  unsigned long xs[] = {0, 1, 2, 3, 4, 1UL << 63, ~0UL};
+  for (unsigned i = 0; i < sizeof(xs) / sizeof(*xs); ++i)
+    printf("%lu\n", twice(xs[i]));
+}
+""")
+    cc = config.with_suffix(".llvm").read_text().splitlines()[1]
+    oracle = c.root / "oracle"
+    run([cc, "-O2", driver, fixture / "twice.c", "-o", oracle])
+    values = list(map(int, run([oracle])[0].splitlines()))
+    check(values == [0, 2, 4, 6, 8, 0, 2**64 - 2], values)
+    wanted = {(pid % 3, pid): [(0, v)] for pid, v in enumerate(values[:5])}
+    wanted[0, 0] += [(4, sum(values[:5])), (5, values[5]), (6, values[6])]
+    sources = {"hand": "define i64 @twice(i64 %x) {\nentry:\n  %v = add i64 %x, %x\n  ret i64 %v\n}\n"}
+    for target in ("macos", "linux", "macos-o0", "linux-o0"):
+        sources[target] = (fixture / f"{target}.ll").read_text()
+    clang = assembler.with_name("clang")
+    if clang.exists():
+        for level in (0, 2):
+            sources[f"clang-o{level}"], _ = run(
+                [clang, "-S", "-emit-llvm", f"-O{level}", fixture / "twice.c", "-o", "-"])
+
+    tools = config.parent / "bin"
+    captures = {}
+    for name, source in sources.items():
+        path = c.root / f"{name}.llo"
+        path.write_text(source)
+        run([c.compiler, "--check", path], env=c.env)
+        path.write_text(source + boot)
+        out, _ = run([c.compiler, "--run-ref", path, 3], env=c.env)
+        check(rows(out) == wanted, (name, out))
+        bc = path.with_suffix(".bc")
+        run([tools / "llvos-as", path, "-o", bc], env=c.env)
+        exe = path.with_suffix(".exe")
+        run([c.compiler, bc, "-o", exe], env=c.env)
+        out, _, captures[name] = c.launch((bc, exe), 3)
+        check(rows(out) == wanted, (name, out))
+    # The two producers differ in linkage and code generation preferences.
+    # Their numeric image, including the program identity used for replay, must agree.
+    for suffix in ("", "-o0"):
+        run([c.compiler, "--check-traces", c.root / f"linux{suffix}.bc", 3,
+             captures["macos" + suffix], "--lifetime"], env=c.env)
+    run([c.compiler, "--check-traces", c.root / "hand.bc", 3, captures["linux-o0"], "--lifetime"],
+        env=c.env)
+
+
+def local_slot(c):
+    path = c.root / "local.llo"
+    boot = "define llo @boot() {\n  %g = spawn @entry(i64 %pid) on all\n  wait %g\n  ret void\n}\n"
+    slot = "%p = alloca i64, align 16"
+    store = "store i64 %x, ptr %p, align 8"
+    load = "%y = load i64, ptr %p, align 4"
+    local = f"""define internal i64 @copy(i64 %x) {{
+  {slot}
+  {store}
+  {load}
+  ret i64 %y
+}}
+define i64 @entry(i64 %x) {{
+  %a = call i64 @copy(i64 %x)
+  %b = call i64 @copy(i64 %a)
+  ret i64 %b
+}}
+"""
+    path.write_text(local + boot)
+    out, _ = run([c.compiler, "--run-ref", path, 3], env=c.env)
+    check(rows(out) == {(i, i): [(0, i)] for i in range(3)}, out)
+    for old, new in [
+        (store, ""), (store, load.replace("%y", "%early") + "\n  " + store),
+        (store, store + "\n  " + store), (store, store.replace("%x", "5")),
+        (slot, slot + "\n  %other = alloca i64, align 8"),
+        (slot, slot.replace("i64,", "i64, i64 2,")),
+        (slot, slot.replace("i64", "i32")), (slot, slot.replace("16", "4")),
+        (load, load.replace("align 4", "align 32")),
+        (load, load.replace("load", "load volatile")),
+        (store, store.replace("store", "store volatile")),
+        (load, "%y = load atomic i64, ptr %p seq_cst, align 8"),
+        (store, "store atomic i64 %x, ptr %p seq_cst, align 8"),
+        (load, "%q = getelementptr i64, ptr %p, i64 0\n  " + load.replace("%p", "%q")),
+        (load, "%escaped = ptrtoint ptr %p to i64\n  " + load),
+        (load, "br label %next\nnext:\n  " + load),
+    ]:
+        module = local.replace(old, new)
+        path.write_text(module)
+        check_report("accepted", path, env=c.env)
+        path.write_text(module + boot)
+        d, = check_report("rejected", path, env=c.env)
+        check("@copy" in d["message"] and "@entry" in d["message"] and
+              d["line"] == len(module.splitlines()) + 2, (new, d))
+
+
+def clang_contracts(c):
+    path = c.root / "contract.llo"
+    boot = "define llo @boot() {\n  %g = spawn @entry(i64 %pid) on all\n  wait %g\n  ret void\n}\n"
+    # The maximum value of x << 63 is exactly 2^63. llvm-dis prints both
+    # endpoints below as negative numbers but the comparison is unsigned.
+    high_bit = """define range(i64 0, -9223372036854775807) i64 @entry(i64 %x) {
+  %r = shl i64 %x, 63
+  ret i64 %r
+}
+"""
+    path.write_text(high_bit + boot)
+    out, _ = run([c.compiler, "--run-ref", path, 2], env=c.env)
+    check(rows(out) == {(0, 0): [(0, 0)], (1, 1): [(0, 2**63)]}, out)
+    path.write_text(high_bit.replace(str(2**63 - 1), str(2**63)) + boot)
+    d, = check_report("rejected", path, env=c.env)
+    check("range" in d["message"] and str(2**63) in d["message"] and d["line"] == 6, d)
+
+    # The callee's return sites turn into phi inputs during inlining.
+    # Check the promise on both paths, even if this run takes only one.
+    source = """define i64 @entry(i64 %x) {
+  %v = call i64 @helper(i64 %x)
+  ret i64 %v
+}
+define internal noundef range(i64 0, -1) i64 @helper(i64 %x) #0 {
+  %bit = icmp eq i64 %x, 0
+  %even = shl i64 %x, 1
+  br i1 %bit, label %a, label %b
+a:
+  ret i64 0
+b:
+  ret i64 %even
+}
+attributes #0 = { nounwind memory(none) "target-cpu"="generic" }
+"""
+    path.write_text(source + boot)
+    out, _ = run([c.compiler, "--run-ref", path, 3], env=c.env)
+    check(rows(out) == {(i, i): [(0, 2*i)] for i in range(3)}, out)
+    for old, new, reason in [
+        ("ret i64 0", "ret i64 -1", "range"),
+        ("ret i64 %even", "ret i64 %x", "range"),
+        ("shl i64 %x, 1", "shl i64 %x, 0", "range"),
+        ("0, -1", "0, -2", "range"),
+        ("0, -1", "1, 0", "range"),
+        ("@helper(i64 %x) #0", "@helper(i64 range(i64 0, -1) %x) #0", "parameter"),
+        ("shl i64", "shl nuw i64", "nuw"),
+        ("shl i64", "shl nsw i64", "nsw"),
+        ("memory(none)", "memory(read)", "memory"),
+        ("nounwind", 'nounwind "unknown-worker-option"="apple-m1"', "unknown-worker-option"),
+        ("nounwind", 'nounwind "no-trapping-math"="false"', "no-trapping-math"),
+        ("%bit = icmp eq i64 %x, 0", "%bit = fcmp oeq double 0.0, 0.0", "target-cpu"),
+    ]:
+        module = source.replace(old, new)
+        path.write_text(module)
+        check_report("accepted", path, env=c.env)
+        path.write_text(module + boot)
+        d, = check_report("rejected", path, env=c.env)
+        check(d["line"] == len(module.splitlines()) + 2 and "@entry" in d["message"] and
+              reason in d["message"], (new, d))
+        if reason == "range":
+            check("@helper" in d["message"], d)
+
+
 def compare_widths(c, assembler, cc):
     """Compare the same generated graphs with llc, Lean and native MPI."""
     rng = Random(287)
@@ -443,6 +605,9 @@ def main(launcher, config, assembler):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         c = Campaign(root, launcher, config)
+        clang_workers(c, config, assembler)
+        local_slot(c)
+        clang_contracts(c)
         old_adapter(c, config)
         worker_limit(c)
         scheduling(c)

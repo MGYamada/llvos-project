@@ -47,6 +47,7 @@ def main(tools, stock):
                       command.encode() in out and b"LLVM 23.1.7" in out, (command, flag, out, err))
                 if flag == "--help" and name == "lli":
                     check(b"--llvos-broadcast" in out and b"--llvos-per-rank" in out, out)
+                    check(b"--llvos-arg" in out, out)
                     check(b"LLVOS_MPI_START_TIMEOUT_SECONDS" in out and b"every rank" in out, out)
         src = root / 'input "quoted".llo'
         for case in [*MODULES, *INVALID]:
@@ -131,6 +132,8 @@ def main(tools, stock):
         compare("lli", "--jit-kind=orc", "host.bc")
         compare("lli", "host.bc", "--version", success=False)
         compare("lli", "host.bc", "-x", "--llvos-broadcast", success=False)
+        compare("lli", "host.bc", "--llvos-arg=N=512", success=False)
+        compare("lli", "--llvos-arg=N=512", "host.bc", success=False)
         compare("lli", "missing.bc", success=False)
         compare("opt", "-passes=unknown-pass", "host.bc", success=False)
         compare("llvm-dis", "-", "-o", "-", data=b"not bitcode", success=False)

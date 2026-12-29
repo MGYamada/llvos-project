@@ -12,7 +12,7 @@
 extern "C" {
 lean_object *runtime_initialize_llvos_LLVOS_Toolchain(uint8_t);
 uint8_t llvos_is_source(lean_object *);
-lean_object *llvos_compile_source(lean_object *);
+lean_object *llvos_compile_document(lean_object *, lean_object *, uint8_t);
 lean_object *llvos_check_image(lean_object *);
 }
 
@@ -73,12 +73,13 @@ bool isSource(const std::string &bytes) {
     return llvos_is_source(value);
 }
 
-Program compileSource(const std::string &text) {
+Program compileSource(const std::string &text, std::string *calls) {
     initialize();
     // The mixed-module importer uses IO.Process.output, including its
     // asynchronous stderr reader. Keep that pool out of the MPI runtime.
     lean_init_task_manager_using(1);
-    auto io = llvos_compile_source(lean_mk_string_from_bytes(text.data(), text.size()));
+    auto io = llvos_compile_document(lean_mk_string_from_bytes(text.data(), text.size()),
+                                     lean_mk_string(LLVOS_LLVM_BIN), calls != nullptr);
     lean_finalize_task_manager();
     if (lean_io_result_is_error(io)) {
         lean_dec_ref(io);
@@ -86,7 +87,9 @@ Program compileSource(const std::string &text) {
     }
     auto result = lean_io_result_take_value(io);
     checkResult(result, false);
-    Program program{lean_string_cstr(lean_ctor_get(result, 0))};
+    auto pair = lean_ctor_get(result, 0);
+    Program program{lean_string_cstr(lean_ctor_get(pair, 0))};
+    if (calls) *calls = lean_string_cstr(lean_ctor_get(pair, 1));
     lean_dec_ref(result);
     return program;
 }

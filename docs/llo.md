@@ -52,7 +52,11 @@ with `ret void` is the simplest boot program. A graph can use `br`, `switch`,
 
 The optional system declaration names the single logical system. Put
 protocol declarations and worker definitions before the distributed entry
-`define llo @boot() {`. Ordinary LLVM modules can omit this entry entirely.
+`define llo @boot() {` or `define llo @boot(i64 %N) {`. Ordinary LLVM modules
+can omit this entry entirely. A [boot parameter](control.md#boot-parameters)
+is a read-only integer common to all ranks, supplied at launch with
+`--llvos-arg=N=VALUE`. The [profile loop](../examples/profile.llo) uses
+one such value for an allocation and its loop bound.
 
 | Declaration | Logical nodes and default placement |
 | --- | --- |
@@ -414,8 +418,8 @@ one arena in logical order. Some ranks can own zero elements.
 
 | Form | Effect |
 | --- | --- |
-| `%x = alloc TYPE L across all` | Create a distributed region with ordinary host storage. |
-| `%x = alloc.shared TYPE L across all` | Allocate in each MPI shared-memory domain. |
+| `%x = alloc TYPE L across all` | Create a distributed region with ordinary host storage. L is a literal or the declared boot parameter. |
+| `%x = alloc.shared TYPE L across all` | Allocate in each MPI shared-memory domain. L is a literal. |
 | `%a, %b = split %x at K` | Consume the owner and create nonempty adjacent owners for [0,K) and [K,L), relative to x. |
 | `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
 | `%job = launch @f(TYPE ARG) write %a` | Run a worker at each owned element, writing the result. ARG is a literal or `%index`, the absolute logical element index. |
