@@ -23,6 +23,13 @@ revision, commands, hardware and tool versions, actual route, transfer
 records, output comparisons and replay logs. A CPU fallback, a skipped
 test, a simulated receipt or a compiled artifact leaves this gate open.
 
+The [LLO 2 migration policy](llo-2.ja.md) preserves the absolute logical
+indices required by #42. The kernel computes each one as `%dst.base`
+plus the slice-relative `%index`. Changing the MPI partition or the GPU
+block size must leave the result unchanged. Compare the same LLO 2 program
+on the CPU reference, native CPU and required NVPTX paths. Capture fresh
+traces for each run with the matching generation of the replay tools.
+
 ## Goal and observable behavior
 
 The goal is to use the combined, available memory of many GPUs as one large
