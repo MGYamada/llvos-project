@@ -11,8 +11,21 @@ open Parser (Line)
     direct calls before constructing numeric SSA. No function pointers,
     LLVM bodies or unresolved symbols enter the saved worker graph. -/
 
+/-- Locate the return type relative to the function name. Keep the
+    linkage, calling convention and attributes for validation in prepare. -/
+structure Header where
+  name : String
+  modifiers : List String
+  result : String
+  params : List String
+
+def Header.parse? (words : List String) : Option Header := do
+  let "define" :: rest := words | none
+  let (before, name :: "(" :: params) := rest.span (fun w => !w.startsWith "@") | none
+  return ⟨name, before.dropLast, ← before.getLast?, params⟩
+
 structure Raw where
-  header : List String
+  header : Header
   body : List Line
 
 structure Module where
@@ -84,11 +97,9 @@ private def promoteSlot (name arg : String) (b : Text.Block) : Except Diagnostic
 private def prepare (m : Module) (name : String) : Except Diagnostic Function := do
   let some defn := m.defs[name]? |
     throw <| diagnostic .unknownWorker s!"cannot check call to {name} without a local definition" [name]
-  let before := defn.header.takeWhile (· != name)
-  let after := (defn.header.drop before.length).drop 1
-  let output ← Text.signatureType (before.getLast?.getD "")
-  let limit? ← returnLimit? name output before.dropLast
-  let "(" :: ty :: args := after | throw <| diagnostic .typeMismatch "expected at least one worker argument"
+  let output ← Text.signatureType defn.header.result
+  let limit? ← returnLimit? name output defn.header.modifiers
+  let ty :: args := defn.header.params | throw <| diagnostic .typeMismatch "expected at least one worker argument"
   let input ← Text.signatureType ty
   let params := if args.head? == some "noundef" then args.drop 1 else args
   let arg :: rest := params | throw <| diagnostic .typeMismatch s!"missing worker parameter in {name}"
@@ -123,7 +134,8 @@ private def prepare (m : Module) (name : String) : Except Diagnostic Function :=
   let unnamed := names.countP fun x => (x.drop 1).toString.toNat?.isSome
   let bs ← Text.blocks clean.toList s!"%{unnamed}"
   let sourceSize := bs.foldl (fun n b => n + b.body.size + 1) 0
-  let mut f : Function := ⟨arg, input, output, before.contains "fastcc", bs, sourceSize, limit?, integerOnly?, extra⟩
+  let mut f : Function := ⟨arg, input, output, defn.header.modifiers.contains "fastcc", bs,
+    sourceSize, limit?, integerOnly?, extra⟩
   if bs.any (fun b => b.body.any (fun l => l.words[2]? == some "alloca")) then
     unless extra.isEmpty && bs.size == 1 && input == .i64 && output == .i64 do
       throw <| diagnostic .invalidArgument s!"alloca in {name} requires a single-block i64 (i64) function"

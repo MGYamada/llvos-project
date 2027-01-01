@@ -300,18 +300,20 @@ private def fallbackKernel (m : SSA.Inline.Module) (head : Line) (body : List Li
 def extract (text : String) : Except Diagnostic (String × List (String × SliceKernel) × Fallbacks) := do
   let tokens := Parser.tokenize (Reader.visible text)
   let mut m : SSA.Inline.Module := {}
-  let mut pureHead : Option (String × Line) := none
+  let mut pureHead : Option SSA.Inline.Header := none
   let mut pureBody := #[]
   for l in tokens do
-    if let some (name, h) := pureHead then
+    if let some h := pureHead then
       if l.words == ["}"] then
-        m := { m with defs := m.defs.insert name ⟨h.words, pureBody.toList⟩ }
+        m := { m with defs := m.defs.insert h.name ⟨h, pureBody.toList⟩ }
         pureHead := none
       else pureBody := pureBody.push l
-    else if let "define" :: t :: fn :: "(" :: _ := l.words then
-      if ["i64", "float", "double"].contains t && l.words.getLast? == some "{" then
-        pureHead := some (fn, l)
+    else if let some h := SSA.Inline.Header.parse? l.words then
+      if (SSA.Text.signatureType h.result).isOk && l.words.getLast? == some "{" then
+        pureHead := some h
         pureBody := #[]
+    else if let "attributes" :: id :: "=" :: attrs := l.words then
+      m := { m with attrs := m.attrs.insert id attrs }
   let mut head : Option Line := none
   let mut inside := false
   let mut body := #[]
@@ -330,7 +332,7 @@ def extract (text : String) : Except Diagnostic (String × List (String × Slice
           let call := pair.2
           let result := (call.args.params.find? (·.mode != .read)).map (·.ty.llvm)
           let declared := match m.defs[call.fn]? with
-            | some raw => raw.header[1]?
+            | some raw => some raw.header.result
             | none => if ["@identity", "@fill", "@square"].contains call.fn then some "i64" else none
           if declared.isSome && result != declared then
             throw <| (diagnostic .typeMismatch s!"kernel result type differs from {call.fn}").onLine start.number

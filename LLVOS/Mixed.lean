@@ -77,7 +77,7 @@ private def canonicalLines (ir : String) : Array Line := Id.run do
 private def importUsed (base : Parser.Source) (ir : String) : Except Diagnostic Parser.Source := do
   let used := calls base.boot
   let mut m : SSA.Inline.Module := {}
-  let mut header : Option Line := none
+  let mut header : Option SSA.Inline.Header := none
   let mut body := #[]
   for l in canonicalLines ir do
     if let some head := header then
@@ -85,12 +85,12 @@ private def importUsed (base : Parser.Source) (ir : String) : Except Diagnostic 
         body := body.push l
         continue
       header := none
-      let some name := head.words.find? (·.startsWith "@") | continue
+      let name := head.name
       if (base.workers.toList.drop 3).any (·.1 == name) then
         throw <| diagnostic .duplicateName s!"duplicate worker {name}" [name]
-      m := { m with defs := m.defs.insert name ⟨head.words, body.toList⟩ }
-    else if l.words.head? == some "define" then
-      header := some l
+      m := { m with defs := m.defs.insert name ⟨head, body.toList⟩ }
+    else if let some h := SSA.Inline.Header.parse? l.words then
+      header := some h
       body := #[]
     else if let "attributes" :: id :: "=" :: attrs := l.words then
       m := { m with attrs := m.attrs.insert id attrs }

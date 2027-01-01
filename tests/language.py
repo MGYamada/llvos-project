@@ -267,7 +267,7 @@ def pointwise_views(c, tools):
     # slice-relative loads on two disjoint parts of one allocation.
     source = """llo 1
 system @s = ring 5
-define i64 @inc(i64 %x) {
+define internal i64 @inc(i64 %x) {
   %next = add i64 %x, 1
   ret i64 %next
 }
@@ -321,9 +321,23 @@ define llo @boot() {
     calls = inspect(c, bc)["calls"][1:]
     check([call["operation"] for call in calls] == ["launch", "kernel", "kernel", "kernel", "launch"], calls)
     check([call["kernel"]["name"] for call in calls[1:4]] == ["@map", "@squares", "@map"], calls)
+    expected = [sum(x + 1 + x*x + 2 for x in range(6, 10))]
     for n, opts in [(1, {}), (4, PLACEMENT)]:
         out, _, _ = c.launch((bc, exe), n, **opts)
-        check(values(out) == [sum(x + 1 + x*x + 2 for x in range(6, 10))], out)
+        check(values(out) == expected, out)
+
+    # Force the general path even on whole allocations. Keep the helper's
+    # return attributes and check its attribute group during inlining.
+    general = source.replace("define internal i64 @inc(i64 %x) {",
+                             "define private noundef i64 @inc(i64 noundef %x) #0 {").replace(
+        "define kernel @seed", "attributes #0 = { nounwind memory(none) }\ndefine kernel @seed").replace(
+        "store i64 %y to %dst", "%same = add i64 %y, 0\n  store i64 %same to %dst", 1)
+    image = c.build("private-helper", general)
+    out, _, _ = c.launch(image, 4, **PLACEMENT)
+    check(values(out) == expected, out)
+    bad(c, general.replace("nounwind", "noreturn"), "unsupported function attribute noreturn")
+    bad(c, source.replace("internal i64 @inc", "internal double @inc").replace(
+        "ret i64 %next", "ret double 0.0"), "kernel result type differs from @inc")
     bad(c, source.replace("@map(%hi, %lo)", "@map(%hi, %hi)"), "conflict")
     bad(c, source.replace("  wait %u\n", ""), "wait %u")
 
