@@ -181,6 +181,15 @@ private structure RangeCall where
   operands : List (List String)
   dest : String
 
+/-- A stencil needs whole allocations. Retain the original call and share
+    its checked kernel across all sites that need slice-relative indexing. -/
+structure Fallback where
+  name : String
+  args : Arguments
+  kernel : Thunk (Except Diagnostic SliceKernel)
+
+abbrev Fallbacks := Std.HashMap Nat Fallback
+
 private def rangeCall? (head : Line) (body : List Line) : Option (String × RangeCall) := do
   let "define" :: "kernel" :: name :: "(" :: rest := head.words | none
   let body := if body.head?.any (·.words == ["entry:"]) then body.drop 1 else body
@@ -254,7 +263,7 @@ private def actuals (l : Line) (words : List String) (count : Nat) : Except Diag
   return xs
 
 private def lowerCall (l : Line) (job : String) (k : RangeCall) (ws : List String) :
-    Except Diagnostic (List String) := do
+    Except Diagnostic (List String × Arguments) := do
   let params := k.args.names.toList ++ (k.args.scalars.map Prod.snd).toList
   let xs ← actuals l ws params.length
   for x in xs.drop k.args.names.size do
@@ -268,12 +277,27 @@ private def lowerCall (l : Line) (job : String) (k : RangeCall) (ws : List Strin
     if name != k.dest && resolve name == dst then
       throw <| (diagnostic .loanConflict s!"conflicting read and write loans on {dst}" [dst]).onLine l.number
   let operands := k.operands.map fun a => a.map resolve
-  return [job, "=", "launch", k.fn, "("] ++ (operands.intersperse [","]).flatten ++ [")", "write", dst]
+  let args := { k.args with names := k.args.names.map resolve
+                            scalars := k.args.scalars.map fun (t, x) => (t, resolve x) }
+  return ([job, "=", "launch", k.fn, "("] ++ (operands.intersperse [","]).flatten ++ [")", "write", dst], args)
+
+/-- The built-in workers do not have source definitions for the inliner.
+    Use their i64 operations only when no local definition overrides them. -/
+private def fallbackKernel (m : SSA.Inline.Module) (head : Line) (body : List Line) :
+    Except Diagnostic SliceKernel := do
+  let body := body.map fun l => Id.run do
+    let [dst, "=", "call", "i64", fn, "(", "i64", x, ")"] := l.words | return l
+    if m.defs.contains fn then return l
+    match fn with
+    | "@identity" | "@fill" => return {l with words := [dst, "=", "add", "i64", x, ",", "0"]}
+    | "@square" => return {l with words := [dst, "=", "mul", "i64", x, ",", x]}
+    | _ => return l
+  return (← definition m head body).2
 
 /-- Preserve original line numbers and pass all remaining definitions to
     the ordinary mixed LLVM/LLO reader. Never interpret inline LLVM text
     as a callable slice operation. -/
-def extract (text : String) : Except Diagnostic (String × List (String × SliceKernel)) := do
+def extract (text : String) : Except Diagnostic (String × List (String × SliceKernel) × Fallbacks) := do
   let tokens := Parser.tokenize (Reader.visible text)
   let mut m : SSA.Inline.Module := {}
   let mut pureHead : Option (String × Line) := none
@@ -292,7 +316,8 @@ def extract (text : String) : Except Diagnostic (String × List (String × Slice
   let mut inside := false
   let mut body := #[]
   let mut defs : List (String × SliceKernel) := []
-  let mut ranges : List (String × RangeCall) := []
+  let mut ranges : List (String × RangeCall × Thunk (Except Diagnostic SliceKernel)) := []
+  let mut fallbacks : Fallbacks := {}
   let mut lines := (text.splitOn "\n").toArray
   for l in tokens do
     if let some start := head then
@@ -309,7 +334,8 @@ def extract (text : String) : Except Diagnostic (String × List (String × Slice
             | none => if ["@identity", "@fill", "@square"].contains call.fn then some "i64" else none
           if declared.isSome && result != declared then
             throw <| (diagnostic .typeMismatch s!"kernel result type differs from {call.fn}").onLine start.number
-          ranges := pair :: ranges
+          let raw := body.toList
+          ranges := (name, call, Thunk.mk fun _ => fallbackKernel m start raw) :: ranges
         else defs := (← definition m start body.toList) :: defs
         for i in [start.number-1:l.number] do lines := lines.set! i ""
         head := none
@@ -324,13 +350,18 @@ def extract (text : String) : Except Diagnostic (String × List (String × Slice
   for l in tokens do
     let job :: "=" :: "launch" :: fn :: "(" :: rest := l.words | continue
     let ")" :: rev := rest.reverse | throw <| SSA.Text.syntaxAt l "invalid kernel launch"
-    let words ← if let some call := ranges.lookup fn then lowerCall l job call rev.reverse else do
+    let words ← if let some (call, kernel) := ranges.lookup fn then do
+      let (words, args) ← lowerCall l job call rev.reverse
+      if args.params.any (·.mode == .read) then
+        fallbacks := fallbacks.insert l.number ⟨fn, args, kernel⟩
+      pure words
+    else do
       let some k := defs.lookup fn | throw <| (diagnostic .unknownWorker s!"unknown kernel {fn}" [fn]).onLine l.number
       let xs ← actuals l rev.reverse (k.params.size + k.uniform.toList.length)
       let args := (k.params.toList.zip xs).map fun (p, x) => [toString p.mode, toString p.ty, x]
       let args := args ++ (k.uniform.toList.zip (xs.drop k.params.size)).map fun (t, x) => [toString t, x]
       pure ([job, "=", "launch", fn, "("] ++ (args.intersperse [","]).flatten ++ [")"])
     lines := lines.set! (l.number - 1) (String.intercalate " " words)
-  return (String.intercalate "\n" lines.toList, defs.reverse)
+  return (String.intercalate "\n" lines.toList, defs.reverse, fallbacks)
 
 end LLVOS.SliceKernel

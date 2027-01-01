@@ -84,8 +84,8 @@ def check_loans(c):
     path.write_text(SOURCE.replace("  wait %j", "  wait %j\n  wait %j"))
     _, err = run([c.compiler, "--check", path], env=c.env, success=False)
     check("already waited on %j" in err, err)
-    # A partial view may have the same length as the output, but a
-    # different owner partition. Reassembling the complete region is valid.
+    # A prefix with a different owner partition uses slice-relative halos.
+    # The value just beyond the split must not leak into the last lane.
     sliced = SOURCE.replace("%x = alloc i64 16", "%x = alloc i64 32").replace(
         "  %j =", "  %left, %right = split %x at 16\n  %j =").replace(
         "@jacobi.each(%x,", "@jacobi.each(%left,").replace(
@@ -93,8 +93,11 @@ def check_loans(c):
     merged = SOURCE.replace("  %j =", "  %l, %r = split %x at 8\n  %full = merge %l, %r\n  %j =")
     path.write_text(merged.replace("@jacobi.each(%x,", "@jacobi.each(%full,").replace("release %x", "release %full"))
     run([c.compiler, "--check", path], env=c.env)
+    out, _, _ = c.launch(c.build("sliced-jacobi", sliced), 4)
+    verify(out, [i % 4 for i in range(7)], [checksum(16)])
     for text in [SOURCE.replace("%y = alloc i64 16", "%y = alloc i64 15"),
-                 SOURCE.replace("@jacobi.each(%x,", "@jacobi.each(%y,"), program(1), sliced]:
+                 SOURCE.replace("@jacobi.each(%x,", "@jacobi.each(%y,"), program(1),
+                 sliced.replace("split %x at 16", "split %x at 15")]:
         path.write_text(text)
         run([c.compiler, "--check", path], env=c.env, success=False)
 

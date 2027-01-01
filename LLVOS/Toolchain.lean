@@ -61,6 +61,9 @@ private def sourceDocument (text : String) (notes : Bool) (nativeBin : Option Sy
     let input ← s.compile
     let abi := ABI.image
     let calls := if notes then (Mixed.calls s.source.boot).toArray else #[]
+    let calls := match input with
+      | .template _ src => calls.map fun (fn, line) => (src.kernelNames[line]?.getD fn, line)
+      | _ => calls
     return { input, abi, calls }
 
 private def isBitcode (bytes : ByteArray) : Bool :=

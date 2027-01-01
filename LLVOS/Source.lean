@@ -36,7 +36,7 @@ def sourceBody (text : String) : Except Diagnostic String := do
 
 /-- The straight-line ownership proof consumes the same public syntax. -/
 def parse (text : String) : Except Diagnostic Source := do
-  let (body, kernels) ← SliceKernel.extract (← sourceBody text)
+  let (body, kernels, _) ← SliceKernel.extract (← sourceBody text)
   unless kernels.isEmpty do throw <| diagnostic .syntaxError "general kernels require graph admission"
   parseCore body
 

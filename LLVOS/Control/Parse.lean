@@ -171,9 +171,7 @@ private def body (b : SSA.Text.Block) (regs labels choices buffers : Names) (pre
               s!"uniform register {name} used with conflicting types {String.intercalate ", " types}" [name]).onLine l.number
         let arg := uniform.head?.bind fun x => regs[x]?.map SSA.Value.reg
         let words := l.words.map fun s => if uniform.contains s then "uniform register" else s
-        let some b := Parser.bulk? words | throw <| SSA.Text.syntaxAt l "invalid bulk launch"
-        for input in b.inputs l.number do
-          steps := steps.push (l.number, .resource input)
+        -- Delay stencil loans until the verifier knows the actual views.
         steps := steps.push (l.number, .resource {l with words} arg)
       else steps := steps.push (l.number, operation l regs)
     | _ => steps := steps.push (l.number, operation l regs)

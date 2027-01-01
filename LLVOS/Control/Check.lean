@@ -284,6 +284,8 @@ structure SourceMap where
   choices : Array SourceSite := #[]
   blocks : Array SourceSite := #[]
   extracts : Array (Array SourceSite) := #[]
+  /-- Original kernel names at sites that bypassed the worker optimization. -/
+  kernelNames : Std.HashMap Nat String := {}
 
 structure Checked where
   code : Code

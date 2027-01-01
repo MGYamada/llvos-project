@@ -17,6 +17,7 @@ structure Source where
   protocols : List Line := []
   parameters : Array Control.Parameter := #[]
   kernels : List (String × SliceKernel) := []
+  fallbacks : SliceKernel.Fallbacks := {}
 
 private def bootParameters (head : Line) : Except Diagnostic (Array Control.Parameter) := head.check do
   let bad := diagnostic .syntaxError "expected 'define llo @boot() {' or a comma-separated list of typed @boot parameters"
@@ -209,20 +210,20 @@ private def parseModule (text : String) (nativeBin : Option System.FilePath) : I
     | .ok base =>
       if parameters.isEmpty && protocol.isEmpty && !(body.any fun l => ["br", "switch"].contains (l.words.headD "")) then
         return legacy.map (fun s => { source := s })
-      return .ok ⟨{ base with boot := body }, protocol, parameters, []⟩
+      return .ok { source := { base with boot := body }, protocols := protocol, parameters }
     | .error d => pure (workerError? d lines)
   let parsed := Parser.parseCore (String.intercalate "\n" layout.toList ++ stub)
   let .ok base := parsed | return parsed.map (fun s => { source := s })
   let ir ← Reader.canonical (String.intercalate "\n" llvm.toList) fallback nativeBin
   return do
     let imported ← importUsed { base with boot := body } (← ir)
-    return ⟨imported, protocol, parameters, []⟩
+    return { source := imported, protocols := protocol, parameters }
 
 def parse (text : String) (nativeBin : Option System.FilePath := none) : IO (Except Diagnostic Source) := do
   let text ← match Parser.sourceBody text with
     | .error d => return .error d
     | .ok body => pure body
-  let (rest, kernels) ← match SliceKernel.extract text with
+  let (rest, kernels, fallbacks) ← match SliceKernel.extract text with
     | .error d => return .error d
     | .ok pair => pure pair
   let parsed ← parseModule rest nativeBin
@@ -231,6 +232,6 @@ def parse (text : String) (nativeBin : Option System.FilePath := none) : IO (Exc
     for (name, _) in kernels do
       if name == "@boot" || p.source.workers.any (·.1 == name) then
         throw <| diagnostic .duplicateName s!"duplicate worker or kernel {name}" [name]
-    return {p with kernels}
+    return {p with kernels, fallbacks}
 
 end LLVOS.Mixed

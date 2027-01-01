@@ -262,6 +262,72 @@ print {ty} %bit{i}""")
         trace.write_text(text)
 
 
+def pointwise_views(c, tools):
+    # The same helper can use a stencil on complete allocations and
+    # slice-relative loads on two disjoint parts of one allocation.
+    source = """llo 1
+system @s = ring 5
+define i64 @inc(i64 %x) {
+  %next = add i64 %x, 1
+  ret i64 %next
+}
+define kernel @seed(write i64 %dst) {
+  store i64 %index to %dst
+  ret void
+}
+define kernel @map(read i64 %src, write i64 %dst) {
+  %x = load i64 %src, %index
+  %y = call i64 @inc(i64 %x)
+  store i64 %y to %dst
+  ret void
+}
+define kernel @squares(read i64 %src, write i64 %dst) {
+  %x = load i64 %src, %index
+  %y = call i64 @square(i64 %x)
+  store i64 %y to %dst
+  ret void
+}
+define llo @boot() {
+  %a = alloc i64 8 across all
+  %b = alloc i64 8 across all
+  %c = alloc i64 4 across all
+  %init = launch @seed(%a)
+  wait %init
+  %t = launch @map(%a, %b)
+  wait %t
+  %lo, %hi = split %b at 4
+  %u = launch @map(%hi, %lo)
+  wait %u
+  %v = launch @squares(%lo, %c)
+  wait %v
+  %p = launch @map(%c, %hi)
+  wait %p
+  %whole = merge %lo, %hi
+  %q = launch @map(%whole, %a)
+  wait %q
+  %w = borrow.window read %a on 0
+  %sum = reduce.add i64 %w
+  close %w
+  print i64 %sum
+  release %whole
+  release %a
+  release %c
+  ret void
+}
+"""
+    path, exe = c.build("pointwise", source)
+    bc = path.with_suffix(".bc")
+    run([tools / "llvos-as", path, "-o", bc], env=c.env)
+    calls = inspect(c, bc)["calls"][1:]
+    check([call["operation"] for call in calls] == ["launch", "kernel", "kernel", "kernel", "launch"], calls)
+    check([call["kernel"]["name"] for call in calls[1:4]] == ["@map", "@squares", "@map"], calls)
+    for n, opts in [(1, {}), (4, PLACEMENT)]:
+        out, _, _ = c.launch((bc, exe), n, **opts)
+        check(values(out) == [sum(x + 1 + x*x + 2 for x in range(6, 10))], out)
+    bad(c, source.replace("@map(%hi, %lo)", "@map(%hi, %hi)"), "conflict")
+    bad(c, source.replace("  wait %u\n", ""), "wait %u")
+
+
 SPLIT = """llo 1
 system @s = ring 5
 define i64 @scale(i64 %i, i64 %factor) {
@@ -339,4 +405,5 @@ if __name__ == "__main__":
         elements(campaign)
         scalars(campaign, bin_dir)
         maxima(campaign)
+        pointwise_views(campaign, bin_dir)
         shapes(campaign, bin_dir)

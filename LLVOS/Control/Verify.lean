@@ -132,10 +132,9 @@ private def transfer (syn : Syntax) (idx : SSA.Index) (pred dest : Nat)
     throw <| mismatch label "owner or loan"
   return (result, ⟨dest, moves, drops⟩)
 
-private def launchKernel (s : Verify.State) (kernels : List (String × SliceKernel))
+private def launchKernel (s : Verify.State) (k : SliceKernel)
     (shape : Shape) (job fn : String) (args : SliceKernel.Arguments) :
     Except Diagnostic Verify.State := do
-  let some k := kernels.lookup fn | throw <| diagnostic .unknownWorker s!"unknown slice kernel {fn}" [fn]
   unless k.params.size == args.params.size && k.uniform == args.scalars.map Prod.fst do
     throw <| diagnostic .typeMismatch s!"incorrect argument list for kernel {fn}" [fn]
   let mut c := s.context
@@ -191,13 +190,29 @@ private def waitKernel (s : Verify.State) (job : String) : Except Diagnostic Ver
     code := code.push (.memory (.reclaim id commit))
   return {s with context := c, code}
 
-private def visit (regs : SSA.Text.Names) (source : Parser.Source) (kernels : List (String × SliceKernel))
-    (steps : Array (Nat × Step)) (ctx : Context)
-    (parameters : Array Parameter) (initialShape : Shape) :
-    Except Diagnostic (Verify.State × Array Action × Shape) := do
+/-- Select the representation before taking any loans. A split, merge or
+    linear phi can change whether a given call covers a whole allocation. -/
+private def sliceCall? (s : Mixed.Source) (ctx : Context) (l : Parser.Line) (fn : String)
+    (rest : List String) : Except Diagnostic (Option (String × SliceKernel × SliceKernel.Arguments)) := do
+  if let ")" :: rev := rest.reverse then
+    let some k := s.kernels.lookup fn | throw <| diagnostic .unknownWorker s!"unknown slice kernel {fn}" [fn]
+    return some (fn, k, ← SliceKernel.arguments rev.reverse)
+  if let some alt := s.fallbacks[l.number]? then
+    for name in alt.args.names do
+      let v ← ctx.view name
+      if v.first != 0 || v.count != v.total then
+        return some (alt.name, ← alt.kernel.get, alt.args)
+  return none
+
+private def visit (regs : SSA.Text.Names) (s : Mixed.Source)
+    (steps : Array (Nat × Step)) (ctx : Context) (initialShape : Shape) :
+    Except Diagnostic (Verify.State × Array Action × Shape × Array SourceSite) := do
+  let source := s.source
+  let parameters := s.parameters
   let mut state : Verify.State := { context := ctx }
   let mut shape := initialShape
   let mut actions := #[]
+  let mut kernels := #[]
   -- Carry the cursor across iterations. Reading the old code array's size
   -- across Verify.step keeps it shared and copies every prefix on append.
   let mut emitted := 0
@@ -239,13 +254,16 @@ private def visit (regs : SSA.Text.Names) (source : Parser.Source) (kernels : Li
           emitted := emitted + 1
           continue
       if let job :: "=" :: "launch" :: fn :: "(" :: rest := l.words then
-        if let ")" :: rev := rest.reverse then
-          let args ← l.check (SliceKernel.arguments rev.reverse)
-          state ← l.check (launchKernel state kernels shape job fn args)
+        if let some (name, k, args) ← l.check (sliceCall? s state.context l fn rest) then
+          state ← l.check (launchKernel state k shape job name args)
+          if name != fn then kernels := kernels.push (SourceSite.mk n name)
           for (ty, x) in args.scalars do
             if x.startsWith "%" then uniforms := uniforms.push (SSA.Value.reg (← l.check (SSA.Text.lookup regs x)))
             else uniforms := uniforms.push (.lit (← l.check (Parser.typedLiteral ty x)))
-        else state ← Verify.step source state l
+        else
+          if let some bulk := Parser.bulk? l.words then
+            for input in bulk.inputs n do state ← Verify.step source state input
+          state ← Verify.step source state l
       else if let ["wait", job] := l.words then
         if state.context.env.lookup (Verify.kernelKey 0 job) matches some (.window ..) then
           state ← l.check (waitKernel state job)
@@ -267,14 +285,15 @@ private def visit (regs : SSA.Text.Names) (source : Parser.Source) (kernels : Li
           state ← Verify.step source state ⟨n, ["stencil return", key]⟩
       for h : k in [emitted:state.code.size] do
         if let .print id := state.code[k] then actions := actions.push (.observe id)
-        else if state.code[k] matches .memory (.lend ..) then actions := actions.push (.resource state.code[k])
+        else if state.code[k] matches .memory (.lend ..) | .memory (.startRead ..) then
+          actions := actions.push (.resource state.code[k])
         else if let .memory (.dispatch id kernel _) := state.code[k] then
           if uniforms.isEmpty then actions := actions.push (.resource state.code[k])
           else actions := actions.push (.invoke id kernel uniforms)
         else if let some x := arg then actions := actions.push (.apply state.code[k] x)
         else actions := actions.push (.resource state.code[k])
       emitted := state.code.size
-  return (state, actions, shape)
+  return (state, actions, shape, kernels)
 
 /-- On rejection, replay private-buffer transitions with their source
     positions. Either predecessor can be the one carrying a live buffer. -/
@@ -410,9 +429,10 @@ private def compileShape (s : Mixed.Source) : Except Diagnostics (Checked × Sha
   let mut blocks : Array Block := Array.replicate syn.graph.size {}
   let mut next := 0
   let mut shape := Shape.start s.parameters
+  let mut kernelNames : Std.HashMap Nat String := {}
   for i in idx.order do
     let some ctx := entries[i]! | throw (diagnostic .resourceState "missing block state").single
-    let (s', actions, updated) ← (visit syn.registers s.source s.kernels syn.steps[i]! {ctx with next} s.parameters shape).mapError fun d => Id.run do
+    let (s', actions, updated, kernels) ← (visit syn.registers s syn.steps[i]! {ctx with next} shape).mapError fun d => Id.run do
       if let some l := syn.locations[i]!.body.find? (fun l => d.line == some l.number) then
         if let ["print", "i64", name] := l.words then
           if syn.registers.contains name && ctx.env.lookup name == none then
@@ -421,6 +441,7 @@ private def compileShape (s : Mixed.Source) : Except Diagnostics (Checked × Sha
       return d.single
     next := s'.context.next
     shape := updated
+    for site in kernels do kernelNames := kernelNames.insert site.line site.name
     let targets := syn.graph[i]!.exit.targets.eraseDups
     if targets.isEmpty then s'.shutdown
     let mut edges := #[]
@@ -439,6 +460,7 @@ private def compileShape (s : Mixed.Source) : Except Diagnostics (Checked × Sha
   -- Explicit extracts retain their order even when a resource step
   -- emits several actions. Implicit reads of reduction results have no PID.
   let source : SourceMap := {
+    kernelNames
     choices := s.protocols.toArray.map fun l => ⟨l.number, l.words[1]!⟩
     blocks := syn.locations.map fun b => ⟨b.term.number, b.name⟩
     extracts := syn.steps.map fun steps => steps.filterMap fun
