@@ -1,28 +1,35 @@
+llo 1
 ; A uniform decision is made from the replicated result, even on ranks
 ; with no PIDs. The two writes borrow the very same eight words.
 system @s = ring 3
+
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
 
 define llo @boot() {
 entry:
   %a = alloc i64 8 across all
   %g = spawn @identity(i64 %size) on all
   %sizes = wait %g
-  %total = reduce.add i64 %sizes on all
+  %total.field, %total = reduce.add i64 %sizes on all
   %small = icmp ult i64 %total, 6
   release %sizes
-  release %total
+  release %total.field
   br i1 %small, label %two, label %five
 two:
-  %x = launch @fill(i64 2) write %a
+  %x = launch @fill.each(%a, 2)
   br label %join
 five:
-  %y = launch @fill(i64 5) write %a
+  %y = launch @fill.each(%a, 5)
   br label %join
 join:
   %job = phi ticket [ %x, %two ], [ %y, %five ]
   wait %job
   %w = borrow.window read %a on 0
-  %sum = window.sum i64 %w
+  %sum = reduce.add i64 %w
   close %w
   print i64 %sum
   release %a

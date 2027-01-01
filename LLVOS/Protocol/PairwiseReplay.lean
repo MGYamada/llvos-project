@@ -28,7 +28,8 @@ structure PairPacket where
   bits : UInt64
   deriving DecidableEq, Repr
 
-def floatType? : Nat → Option ScalarType
+def pairType? : Nat → Option ScalarType
+  | 0 => some .i64
   | 1 => some .f32
   | 2 => some .f64
   | _ => none
@@ -38,13 +39,13 @@ def pairPosted (t : Trace) (peer : Nat) : List PairHeader :=
     guard (e.kind == "fp-irecv")
     let [stride, x, y, rank, tag, count, code, _] := e.args.toList | none
     guard (rank == peer)
-    return ⟨e.step, e.handle, stride, x, y, tag, count, ← floatType? code⟩
+    return ⟨e.step, e.handle, stride, x, y, tag, count, ← pairType? code⟩
 
 def allPairPackets (kind : String) (t : Trace) : List (Nat × PairPacket) :=
   t.toList.filterMap fun e => do
     guard (e.kind == kind)
     let [stride, x, y, rank, tag, count, code, _, bits] := e.args.toList | none
-    return (rank, ⟨⟨e.step, e.handle, stride, x, y, tag, count, ← floatType? code⟩, bits.toUInt64⟩)
+    return (rank, ⟨⟨e.step, e.handle, stride, x, y, tag, count, ← pairType? code⟩, bits.toUInt64⟩)
 
 def pairPackets (kind : String) (t : Trace) (peer : Nat) : List PairPacket :=
   (allPairPackets kind t).filterMap fun (rank, p) => if rank == peer then some p else none
@@ -56,9 +57,9 @@ def pairCompleted := pairPackets "fp-received"
     completion status and the request index at both post and receipt. -/
 def observedStages (t : Trace) : Trace :=
   t.filterMap fun e => match e.kind with
-    | "fp-stage" | "fp-completed" | "fp-irecv" => some e
+    | "max-begin" | "fp-stage" | "fp-completed" | "fp-irecv" => some e
     | "fp-isend" | "fp-received" | "fp-term" => some { e with args := e.args.pop }
-    | "fp-add" => some { e with args := e.args.pop.pop.pop }
+    | "fp-add" | "max-pair" => some { e with args := e.args.pop.pop.pop }
     | _ => none
 
 /-- The control sequence is computed solely from the projected rows,
@@ -66,7 +67,11 @@ def observedStages (t : Trace) : Trace :=
 def projectedStages (q : Projection) (rank : Nat) : Trace := Id.run do
   let mut out := #[]
   for op in q.steps, i in [:q.steps.length] do
-    let .fpReduce dest src ty := op | continue
+    let (dest, src, ty, isMax) ← match op with
+      | .fpReduce d s t => pure (d, s, t, false)
+      | .reduceMax d s t => pure (d, s, t, true)
+      | _ => continue
+    if isMax then out := out.push ⟨"max-begin", i, dest, #[src, ty.code]⟩
     for pid in q.pids.mergeSort do
       out := out.push ⟨"fp-term", i, dest, #[src, pid]⟩
     for pairs in q.rounds, k in [:q.rounds.size] do
@@ -88,7 +93,7 @@ def projectedStages (q : Projection) (rank : Nat) : Trace := Id.run do
         out := out.push ⟨"fp-completed", i, dest, #[stride, recv.size + send.size]⟩
         out := out ++ receipts
       for p in adds do
-        out := out.push ⟨"fp-add", i, dest, #[stride, p.left, p.right]⟩
+        out := out.push ⟨if isMax then "max-pair" else "fp-add", i, dest, #[stride, p.left, p.right]⟩
   return out
 
 end LLVOS.Protocol.Native

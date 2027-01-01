@@ -42,6 +42,7 @@ theorem Schedule.logical_step (s : Schedule d ops) {b : Batch d} (hb : b ∈ s.b
   split at matchOp
   · next _ _ eq => simp [logicalStep, eq, matchOp.2, CoTangent.Borrow.group?]
   · next _ _ eq => simp [logicalStep, eq, matchOp.2, CoTangent.Borrow.group?]
+  · next _ _ eq => simp [logicalStep, eq, matchOp.2, CoTangent.Borrow.group?]
   · next id users v eq =>
       simp [logicalStep, eq, matchOp.1, matchOp.2.1, matchOp.2.2, (s.named b hb).1,
         Target.pids, ids]

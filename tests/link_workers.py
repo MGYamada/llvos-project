@@ -33,8 +33,8 @@ def main(tools, llvm, mpi):
 
         help_, _ = execute(link, "--help")
         check("llvos-link" in help_ and "LIBRARY" in help_, help_)
-        ir, start, boot = original.read_text().partition("define llo")
-        entry = write("entry 1.llo", start + boot)
+        ir, start, boot = original.read_text().removeprefix("llo 1\n").partition("define kernel")
+        entry = write("entry 1.llo", "llo 1\n" + start + boot)
         library = write("library.ll", ir)
         worker = d / "library.bc"
         job = d / "linked.bc"
@@ -42,7 +42,7 @@ def main(tools, llvm, mpi):
         execute(link, entry, worker, "-o", job)
         execute(llvm / "opt", "-passes=verify", "-disable-output", job)
         info = json.loads(execute(cli, "--inspect", job, "--json")[0])
-        check([site["line"] for site in info["calls"]] == [2, 5], info)
+        check([site["line"] for site in info["calls"]] == [10, 13], info)
         check(info["workers"][0]["name"] == "@triangular", info)
         ref = rows(execute(cli, "--run-ref", original, 3)[0])
         check(ref[0, 0][-1] == (4, 20), ref)
@@ -68,7 +68,7 @@ def main(tools, llvm, mpi):
         # Keep slice syntax in the LLO entry while linking its input
         # initializer from an ordinary LLVM library.
         matrix = (ROOT / "examples/matmul.llo").read_text()
-        init = matrix[matrix.index("define f64 "):matrix.index("define kernel ")]
+        init = matrix[matrix.index("define double "):matrix.index("define kernel ")]
         kernel = write("matrix.llo", matrix.replace(init, ""))
         initializer = write("init.ll", init.replace("f64", "double"))
         matrix_bc = d / "matrix.bc"
@@ -81,7 +81,8 @@ def main(tools, llvm, mpi):
 
         # Resolve a call from an ordinary definition in the entry through
         # a second library. All helpers are checked after LLVM resolution.
-        mixed = write("mixed.llo", """declare i64 @step(i64)
+        mixed = write("mixed.llo", """llo 1
+declare i64 @step(i64)
 define i64 @triangular(i64 %n) {
   %a = call i64 @step(i64 %n)
   ret i64 %a
@@ -104,8 +105,8 @@ define i64 @step(i64 %n) {
             check(rows(execute(cli, "--run-ref", chain, 3)[0])[4 % 3, 4][0][1] == 8, name)
         # A parameterized entry stays unbound in the linked image.
         profile = (ROOT / "examples/profile.llo").read_text()
-        calc, marker, control = profile.partition("define llo")
-        execute(link, write("profile.llo", marker + control), write("calc.ll", calc), "-o", chain)
+        calc, marker, control = profile.removeprefix("llo 1\n").partition("define kernel")
+        execute(link, write("profile.llo", "llo 1\n" + marker + control), write("calc.ll", calc), "-o", chain)
         value = rows(execute(cli, "--run-ref", chain, 3, "--llvos-arg=N=512")[0])
         check(value[0, 0][-1][1] == "f0x40b37d82b2245ead", value)
         print("Linked source, bitcode, Clang, helpers, binding, reference, ORC and replay passed", flush=True)

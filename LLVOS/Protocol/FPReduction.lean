@@ -72,6 +72,16 @@ structure FPReduction (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Tr
     located actual "root" dest = [(plan.transport.rank x, 0, bits)] ∧
     inputs.lookup dest 0 = some bits ∧ ty.valid bits
 
+/-- Maximum replay checks the selected logical tree, including the bits
+    published by the owner of PID zero. -/
+theorem Accounted.maximum (h : Accounted plan inputs actual)
+    {dest src : Nat} {ty : ScalarType} (hs : Step.reduceMax dest src ty ∈ plan.steps) :
+    Butterfly.reduce (maxWord ty) (fpObserved actual src) = some (valueAt inputs dest 0) ∧
+    inputs.lookup dest 0 = some (valueAt inputs dest 0) := by
+  have check : fpReduced plan inputs actual dest src ty true := h.steps _ hs
+  obtain ⟨_, _, _, _, _, _, _, tree, _, reference, _⟩ := check
+  exact ⟨tree, reference⟩
+
 theorem Accounted.fp_reduction (h : Accounted plan inputs actual)
     {dest src : Nat} {ty : ScalarType} (hs : Step.fpReduce dest src ty ∈ plan.steps) :
     FPReduction plan inputs actual dest src ty := by

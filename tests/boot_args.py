@@ -60,7 +60,7 @@ def images(tools, stock, env, root, bc):
     run([tools / "llvos-dis", stage, "-o", text], env=env)
     run([stock / "llvm-as", text, "-o", rebuilt], env=env)
     ir = text.read_text()
-    check("LLVOS|1|T|0|" in ir and str(2**60-1) not in ir, ir[:300])
+    check("LLVOS|IMAGE|1|1|0|" in ir and str(2**60-1) not in ir, ir[:300])
     for file in (PROFILE, bc, text, rebuilt):
         report, _ = run([cli, "--check", file, "--json"], env=env)
         check(json.loads(report)["unbound"] == [dict(type="i64", name="N")], report)
@@ -82,13 +82,12 @@ def images(tools, stock, env, root, bc):
     # Each edit retains valid LLVM, JSON syntax and the original byte
     # length. Readers have to validate the template itself.
     for old, new, why in [
-            ("LLVOS|1|T|", "LLVOS|1|C|", "wrong program kind"),
-            ('"version":10', '"version":11', "template version"),
-            ('"parameter":{"name":"N"', '"parameter":{"name":"1"', "invalid identifier"),
+            ("LLVOS|IMAGE|1|1|", "LLVOS|IMAGE|2|1|", "generation"),
+            ('"version":1', '"version":2', "Image version"),
+            ('"parameters":[{"name":"N"', '"parameters":[{"name":"1"', "invalid identifier"),
             ('"type":"i64"', '"type":"f64"', "i64 @boot parameter"),
             ('"minimum":256', '"minimum":-10', "invalid LLVOS"),
             ('"offset":{"reg":{"id":4', '"offset":{"reg":{"id":9', "offset"),
-            ('"offset":{"reg":{"id":4', '"offset":{"reg":{"id":3', "unsupported direct use"),
             ('"count":256', '"count":257', "lower bound does not cover")]:
         damaged = ir.replace(old.replace('"', r'\22'), new.replace('"', r'\22'), 1)
         check(damaged != ir, old)
@@ -103,21 +102,35 @@ def slices(tools, mpi, env, root):
     cli = tools / "llvos"
     source = root / "slices.llo"
     bc = root / "slices.bc"
-    source.write_text("""define llo @boot(i64 %words) {
+    source.write_text("""llo 1
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
+define kernel @identity.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @identity(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
+define llo @boot(i64 %words) {
   %a = alloc i64 %words across all
   %value = add i64 %words, 1
   %l, %r = split %a at 3
-  %t = launch @fill(i64 %value) write %l
-  %u = launch @identity(i64 %index) write %r
+  %t = launch @fill.each(%l, %value)
+  %u = launch @identity.each(%r)
   wait %u
   wait %t
   %v = borrow.window read %r on 0 via messages
-  %sum = window.sum i64 %v
+  %sum = reduce.add i64 %v
   close %v
   print i64 %sum
   %b = merge %l, %r
   %w = borrow.window read %b from 1 count 2 on 0
-  %total = window.sum i64 %w
+  %total = reduce.add i64 %w
   close %w
   print i64 %total
   release %b
@@ -132,7 +145,8 @@ def slices(tools, mpi, env, root):
         check(rows(out) == rows(ref) and [v for _, v in rows(out)[0, 0]] ==
               [sum(range(3, n)), 2*(n+1)], (n, out))
     # Even an immediately merged split has a value-dependent obligation.
-    source.write_text("""define llo @boot(i64 %N) {
+    source.write_text("""llo 1
+define llo @boot(i64 %N) {
   %a = alloc i64 %N across all
   %l, %r = split %a at 4
   %b = merge %l, %r
@@ -144,15 +158,15 @@ def slices(tools, mpi, env, root):
     for path in (source, bc):
         run([cli, "--check", path, arg(5)], env=env)
         _, err = run([cli, "--run-ref", path, 1, arg(4)], env=env, success=False)
-        check("line 3" in err and "at least 5" in err, err)
+        check("line 4" in err and "at least 5" in err, err)
 
 
 def other_uses(tools, mpi, env, root):
     """Concrete bindings preserve shard operations, stencil loans and region moves."""
     cli, lli = tools / "llvos", tools / "llvos-lli"
     source, bc = root / "other.llo", root / "other.bc"
-    for example, element, width in [("shards", "i64", 4), ("leapfrog", "f64", 23),
-                                    ("region-converge", "f64", 9)]:
+    for example, element, width in [("shards", "i64", 4), ("leapfrog", "double", 23),
+                                    ("region-converge", "double", 9)]:
         original = (ROOT / f"examples/{example}.llo").read_text()
         shape = original.replace("@boot()", "@boot(i64 %N)").replace(
             f"alloc {element} {width} across", f"alloc {element} %N across")
@@ -170,14 +184,21 @@ def other_uses(tools, mpi, env, root):
 
     # No large allocation is necessary to observe the last admissible
     # integer. Keep a fixed shared allocation alongside the parameter.
-    source.write_text("""system @cells = ring 3
+    source.write_text("""llo 1
+system @cells = ring 3
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot(i64 %N) {
   %a = alloc.shared i64 3 across all
   %value = add i64 %N, 0
-  %t = launch @fill(i64 %value) write %a
+  %t = launch @fill.each(%a, %value)
   wait %t
   %w = borrow.window read %a from 1 count 1 on 0 via shared
-  %v = window.sum i64 %w
+  %v = reduce.add i64 %w
   close %w
   print i64 %v
   release %a
@@ -250,7 +271,7 @@ def integration(tools, mpi, env, root, bc, fast, exe):
                 replay = [cli, "--check-traces", PROFILE, ranks, capture, "--lifetime"]
                 run([*replay, flag], env=env, limit=60)
                 image = json.loads((capture / "rank-0.llvproto").read_text().splitlines()[2])
-                check(image["version"] == 10 and image["binding"]["value"] == size, image)
+                check(image["binding"]["values"] == [size], image)
                 if size == 512 and ranks == 3:
                     _, err = run([*replay, arg(256)], env=env, success=False)
                     check("different program image" in err, err)

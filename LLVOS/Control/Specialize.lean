@@ -101,14 +101,33 @@ private def edgeName (i j : Nat) := s!"e{i}_{j}"
 
 private def lower (p : Checked) {n : Nat} (r : Fin n) (q : Projection) : String := Id.run do
   let c := p.code
-  let parts := LLVM.parts p.program r q.rank q.commands
+  let mut controls := [ABI.control.block]
+  let add := fun (op : Nat) (xs : List Nat) => if xs.contains op then xs else op :: xs
+  for block in c.blocks do
+    controls := add (if block.edges.isEmpty then ABI.control.finish else ABI.control.edge) controls
+    for action in block.actions do
+      let opcode ← match action with
+        | .scratch (.alloc ..) => pure ABI.control.alloc
+        | .scratch (.store ..) => pure ABI.control.store
+        | .scratch (.load ..) => pure ABI.control.load
+        | .scratch (.free ..) => pure ABI.control.free
+        | .apply .. => pure ABI.control.argument
+        | .invoke _ _ xs => if xs.isEmpty then continue else pure ABI.control.argument
+        | .observe .. => pure ABI.control.print
+        | .readRange .. => pure ABI.control.readRange
+        | .read .. => pure ABI.control.read
+        | .decide .. => pure ABI.control.decide
+        | .receive .. => pure ABI.control.receive
+        | .calc | .resource .. => continue
+      controls := add opcode controls
+  let parts := LLVM.parts p.program r q.rank q.commands controls
   let mut globals := parts.globals
   for ty in [ScalarType.f32, .f64] do
     if !LLVM.usesSqrt p.program ty && c.scalar.usesSqrt ty then
       globals := globals ++ s!"declare {ty.llvm} @llvm.sqrt.{ty}({ty.llvm})\n"
   for d in c.choices, i in [:c.choices.size] do
     globals := globals ++ table s!"choice{i}" (d.members n)
-  let mut body := "define void @llvos_entry" ++ LLVM.params ++ " {\n"
+  let mut body := "define internal void @llvos_execute" ++ LLVM.params ++ " {\n"
   let mut call := 0
   let outline := parts.calls.size > LLVM.chunkSize && !LLVM.hasDispatch p.program
   for i in p.analysis.cfg.order do
@@ -123,7 +142,7 @@ private def lower (p : Checked) {n : Nat} (r : Fin n) (q : Projection) : String 
       -- share a transfer block, so only one input remains per predecessor.
       let unique := { phi with inputs := phi.inputs.toList.eraseDups.toArray }
       body := body ++ unique.llvm (fun j => edgeName j i)
-    body := body ++ callback 0 i (toString p.analysis.types.size)
+    body := body ++ callback ABI.control.block i (toString p.analysis.types.size)
     let mut k := 0
     let mut pos := 0
     while pos < b.actions.size do
@@ -146,31 +165,35 @@ private def lower (p : Checked) {n : Nat} (r : Fin n) (q : Projection) : String 
       pos := pos + 1
       if let .scratch op := a then
         match op with
-        | .alloc id count => body := body ++ callback 8 id (toString count)
-        | .store id off value => body := body ++ callback 9 id value.llvm (count := off)
+        | .alloc id count => body := body ++ callback ABI.control.alloc id (toString count)
+        | .store id off value => body := body ++ callback ABI.control.store id value.llvm (count := off)
         | .load id off =>
           let (reg, _) := scalar.body[k]!
           k := k + 1
-          body := body ++ callback 10 id (count := off) (dst := s!"v{reg}")
-        | .free id => body := body ++ callback 11 id
+          body := body ++ callback ABI.control.load id (count := off) (dst := s!"v{reg}")
+        | .free id => body := body ++ callback ABI.control.free id
         continue
       if let .readRange id w offset count line := a then
         let threshold := if w.route == .auto && p.program.policy.windows.messages then
             Window.shortMessageBytes / 8 else 0
         globals := globals ++ table s!"read{id}" #[w.view.first, w.view.count, count, line, threshold]
-        body := body ++ callback 12 id offset.llvm s!"@read{id}" 5 s!"status{id}" ++
+        body := body ++ callback ABI.control.readRange id offset.llvm s!"@read{id}" 5 s!"status{id}" ++
           s!"  %ok{id} = icmp eq i64 %status{id}, 0\n" ++
           s!"  br i1 %ok{id}, label %read{id}, label %stop{id}\nstop{id}:\n  ret void\nread{id}:\n"
+      if let .invoke id kernel args := a then
+        for ty in kernel.uniform, arg in args, j in [:args.size] do
+          let (ir, bits) := SSA.pack s!"input{call}_{j}" ty arg
+          body := body ++ ir ++ callback ABI.control.argument id bits
       if let .apply op arg := a then
         let ty := (argumentType? c.workers p.analysis.types op).get!
         let (ir, bits) := SSA.pack s!"input{call}" ty arg
-        body := body ++ ir ++ callback 7 (argumentSite? op).get! bits
+        body := body ++ ir ++ callback ABI.control.argument (argumentSite? op).get! bits
       if a.op?.isSome then
         body := body ++ parts.calls[call]!
         call := call + 1
         continue
       if let .observe site := a then
-        body := body ++ callback 4 site (toString (q.rank.ty site).code)
+        body := body ++ callback ABI.control.print site (toString (q.rank.ty site).code)
         continue
       let (reg, e) := scalar.body[k]!
       k := k + 1
@@ -180,26 +203,26 @@ private def lower (p : Checked) {n : Nat} (r : Fin n) (q : Projection) : String 
       | .read site pid =>
         let ty := q.rank.ty site
         let dst := if ty.isFloat then s!"arg{reg}" else s!"v{reg}"
-        body := body ++ callback 3 site (toString (pid.getD (2^64-1))) (dst := dst) ++ SSA.unpack reg ty
+        body := body ++ callback ABI.control.read site (toString (pid.getD (2^64-1))) (dst := dst) ++ SSA.unpack reg ty
       | .decide d _ | .receive d =>
         let mut value := "0"
         if let .decide _ x := a then
           body := body ++ s!"  %send{reg} = zext i1 {x.llvm} to i64\n"
           value := s!"%send{reg}"
-        let opcode := if a matches .decide .. then 5 else 6
+        let opcode := if a matches .decide .. then ABI.control.decide else ABI.control.receive
         body := body ++ callback opcode d value s!"@choice{d}" (c.choices[d]!.members n).size s!"r{reg}"
         body := body ++ s!"  %v{reg} = trunc i64 %r{reg} to i1\n"
       | _ => unreachable!
-    if b.edges.isEmpty then body := body ++ callback 2 i
+    if b.edges.isEmpty then body := body ++ callback ABI.control.finish i
     body := body ++ scalar.exit.llvm (edgeName i)
     for e in b.edges do
       let label := edgeName i e.dest
       let data := #[e.drops.size] ++ e.drops ++ e.moves.flatMap fun (src, dst) => #[src, dst]
       body := body ++ label ++ ":\n"
-      if data.size == 1 then body := body ++ callback 1 i (toString e.dest)
+      if data.size == 1 then body := body ++ callback ABI.control.edge i (toString e.dest)
       else
         globals := globals ++ table label data
-        body := body ++ callback 1 i (toString e.dest) ("@" ++ label) data.size
+        body := body ++ callback ABI.control.edge i (toString e.dest) ("@" ++ label) data.size
       body := body ++ s!"  br label %bb{e.dest}\n"
   return globals ++ body ++ "}\n"
 

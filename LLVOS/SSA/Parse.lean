@@ -25,7 +25,7 @@ structure Block where
 
 def syntaxAt (l : Line) (s : String) := (diagnostic .syntaxError s).onLine l.number
 
-private def brackets (ws : List String) : List String :=
+def brackets (ws : List String) : List String :=
   ws.flatMap fun w =>
     if !w.contains '"' && (w.contains '[' || w.contains ']') then
       (((w.replace "[" " [ ").replace "]" " ] ").splitOn " ").filter (· != "")
@@ -127,6 +127,7 @@ private def fpPredicate? : String → Option FCmp
 def binary? : String → Option Binary
   | "add" => some .add | "sub" => some .sub | "mul" => some .mul
   | "and" => some .band | "or" => some .bor | "xor" => some .bxor
+  | "udiv" => some .udiv | "urem" => some .urem
   | "shl" => some .shl | "lshr" => some .lshr | "ashr" => some .ashr
   | _ => none
 
@@ -138,10 +139,25 @@ def predicate? : String → Option Predicate
 
 def scalar (op : String) : Bool :=
   (binary? op).isSome || (Parser.fpOp? op).isSome ||
-    ["icmp", "select", "zext", "trunc", "sext", "fcmp", "sqrt", "uitofp", "fpext", "fptrunc"].contains op
+    ["call", "icmp", "select", "zext", "trunc", "sext", "fcmp", "sqrt", "uitofp", "fpext", "fptrunc"].contains op
+
+/-- Diagnose shifts at the original source line, before numeric SSA erases names. -/
+def checkShift (dst : String) (rhs : List String) : Except Diagnostic Unit := do
+  let [op, ty, x, ",", y] := rhs | return
+  unless ["shl", "lshr", "ashr"].contains op do return
+  let bits ← width ty
+  match literal bits y with
+  | .ok n => if n.toNat < bits then return
+  | .error _ => pure ()
+  throw <| Parser.shiftError dst op ty x y bits
 
 def expr (regs : Names) (rhs : List String) : Except Diagnostic Expr := do
   match rhs with
+  | ["call", out, fn, "(", ty, x, ")"] =>
+    let t ← floatType ty
+    unless out == ty && fn == s!"@llvm.sqrt.{t}" do
+      throw <| diagnostic .unknownInstruction "expected a matching llvm.sqrt.f32 or llvm.sqrt.f64 call"
+    return .sqrt t (← scalarValue regs t x)
   | ["sqrt", ty, x] =>
     let t ← floatType ty
     return .sqrt t (← scalarValue regs t x)
@@ -166,7 +182,11 @@ def expr (regs : Names) (rhs : List String) : Except Diagnostic Expr := do
       return .fp fp t (← scalarValue regs t a) (← scalarValue regs t b)
     let some op := binary? op | throw <| diagnostic .unknownInstruction s!"unsupported computation {op}"
     let t ← width ty
-    return .binary op t (← value regs t a) (← value regs t b)
+    let e := Expr.binary op t (← value regs t a) (← value regs t b)
+    if (op == .udiv || op == .urem) && !legal false e then
+      throw <| diagnostic .invalidArgument "division requires a nonzero i64 literal divisor" [b]
+        (some "Use a nonzero i64 literal or a slice kernel for a checked dynamic divisor")
+    return e
   | [op, ty, arg, "to", out] =>
     if ["uitofp", "fpext", "fptrunc"].contains op then
       let src ← signatureType ty
@@ -225,11 +245,12 @@ def defineName (regs lbl : Names) (dst : String) : Except Diagnostic Names := do
 /-- LLVM has already parsed and verified the containing module. Rebuild
     only our closed, effect-free set of numeric operations and check it
     again, so a decoded worker never trusts the optimizer or source text. -/
-def worker (arg : String) (input output : ScalarType) (bs : Array Block)
+def worker (arg : String) (input output : ScalarType) (extra : Array (String × ScalarType)) (bs : Array Block)
     (checkAttributes : Names → Graph → Except Diagnostic Unit := fun _ _ => pure ()) :
     Except Diagnostic Worker := do
   let lbl ← labels bs
   let mut regs ← defineName {} lbl arg
+  for (name, _) in extra do regs ← defineName regs lbl name
   for b in bs do
     for l in b.body do
       let dst :: "=" :: _ := l.words |
@@ -258,9 +279,10 @@ def worker (arg : String) (input output : ScalarType) (bs : Array Block)
         return Exit.ret (some (← scalarValue regs output v))
       | _ => terminator regs lbl b.term.words
     g := g.push ⟨phis, code, term⟩
-  discard <| (validate g false input output).mapError (diagnostic .invalidArgument ·)
+  let w := { Worker.identity with graph? := some g, input, output, extra := extra.map Prod.snd }
+  discard <| (validateInputs g false w.params output).mapError (diagnostic .invalidArgument ·)
   -- Source promises can be discharged only while SSA names are still available.
   checkAttributes regs g
-  return { Worker.identity with graph? := some g, input, output }
+  return w
 
 end LLVOS.SSA.Text

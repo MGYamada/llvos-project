@@ -151,7 +151,7 @@ private def memory (d : Protocol.Direct S n) (s : Window.Schedule d ops)
   match op with
   | .shardSum _ dest =>
     out := out.push ⟨"field", i, dest, #[(Target.all.localPids d r).length]⟩
-  | .sum id dest =>
+  | .sum id dest | .maximum id dest =>
     let some w := Window.windowAt decls id | throw "unknown reader"
     let count := (w.user.localPids d r).length
     out := out.push ⟨"field", i, dest, #[count]⟩
@@ -210,9 +210,9 @@ def body (plan : Protocol.Plan S n) (s : Window.Schedule plan.transport ops)
       fields := dest :: fields
       out := out.push ⟨"fp-field", i, dest, #[a, b, ty.code, op.code]⟩
       out := out.push ⟨"field", i, dest, #[localPlan.pids.length]⟩
-    | .fpReduce dest src ty =>
+    | .fpReduce dest src ty | .reduceMax dest src ty =>
       fields := dest :: fields
-      out := out.push ⟨"fp-begin", i, dest, #[src, ty.code]⟩
+      out := out.push ⟨if step matches .reduceMax .. then "max-begin" else "fp-begin", i, dest, #[src, ty.code]⟩
       out := fpRounds i dest r.val localPlan.rounds out
       out := out.push ⟨"field", i, dest, #[(localPlan.pids.contains 0).toNat]⟩
     | .world (.broadcast dest src root) =>
@@ -226,7 +226,7 @@ def body (plan : Protocol.Plan S n) (s : Window.Schedule plan.transport ops)
       fields := fields.erase site
       out := out.push ⟨"drop", i, site, #[0]⟩
     | .memory action =>
-      if let .sum _ dest := action then fields := dest :: fields
+      if let some dest := action.readDest? then fields := dest :: fields
       if let .shardSum _ dest := action then fields := dest :: fields
       out ← memory plan.transport s decls controls r i action out boundedHost
     | .print _ => continue

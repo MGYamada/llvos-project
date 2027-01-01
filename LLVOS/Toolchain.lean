@@ -10,24 +10,13 @@ namespace LLVOS
 /-- A file is independent of the future MPI world. Never accept a launch
     policy from disk, or silently lower a stored control graph on read. -/
 private def Input.ofVersionedImage (image : String) : Except String (Input × Nat) := do
-  if image.startsWith "{\"template\":" then
-    let t ← Control.Template.decode image
-    return (.template t {}, t.version)
-  if image.startsWith "{\"control\":" then
-    let (p, version) ← Control.Checked.decodeVersioned image
-    if p.code.launch?.isSome then throw "launch options in stored control image"
-    return (.control p, version)
-  let (p, version) ← CheckedProgram.decodeVersioned image
-  unless (if version == 8 then p.imageV8 else p.encode) == image do throw "noncanonical LLVOS image"
-  if p.program.launch?.isSome then throw "launch options in stored program image"
-  return (.llo p, version)
+  return (.template (← Control.Template.decode image) {}, ABI.image)
 
 def Input.ofImage (image : String) : Except String Input :=
   (Input.ofVersionedImage image).map Prod.fst
 
 def Input.image? : Input → Option (String × Bool)
-  | .llo p => some (p.encode, p.program.usesShared)
-  | .control p => some (p.code.encode, p.code.usesShared)
+  | .llo _ | .control _ => none
   | .template t _ => some (t.encode, t.usesShared)
   | .llvm _ => none
 
@@ -64,13 +53,13 @@ structure Document where
   abi : Nat := CheckedProgram.imageVersion
   calls : CallNotes := #[]
 
-private def sourceDocument (text : String) (keepGraph notes : Bool) (nativeBin : Option System.FilePath := none) :
+private def sourceDocument (text : String) (notes : Bool) (nativeBin : Option System.FilePath := none) :
     IO (Except Diagnostics Document) := do
   let src ← Mixed.parse text nativeBin
   return do
     let s ← src.mapError Diagnostic.single
-    let input ← s.compile keepGraph
-    let abi := match input with | .template t _ => t.version | _ => CheckedProgram.imageVersion
+    let input ← s.compile
+    let abi := ABI.image
     let calls := if notes then (Mixed.calls s.source.boot).toArray else #[]
     return { input, abi, calls }
 
@@ -99,12 +88,12 @@ private def unpack (bytes : ByteArray) (notes : Bool) : IO (Except String String
 
 /-- Both file forms select the same checked input for the linker, reference
     interpreter and replay. Ordinary source still works without native tools. -/
-def readDocument (bytes : ByteArray) (keepGraph := false) (linking := false) (notes := false) :
+def readDocument (bytes : ByteArray) (linking := false) (notes := false) :
     IO (Except Diagnostics Document) := do
   let binary := isBitcode bytes
   let text := if binary then none else String.fromUTF8? bytes
   if let some src := text.filter Reader.markers then
-    return ← sourceDocument src keepGraph notes
+    return ← sourceDocument src notes
   -- LLVM comments may contain arbitrary bytes. Only the ASCII marker
   -- search may use replacement characters. Pass the original bytes on.
   let hasMarker := fun (s : String) =>
@@ -139,9 +128,9 @@ def readDocument (bytes : ByteArray) (keepGraph := false) (linking := false) (no
   if linking then return .ok { input := .llvm ir }
   return (← checkHost ir).map (fun input => { input })
 
-def read (bytes : ByteArray) (keepGraph := false) (linking := false) :
+def read (bytes : ByteArray) (linking := false) :
     IO (Except Diagnostics (Input × Policy)) := do
-  return (← readDocument bytes keepGraph linking).map fun d => (d.input, d.policy)
+  return (← readDocument bytes linking).map fun d => (d.input, d.policy)
 
 @[export llvos_is_source]
 def isSource (bytes : ByteArray) : Bool :=
@@ -150,7 +139,7 @@ def isSource (bytes : ByteArray) : Bool :=
 @[export llvos_compile_document]
 def compileDocument (text bin : String) (notes : Bool) : IO (Except String (String × String)) := do
   try
-    let doc ← sourceDocument text false notes (if bin.isEmpty then none else some bin)
+    let doc ← sourceDocument text notes (if bin.isEmpty then none else some bin)
     return do
       let d ← doc.mapError toString
       let some (image, _) := d.input.image? | throw "missing @boot"

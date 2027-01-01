@@ -41,7 +41,7 @@ def main(tools, stock, mpi):
         for path, kind in [(src, "source"), (plain, "bitcode"), (fast, "bitcode"),
                            (ir, "ir"), (rebuilt, "bitcode")]:
             d = inspect(path)
-            check(d["kind"] == "straight-line" and d["abi"] == 9 and d["format"] == kind, d)
+            check(d["kind"] == "straight-line" and d["abi"] == 1 and d["format"] == kind, d)
             check(d["containerVersion"] == (None if path == src else 1), d)
             check(d["locations"] == ("source" if path == src else "metadata"), d)
             check(d["policy"] == ("default" if path in (src, plain) else "O2"), d)
@@ -60,7 +60,7 @@ def main(tools, stock, mpi):
         # placement, output or replay check may depend on them.
         stripped = original.partition("!llvos.calls.v1")[0]
         unknown = root / "old.ll"
-        damaged = [stripped, stripped.replace(r"version\22:9", r"version\22:8"),
+        damaged = [stripped,
                    original.replace("@triangular", "@bad name"),
                    original.replace("@triangular", "@other", 1)]
         for value in ["i32 4", "null", '!"bad"', r'!"bad\0Aline"', '!"' + "[" * 90 + '"']:
@@ -69,7 +69,7 @@ def main(tools, stock, mpi):
             check(original != contents, i)
             unknown.write_text(contents)
             d = inspect(unknown, 3, 1)
-            check(d["abi"] == (8 if i == 1 else 9) and d["workers"][0]["name"] is None, d)
+            check(d["abi"] == 1 and d["workers"][0]["name"] is None, d)
             check(d["locations"] == "unknown", d)
             check(all(c["line"] is None for c in d["calls"]), d)
             check(d["prediction"]["pids"] == [1], d)
@@ -132,7 +132,7 @@ def main(tools, stock, mpi):
         profile = root / "profile.bc"
         run([assembler, examples / "profile.llo", "-o", profile], env=env)
         d = inspect(profile)
-        check(d["kind"] == "template" and d["abi"] == 10, d)
+        check(d["kind"] == "template" and d["abi"] == 1, d)
         check(d["parameter"] == dict(name="N", type="i64", minimum=256, value=None), d)
         check(d["regions"][0]["count"] is None and str(2**60-1) not in json.dumps(d), d)
         check([b["successors"] for b in d["blocks"]] == [[1], [1, 2], []], d)

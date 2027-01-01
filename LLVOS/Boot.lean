@@ -30,9 +30,6 @@ def Parameter.check (p : Parameter) : Except Diagnostic Unit := do
     throw <| diagnostic .typeMismatch s!"@boot parameter %{p.name} must be i1..i64, f32 or f64, got {p.type}" ["%" ++ p.name]
   Parser.parameterName ("%" ++ p.name)
 
-def Parameter.legacy (params : Array Parameter) : Bool :=
-  params.size == 1 && params[0]?.any (·.type == "i64")
-
 def Parameter.hint (p : Parameter) (minimum : Nat) : Option String :=
   if p.float?.isSome then
     some s!"Use --llvos-arg={p.name}=VALUE with a decimal or an exact {p.type} bit literal"

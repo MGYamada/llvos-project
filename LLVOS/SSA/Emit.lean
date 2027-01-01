@@ -12,6 +12,7 @@ def Value.llvm : Value → String
 def Binary.mnemonic : Binary → String
   | .add => "add" | .sub => "sub" | .mul => "mul"
   | .band => "and" | .bor => "or" | .bxor => "xor"
+  | .udiv => "udiv" | .urem => "urem"
   | .shl => "shl" | .lshr => "lshr" | .ashr => "ashr"
 
 def Predicate.mnemonic : Predicate → String
@@ -108,10 +109,11 @@ def returnWord (ty : ScalarType) (v : String) : String :=
 /-- Only a phi or select can mix a copied NaN with a computed one.
     Carry their provenance as an i1 along the same edges. A single exit
     normalizes arithmetic results and leaves every copied bit intact. -/
-def kernel (id : Nat) (g : Graph) (input output : ScalarType) : String := Id.run do
+def kernel (id : Nat) (g : Graph) (inputs : Array ScalarType) (output : ScalarType) : String := Id.run do
   let label := fun i : Nat => s!"bb{i}"
-  let mut ir := s!"define internal i64 @worker{id}({parameter 0 input}) alwaysinline " ++ "{\n"
-  let mut moves := Array.replicate (registers g 1) false
+  let signature := String.intercalate ", " (inputs.toList.zipIdx.map fun (t, i) => parameter i t)
+  let mut ir := s!"define internal i64 @worker{id}({signature}) alwaysinline " ++ "{\n"
+  let mut moves := Array.replicate (registers g inputs.size) false
   if output.isFloat then
     for b in g do
       for p in b.phis do
@@ -119,13 +121,14 @@ def kernel (id : Nat) (g : Graph) (input output : ScalarType) : String := Id.run
       for (reg, e) in b.body do
         if e matches .fpSelect .. then moves := moves.set! reg true
   let computed := fun v : Value => match v with
-    | .lit _ | .reg 0 => "false"
-    | .reg i => if moves[i]! then s!"%computed{i}" else "true"
+    | .lit _ => "false"
+    | .reg i => if i < inputs.size then "false" else if moves[i]! then s!"%computed{i}" else "true"
   let mut returns := #[]
   let mut flags := #[]
   for b in g, i in [:g.size] do
     ir := ir ++ label i ++ ":\n"
-    if i == 0 then ir := ir ++ unpack 0 input
+    if i == 0 then
+      for ty in inputs, j in [:inputs.size] do ir := ir ++ unpack j ty
     for p in b.phis do
       ir := ir ++ p.llvm label
       if moves[p.dst]! then

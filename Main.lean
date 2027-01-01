@@ -39,7 +39,7 @@ private def usage := version ++ "\n\n" ++
   "For @boot(i64 %N), pass --llvos-arg=N=512 to execution, inspection and replay.\n" ++
   "For typed @boot parameters (i1..i64, f32, f64), repeat --llvos-arg=NAME=VALUE for each.\n" ++
   "Without a value --check verifies only the structure. Link before binding.\n" ++
-  "Device plans, trace checks and code generation are offline only in v0.1.x.\n" ++
+  "Device plans, trace checks and code generation are offline only in this build.\n" ++
   "Use the same LLVOS_PLACEMENT, LLVOS_HOST_LIMIT_BYTES and LLVOS_WINDOW_DISABLE\n" ++
   "for launch, reference execution, inspection and replay.\n" ++
   "--run-ref computes logical results without checking arena budgets or transports.\n" ++
@@ -52,8 +52,8 @@ private def number (s : String) : IO Nat :=
 private def readBytes (file : String) : IO ByteArray := do
   if file == "-" then (← IO.getStdin).readBinToEnd else IO.FS.readBinFile file
 
-private def readInput (file : String) (keepGraph := false) : IO Input := do
-  let (input, _) ← IO.ofExcept ((← Toolchain.read (← readBytes file) keepGraph).mapError
+private def readInput (file : String) : IO Input := do
+  let (input, _) ← IO.ofExcept ((← Toolchain.read (← readBytes file)).mapError
     (fun e => s!"{file}: {e}"))
   if let .control p := input then
     return .control { p with source := { p.source with file } }
@@ -94,8 +94,8 @@ private def checkJson (args : List String) (params : Array String) : IO UInt32 :
     report "accepted" []
   | .error ds => report "rejected" (ds.primary :: ds.others)
 
-private def loadInput (file : String) (params : Array String) (keepGraph := false) : IO Execution := do
-  let input ← readInput file keepGraph
+private def loadInput (file : String) (params : Array String) : IO Execution := do
+  let input ← readInput file
   IO.ofExcept (input.prepare params (← IO.getEnv "LLVOS_PLACEMENT") (← IO.getEnv "LLVOS_HOST_LIMIT_BYTES")
     (← IO.getEnv "LLVOS_WINDOW_DISABLE"))
 
@@ -104,7 +104,7 @@ private def missingBoot : IO α :=
 
 private def replay (params : Array String) (file size directory : String) (mode : LLVOS.Control.Replay.Mode) : IO Unit := do
   let n ← number size
-  let result ← match ← loadInput file params (← mode.recordedGraph directory) with
+  let result ← match ← loadInput file params with
     | .llvm .. => missingBoot
     | .control p invocation => LLVOS.Control.Replay.verify p n directory mode invocation
     | .llo p =>
@@ -122,9 +122,9 @@ private def replay (params : Array String) (file size directory : String) (mode 
 private def imageSource (image : String) (shared : Bool) (policy : Toolchain.Policy) : String := Id.run do
   -- Embed the canonical image as bytes, including any parameter name.
   let bytes := image.toUTF8.data.toList.map toString
-  return "const char llvos_image[] = {" ++ String.intercalate "," bytes ++
-    ",0};\n" ++ s!"const int llvos_shared = {if shared then 1 else 0};\n" ++
-    s!"const int llvos_jit_o2 = {policy.code};\n"
+  return "const char " ++ ABI.embedded "image" ++ "[] = {" ++ String.intercalate "," bytes ++
+    ",0};\n" ++ "const int " ++ ABI.embedded "shared" ++ s!" = {if shared then 1 else 0};\n" ++
+    "const int " ++ ABI.embedded "jit_o2" ++ s!" = {policy.code};\n"
 
 private def link (src output : String) : IO Unit := do
   if src.startsWith "-" then
@@ -175,7 +175,7 @@ private def run (args : List String) (params : Array String) : IO Unit := do
     let input ← readInput file
     IO.ofExcept (input.checkArguments params)
     if let .template t _ := input then
-      if params.isEmpty then
+      if params.isEmpty && !t.parameters.isEmpty then
         let names := String.intercalate ", " (t.parameters.toList.map fun p => s!"{p.type} %{p.name}")
         return ← printResult s!"{file}: OK (structure only, unbound {names})"
     printResult s!"{file}: OK"

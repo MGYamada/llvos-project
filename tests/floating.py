@@ -21,13 +21,13 @@ def workers(c, assembler):
             continue
         raise AssertionError(f"malformed FP result accepted: {bad}")
 
-    defs = ["system @one = ring 1"]
+    defs = ["llo 1", "system @one = ring 1"]
     boot = ["define llo @boot() {"]
     expected = []
 
     def case(src, value, bits, *steps, singleton=False):
         i = len(expected)
-        dst = "f32" if len(bits) == 8 else "f64"
+        dst = "float" if len(bits) == 8 else "double"
         defs.append(f"define {dst} @w{i}({src} %x) {{")
         defs.extend(f"%v{j} = {expr}" for j, expr in enumerate(steps))
         result = f"%v{len(steps)-1}" if steps else "%x"
@@ -37,45 +37,47 @@ def workers(c, assembler):
         if singleton:
             # A one-PID tree performs no arithmetic, even on a signaling NaN.
             boot.extend([f"%x{i} = wait %job{i}", f"print {dst} %x{i}",
-                         f"%r{i} = reduce.add {dst} %x{i}", f"print {dst} %r{i}"])
+                         f"%r{i} = reduce.fadd {dst} %x{i}", f"print {dst} %r{i}"])
             expected.append((i+1, "f0x" + bits))
         else:
             boot.append(f"wait %job{i}")
 
-    # Both inputs lie just above a binary32 halfway point. Rounding via f64
+    # Both inputs lie just above a binary32 halfway point. Rounding via double
     # would give the lower neighbor in each case.
-    case("f32", "1.0000000596046447753906250000001", "3f800001")
-    case("f32", "1.000000059604644775390625", "3f800000")
-    case("f32", "1.000000178813934326171875", "3f800002")
-    case("i64", 2**63 + 2**39 + 1, "5f000001", "uitofp i64 %x to f32")
-    case("i64", 2**53 + 2**29 + 1, "5a000001", "uitofp i64 %x to f32")
+    case("float", "1.0000000596046447753906250000001", "3f800001")
+    case("float", "1.000000059604644775390625", "3f800000")
+    case("float", "1.000000178813934326171875", "3f800002")
+    case("i64", 2**63 + 2**39 + 1, "5f000001", "uitofp i64 %x to float")
+    case("i64", 2**53 + 2**29 + 1, "5a000001", "uitofp i64 %x to float")
     case("i64", 2**53 + 2**29 + 1, "5a000000",
-         "uitofp i64 %x to f64", "fptrunc f64 %v0 to f32")
-    case("i64", 2**64-1, "43f0000000000000", "uitofp i64 %x to f64")
-    case("f64", "1.000000059604644775390625", "3f800000", "fptrunc f64 %x to f32")
-    case("f64", "-0.0", "80000000", "fptrunc f64 %x to f32")
-    case("f32", "f0xffa01234", "7ff8000000000000", "fpext f32 %x to f64")
-    case("f64", "f0xfff0000000001234", "7fc00000", "fptrunc f64 %x to f32")
+         "uitofp i64 %x to double", "fptrunc double %v0 to float")
+    case("i64", 2**64-1, "43f0000000000000", "uitofp i64 %x to double")
+    case("double", "1.000000059604644775390625", "3f800000", "fptrunc double %x to float")
+    case("double", "-0.0", "80000000", "fptrunc double %x to float")
+    case("float", "f0xffa01234", "7ff8000000000000", "fpext float %x to double")
+    case("double", "f0xfff0000000001234", "7fc00000", "fptrunc double %x to float")
     for ty, tiny, tenth, third, nan, canonical, a, b in [
-        ("f32", "1.0e-45", "3dcccccd", "3eaaaaab", "ffa01234", "7fc00000",
+        ("float", "1.0e-45", "3dcccccd", "3eaaaaab", "ffa01234", "7fc00000",
          "3f800001", "3f7ffffe"),
-        ("f64", "5.0e-324", "3fb999999999999a", "3fd5555555555555", "fff0000000001234",
+        ("double", "5.0e-324", "3fb999999999999a", "3fd5555555555555", "fff0000000001234",
          "7ff8000000000000", "3ff0000000000001", "3feffffffffffffe"),
     ]:
         width = len(tenth)
-        neginf = "ff800000" if ty == "f32" else "fff0000000000000"
+        suffix = "f32" if ty == "float" else "f64"
+        defs.append(f"declare {ty} @llvm.sqrt.{suffix}({ty})")
+        neginf = "ff800000" if ty == "float" else "fff0000000000000"
         for literal, bits in [("0.1", tenth), ("-0.0", "8".ljust(width, "0")),
                               (tiny, "1".zfill(width)), ("f0x" + neginf, neginf)]:
             case(ty, literal, bits)
             case(ty, "f0x" + bits, bits)
         case(ty, "f0x" + nan, nan, singleton=True)
-        inf = "7f800000" if ty == "f32" else "7ff0000000000000"
+        inf = "7f800000" if ty == "float" else "7ff0000000000000"
         for literal, bits in [("0.0", "0"*width), ("-0.0", "8".ljust(width, "0")),
                               ("-1.0", canonical), ("f0x" + neginf, canonical),
                               ("f0x" + inf, inf), ("f0x" + nan, canonical),
-                              (tiny, "1a3504f3" if ty == "f32" else "1e60000000000000"),
-                              ("2.0", "3fb504f3" if ty == "f32" else "3ff6a09e667f3bcd")]:
-            case(ty, literal, bits, f"sqrt {ty} %x")
+                              (tiny, "1a3504f3" if ty == "float" else "1e60000000000000"),
+                              ("2.0", "3fb504f3" if ty == "float" else "3ff6a09e667f3bcd")]:
+            case(ty, literal, bits, f"call {ty} @llvm.sqrt.{suffix}({ty} %x)")
         case(ty, tiny, "2".zfill(width), f"fadd {ty} %x, %x")
         case(ty, "-" + tiny, "8".ljust(width, "0"), f"fdiv {ty} %x, 2.0")
         case(ty, "1.0", third, f"fdiv {ty} %x, 3.0")
@@ -91,9 +93,9 @@ def workers(c, assembler):
         case(ty, "f0x" + a, "0" * width, f"fmul {ty} %x, f0x{b}", f"fsub {ty} %v0, 1.0")
 
     # More than 32 instructions take the worker-pool path.
-    chain = ["fadd f64 %x, 1.0"] + [f"fadd f64 %v{i}, 1.0" for i in range(32)]
-    case("f64", "0.5", "4040c00000000000", *chain)
-    case("f64", "f0xfff0000000001234", "7ff8000000000000", *chain)
+    chain = ["fadd double %x, 1.0"] + [f"fadd double %v{i}, 1.0" for i in range(32)]
+    case("double", "0.5", "4040c00000000000", *chain)
+    case("double", "f0xfff0000000001234", "7ff8000000000000", *chain)
     image = c.build("workers", "\n".join([*defs, *boot, "ret void", "}", ""]))
     out, _, _ = c.launch(image, 2)
     check(rows(out) == {(0, 0): expected}, (out, expected))
@@ -136,37 +138,38 @@ def float_helpers(c):
 
     # An LLO forward call, an identity helper and an unused arithmetic
     # result. None of the moves may quiet a signaling NaN.
-    simple = """system @s = ring 1
-define f32 @outer(f32 %x) {
-  %z = call f32 @mag(f32 %x)
-  %c = call f32 @copy(f32 %z)
-  ret f32 %c
+    simple = """llo 1
+system @s = ring 1
+define float @outer(float %x) {
+  %z = call float @mag(float %x)
+  %c = call float @copy(float %z)
+  ret float %c
 }
-define f32 @copy(f32 %x) {
-  %unused = sqrt f32 %x
-  ret f32 %x
+define float @copy(float %x) {
+  %unused = call float @llvm.sqrt.f32(float %x)
+  ret float %x
 }
-define f32 @mag(f32 %x) {
-  %m = fmul f32 %x, %x
-  %r = sqrt f32 %m
-  ret f32 %r
+define float @mag(float %x) {
+  %m = fmul float %x, %x
+  %r = call float @llvm.sqrt.f32(float %m)
+  ret float %r
 }
 define llo @boot() {
-  %t = spawn @outer(f32 -3.0) on 0
+  %t = spawn @outer(float -3.0) on 0
   wait %t
-  %s = spawn @copy(f32 f0xffa01234) on 0
+  %s = spawn @copy(float f0xffa01234) on 0
   wait %s
   ret void
 }
 """
     out, _, _ = c.launch(c.build("forward", simple), 2)
     check(rows(out) == {(0, 0): [(0, "f0x40400000"), (1, "f0xffa01234")]}, out)
-    reject(simple.replace("call f32 @mag", "call f32 @outer"), "recursive")
-    reject(simple.replace("call f32 @mag", "call f64 @mag"), "expected")
-    reject(simple.replace("sqrt f32", "sqrt i64"), "requires f32 or f64")
-    reject(simple.replace("call f32 @mag", "call f32 @missing"), "@missing")
+    reject(simple.replace("call float @mag", "call float @outer"), "recursive")
+    reject(simple.replace("call float @mag", "call double @mag"), "expected")
+    reject(simple.replace("llvm.sqrt.f32(float", "llvm.sqrt.f32(i64"), "i64")
+    reject(simple.replace("call float @mag", "call float @missing"), "@missing")
 
-    defs = ["system @s = ring 1"]
+    defs = ["llo 1", "system @s = ring 1"]
     calls = ["define llo @boot() {"]
     expected = []
 
@@ -176,8 +179,8 @@ define llo @boot() {
         expected.append((k, "f0x" + bits))
 
     for t, ty, snan, qnan, canonical, tiny, inf, negzero in [
-            ("float", "f32", "ffa01234", "ffc01234", "7fc00000", "1a3504f3", "7f800000", "80000000"),
-            ("double", "f64", "fff0000000001234", "fff8000000001234", "7ff8000000000000",
+            ("float", "float", "ffa01234", "ffc01234", "7fc00000", "1a3504f3", "7f800000", "80000000"),
+            ("double", "double", "fff0000000001234", "fff8000000001234", "7ff8000000000000",
              "1e60000000000000", "7ff0000000000000", "8000000000000000")]:
         defs.append(f"""declare {t} @llvm.sqrt.{ty}({t})
 define {t} @sqrt{ty}({t} %x) {{
@@ -255,16 +258,10 @@ def dots(c):
     fields = [(0, "f", [1, 2, 3, 4]), (1, "f", [2, 3, 4, 5]), (2, "f", [5, 2, 3, 4]),
               (3, "f", [2, 6, 12, 20]), (4, "d", [2, 6, 12, 20]),
               (6, "f", [5, 4, 9, 16]), (7, "d", [5, 4, 9, 16])]
-    # Replay actual ABI 6 records before testing the current writer.
     previous = ROOT / "tests/fixtures/v0.1.1"
-    embedded = (previous / "rank-0.llvproto").read_text().splitlines()[2]
-    check(json.loads(embedded)["version"] == 6, "expected a v0.1.1 capture")
-    report, _ = run([c.compiler, "--check-traces", example, 2, previous, "--lifetime"],
-                    env=c.settings())
-    check("verified both protocols and lifetimes on 2 ranks" in report, report)
-    check_fields(previous, 2, [0, 1, 0, 1], fields)
-    check(events(previous, 0, "root") == [(5, 0, 0x4044000000000000),
-                                         (8, 0, 0x4041000000000000)], "v0.1.1 sums")
+    _, err = run([c.compiler, "--check-traces", example, 2, previous, "--lifetime"],
+                 env=c.settings(), success=False)
+    check("unknown trace format" in err, err)
     for n in (1, 2, 3, 4):
         out, _, capture = c.launch(image, n)
         check(rows(out) == {(0, 0): [(5, "f0x4044000000000000"), (8, "f0x4041000000000000")]}, out)
@@ -272,31 +269,32 @@ def dots(c):
 
 
 def exchange(c):
-    image = c.build("exchange", """system @mesh = grid 1 2 periodic rows
-define f32 @single(f32 %x) {
-  ret f32 %x
+    image = c.build("exchange", """llo 1
+system @mesh = grid 1 2 periodic rows
+define float @single(float %x) {
+  ret float %x
 }
-define f64 @double(f64 %x) {
-  ret f64 %x
+define double @double(double %x) {
+  ret double %x
 }
 define llo @boot() {
-  %a = spawn @single(f32 f0xffa01234) on all
-  %b = spawn @double(f64 f0xfff0000000001234) on all
+  %a = spawn @single(float f0xffa01234) on all
+  %b = spawn @double(double f0xfff0000000001234) on all
   %x = wait %a
   %y = wait %b
-  %n, %s, %w, %e = iexchange f32 %x to neighbors via host
-  %d = iexchange f64 %y to east via host
+  %n, %s, %w, %e = iexchange float %x to neighbors via host
+  %d = iexchange double %y to east via host
   wait %d
   wait %e
   wait %w
   wait %s
   wait %n
-  %sum = field.add f32 %x, %x
-  %prod = field.mul f64 %y, %y
-  print f32 %sum
-  print f64 %prod
-  %root = reduce.add f32 %x
-  print f32 %root
+  %sum = field.add float %x, %x
+  %prod = field.mul double %y, %y
+  print float %sum
+  print double %prod
+  %root = reduce.fadd float %x
+  print float %root
   ret void
 }
 """)
@@ -317,12 +315,13 @@ define llo @boot() {
 def identity_image(c):
     # Only the worker signature distinguishes this program from the
     # integer schema. No floating calculation or field operation occurs.
-    image = c.build("identity", """system @one = ring 1
-define f32 @copy(f32 %x) {
-  ret f32 %x
+    image = c.build("identity", """llo 1
+system @one = ring 1
+define float @copy(float %x) {
+  ret float %x
 }
 define llo @boot() {
-  %j = spawn @copy(f32 f0x7f800001) on all
+  %j = spawn @copy(float f0x7f800001) on all
   wait %j
   ret void
 }
@@ -330,24 +329,24 @@ define llo @boot() {
     out, _, capture = c.launch(image, 1)
     check(rows(out) == {(0, 0): [(0, "f0x7f800001")]}, out)
     sources = {p: p.read_text() for p in capture.glob("rank-0.llv*")}
-    for version in (6, 5, 4, 3):
+    for stamp, ok in [("G1 T1 R6 I2", True), ("G1 T5 R1 I1", False), ("1", False)]:
         for trace, text in sources.items():
-            check('"version":9}' in text, text)
-            trace.write_text(text.replace('"version":9}', '"version":%d}' % version))
-        _, err = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"],
-                     env=c.env, success=version == 6)
-        if version < 6:
-            check("different program image" in err, err)
+            trace.write_text(text.replace("G1 T1 R1 I1", stamp))
+        run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"], env=c.env, success=ok)
 
 
 def cancellation(ty, large):
     # [1, large, 1, -large, 0] sums to 0 sequentially, 1 pairwise, and 2
     # if the even PIDs and odd PIDs are summed on their respective ranks.
     return f"""define {ty} @terms{ty}(i64 %i) {{
-  %a = eq i64 %i, 1
-  %b = eq i64 %i, 3
-  %c = eq i64 %i, 0
-  %d = eq i64 %i, 2
+  %a.bit = icmp eq i64 %i, 1
+  %a = zext i1 %a.bit to i64
+  %b.bit = icmp eq i64 %i, 3
+  %b = zext i1 %b.bit to i64
+  %c.bit = icmp eq i64 %i, 0
+  %c = zext i1 %c.bit to i64
+  %d.bit = icmp eq i64 %i, 2
+  %d = zext i1 %d.bit to i64
   %e = or i64 %c, %d
   %pos = uitofp i64 %a to {ty}
   %neg = uitofp i64 %b to {ty}
@@ -394,26 +393,27 @@ def reject_changes(c, image, capture, env):
 
 
 def reductions(c):
-    source = ("system @five = ring 5\n" + cancellation("f32", 2**24) + cancellation("f64", 2**53)
-              + """define f64 @minusZero(f64 %x) {
-  ret f64 %x
+    source = ("llo 1\nsystem @five = ring 5\n" + cancellation("float", 2**24) + cancellation("double", 2**53)
+              + """
+define double @minusZero(double %x) {
+  ret double %x
 }
 define llo @boot() {
-  %a = spawn @termsf32(i64 %pid) on all
-  %b = spawn @termsf64(i64 %pid) on all
-  %c = spawn @minusZero(f64 -0.0) on all
+  %a = spawn @termsfloat(i64 %pid) on all
+  %b = spawn @termsdouble(i64 %pid) on all
+  %c = spawn @minusZero(double -0.0) on all
   %x = wait %a
   %y = wait %b
   %z = wait %c
-  %first = reduce.add f32 %x
-  %second = reduce.add f64 %y
-  %third = reduce.add f64 %z
-  print f32 %first
-  print f64 %second
-  print f64 %third
-  %twice = field.add f32 %x, %x
-  %wide = field.add f64 %y, %y
-  %prod = field.mul f64 %wide, %y
+  %first = reduce.fadd float %x
+  %second = reduce.fadd double %y
+  %third = reduce.fadd double %z
+  print float %first
+  print double %second
+  print double %third
+  %twice = field.add float %x, %x
+  %wide = field.add double %y, %y
+  %prod = field.mul double %wide, %y
   ret void
 }
 """)
@@ -443,12 +443,14 @@ def rounding_order(c):
     # With epsilon = 2^-23 or 2^-52, the rounded product is 1.
     # Contracting the multiply with the addition of -1 would give -epsilon^2.
     kernels, body = [], []
-    for ty, up, down in [("f32", "3f800001", "3f7ffffe"),
-                         ("f64", "3ff0000000000001", "3feffffffffffffe")]:
+    for ty, up, down in [("float", "3f800001", "3f7ffffe"),
+                         ("double", "3ff0000000000001", "3feffffffffffffe")]:
         for side, scale, op in [("x", up, "fsub"), ("y", down, "fadd")]:
             kernels.append(f"""define {ty} @{side}{ty}(i64 %i) {{
-  %zero = eq i64 %i, 0
-  %one = eq i64 %i, 1
+  %zero.bit = icmp eq i64 %i, 0
+  %zero = zext i1 %zero.bit to i64
+  %one.bit = icmp eq i64 %i, 1
+  %one = zext i1 %one.bit to i64
   %a = uitofp i64 %zero to {ty}
   %b = uitofp i64 %one to {ty}
   %v = fmul {ty} %a, f0x{scale}
@@ -460,35 +462,38 @@ def rounding_order(c):
   %x{ty} = wait %a{ty}
   %y{ty} = wait %b{ty}
   %p{ty} = field.mul {ty} %x{ty}, %y{ty}
-  %s{ty} = reduce.add {ty} %p{ty}
+  %s{ty} = reduce.fadd {ty} %p{ty}
   print {ty} %s{ty}""")
     # [2^24, 1, -2^24, 0] loses the unit in binary32. Widening the
     # inputs before the first addition preserves it.
-    kernels.append("""define f32 @term(i64 %i) {
-  %a = eq i64 %i, 0
-  %b = eq i64 %i, 1
-  %c = eq i64 %i, 2
-  %x = uitofp i64 %a to f32
-  %y = uitofp i64 %b to f32
-  %z = uitofp i64 %c to f32
-  %sign = fsub f32 %x, %z
-  %power = fmul f32 %sign, 16777216.0
-  %v = fadd f32 %power, %y
-  ret f32 %v
+    kernels.append("""define float @term(i64 %i) {
+  %a.bit = icmp eq i64 %i, 0
+  %a = zext i1 %a.bit to i64
+  %b.bit = icmp eq i64 %i, 1
+  %b = zext i1 %b.bit to i64
+  %c.bit = icmp eq i64 %i, 2
+  %c = zext i1 %c.bit to i64
+  %x = uitofp i64 %a to float
+  %y = uitofp i64 %b to float
+  %z = uitofp i64 %c to float
+  %sign = fsub float %x, %z
+  %power = fmul float %sign, 16777216.0
+  %v = fadd float %power, %y
+  ret float %v
 }
-define f64 @wide(f32 %x) {
-  %d = fpext f32 %x to f64
-  ret f64 %d
+define double @wide(float %x) {
+  %d = fpext float %x to double
+  ret double %d
 }""")
     body.append("""  %t = spawn @term(i64 %pid) on all
   %u = wait %t
-  %g = spawn @wide(f32 %u) on all
+  %g = spawn @wide(float %u) on all
   %v = wait %g
-  %s = reduce.add f32 %u
-  %d = reduce.add f64 %v
-  print f32 %s
-  print f64 %d""")
-    source = "\n".join(["system @s = ring 4", *kernels, "define llo @boot() {", *body, "ret void", "}"])
+  %s = reduce.fadd float %u
+  %d = reduce.fadd double %v
+  print float %s
+  print double %d""")
+    source = "\n".join(["llo 1", "system @s = ring 4", *kernels, "define llo @boot() {", *body, "ret void", "}"])
     image = c.build("rounding-order", source)
     for n in (1, 2):
         out, _, capture = c.launch(image, n)
@@ -505,12 +510,12 @@ define f64 @wide(f32 %x) {
 
 def floating_regions(c):
     example = (ROOT / "examples/jacobi-f64.llo").read_text()
-    for ty, fmt in [("f32", ">f"), ("f64", ">d")]:
+    for ty, fmt in [("float", ">f"), ("double", ">d")]:
         for size in [1, 3, 16, 137]:
             # Probe each word at small sizes. The longer spans exercise the
             # vectorized interior and remainder, including remote boundaries.
             indices = range(size) if size < 100 else [0, 1, 16, 27, 28, 55, 56, 100, 135, 136]
-            source = example.replace("f64", ty).replace(f"{ty} 16 across", f"{ty} {size} across")
+            source = example.replace("double", ty).replace(f"{ty} 16 across", f"{ty} {size} across")
             source = source.split("  %w =")[0]
             expected = []
             for i in indices:
@@ -531,12 +536,22 @@ def floating_regions(c):
 
         # Copy a signaling NaN exactly, then force arithmetic at both an
         # edge and an interior word. Only the arithmetic canonicalizes it.
-        raw, quiet = (("7f800001", "7fc00000") if ty == "f32" else
+        raw, quiet = (("7f800001", "7fc00000") if ty == "float" else
                       ("7ff0000000000001", "7ff8000000000000"))
-        body = [f"system @s = ring 2", f"define {ty} @copy({ty} %v) {{", f"ret {ty} %v", "}",
-                "define llo @boot() {", f"%a = alloc {ty} 32 across all", f"%b = alloc {ty} 32 across all",
-                f"%g = launch @copy({ty} f0x{raw}) write %a", "wait %g",
-                f"%j = launch @copy({ty} neighbors %a) write %b", "wait %j"]
+        body = ["llo 1", "system @s = ring 2", f"define {ty} @copy({ty} %v) {{", f"ret {ty} %v", "}",
+                f"""define kernel @init(write {ty} %dst, {ty} %x) {{
+  store {ty} %x to %dst
+  ret void
+}}
+define kernel @sum(read {ty} %src, write {ty} %dst) {{
+  %left = load.offset {ty} %src, -1
+  %right = load.offset {ty} %src, 1
+  %v = fadd {ty} %left, %right
+  store {ty} %v to %dst
+  ret void
+}}""", "define llo @boot() {", f"%a = alloc {ty} 32 across all", f"%b = alloc {ty} 32 across all",
+                f"%g = launch @init(%a, f0x{raw})", "wait %g",
+                f"%j = launch @sum(%a, %b)", "wait %j"]
         for i, (region, offset) in enumerate([("a", 1), ("b", 0), ("b", 7), ("b", 15)]):
             body.extend([f"%w{i} = borrow.window read %{region} from {offset} count 1 on 1",
                          f"%v{i} = window.load {ty} %w{i}", f"close %w{i}", f"print {ty} %v{i}"])
@@ -581,18 +596,26 @@ def convergence(c):
             finally:
                 trace.write_text(original)
 
-    integer = """system @s = grid 2 2
+    integer = """llo 1
+system @s = grid 2 2
+define kernel @identity.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @identity(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
   %a = alloc i64 7 across all
-  %t = launch @identity(i64 %index) write %a
+  %t = launch @identity.each(%a)
   wait %t
   %w = borrow.window read %a from 2 count 5 on 3
-  %s = window.sum i64 %w on all
+  %s.field, %s = reduce.add i64 %w on all
   close %w
   %more = add i64 %s, 1
   %j = spawn @identity(i64 %more) on all
   wait %j
-  print i64 %s
+  print i64 %s.field
   release %a
   ret void
 }"""
@@ -603,8 +626,8 @@ define llo @boot() {
 
 def region_sums(c):
     for ty, fmt, nan, canonical, minus in [
-        ("f32", "f", "7f800123", "7fc00000", "80000000"),
-        ("f64", "d", "7ff0000000000123", "7ff8000000000000", "8000000000000000"),
+        ("float", "f", "7f800123", "7fc00000", "80000000"),
+        ("double", "d", "7ff0000000000123", "7ff8000000000000", "8000000000000000"),
     ]:
         def rounded(x):
             return struct.unpack(">" + fmt, struct.pack(">" + fmt, x))[0]
@@ -615,7 +638,8 @@ def region_sums(c):
                 row = [rounded(a+b) for a, b in zip(row[::2], row[1::2])] + (row[-1:] if len(row)%2 else [])
             return "f0x" + struct.pack(">" + fmt, row[0]).hex()
 
-        module = f"""system @s = ring PIDS
+        module = f"""llo 1
+system @s = ring PIDS
 define {ty} @term({ty} %x) {{
   %d = fadd {ty} %x, 1.0
   %y = fdiv {ty} 1.0, %d
@@ -625,21 +649,34 @@ define {ty} @copy({ty} %x) {{
   ret {ty} %x
 }}
 define i64 @negative({ty} %x) {{
-  %less = fcmp olt {ty} %x, 0.0
+  %less.bit = fcmp olt {ty} %x, 0.0
+  %less = zext i1 %less.bit to i64
   ret i64 %less
 }}
+define kernel @init(write {ty} %dst, {ty} %v) {{
+  store {ty} %v to %dst
+  ret void
+}}
+define kernel @term.each(write {ty} %dst) {{
+  %absolute = add i64 %dst.base, %index
+  %i = uitofp i64 %absolute to {ty}
+  %result = call {ty} @term({ty} %i)
+  store {ty} %result to %dst
+  ret void
+}}
+
 define llo @boot() {{
   %a = alloc {ty} 101 across all
-  %init = launch @term({ty} %index) write %a
+  %init = launch @term.each(%a)
   wait %init
 """
         body = []
         for i, (arg, span) in enumerate([(None, ""), (None, " from 5 count 71"),
                                          ("-0.0", ""), ("f0x" + nan, ""), ("f0x" + nan, " from 9 count 1")]):
             if arg:
-                body += [f"%t{i} = launch @copy({ty} {arg}) write %a", f"wait %t{i}"]
+                body += [f"%t{i} = launch @init(%a, {arg})", f"wait %t{i}"]
             body += [f"%w{i} = borrow.window read %a{span} on 0 via messages",
-                     f"%s{i} = window.sum {ty} %w{i}", f"close %w{i}", f"print {ty} %s{i}"]
+                     f"%s{i} = reduce.fadd {ty} %w{i}", f"close %w{i}", f"print {ty} %s{i}"]
         for i, arg in enumerate(["-0.0", "0.0", "f0x" + nan, "-1.0"]):
             body += [f"%test{i} = spawn @negative({ty} {arg}) on 0", f"wait %test{i}"]
         source = module + "\n".join(body + ["release %a", "ret void", "}"])
@@ -655,7 +692,7 @@ define llo @boot() {{
 
         # Broadcasting preserves the same pair tree and singleton payload.
         shared = source.replace("PIDS", "7").replace("on 0 via messages", "on 4 via messages")
-        shared = re.sub(r"window.sum (f.. )(%w\d+)", r"window.sum \1\2 on all", shared)
+        shared = re.sub(r"(%s(\d+)) = (reduce.fadd \w+ %w\d+)", r"\1, %value\2 = \3 on all", shared)
         out, _, _ = c.launch(c.build(f"shared-sum-{ty}", shared), 4, LLVOS_PLACEMENT="3,0,3,2,1,0,3")
         check(len(rows(out)) == 7, out)
         for (_, pid), stream in rows(out).items():
@@ -665,18 +702,19 @@ define llo @boot() {{
 def all_reduce(c):
     # Reuse a cancellation-sensitive tree and compare every replica to the
     # scalar result. Include an idle rank and a nonzero physical root.
-    workers = cancellation("f32", 2**24) + cancellation("f64", 2**53)
+    workers = cancellation("float", 2**24) + cancellation("double", 2**53)
     body = []
-    for ty in ["i64", "f32", "f64"]:
+    for ty in ["i64", "float", "double"]:
         worker = "identity" if ty == "i64" else "terms" + ty
         copy = "identity" if ty == "i64" else "copy" + ty
         if ty != "i64":
             workers += f"define {ty} @{copy}({ty} %x) {{\nret {ty} %x\n}}\n"
         op = "add" if ty == "i64" else "mul"
+        red = "add" if ty == "i64" else "fadd"
         body.append(f"""%g{ty} = spawn @{worker}(i64 %pid) on all
 %v{ty} = wait %g{ty}
-%r{ty} = reduce.add {ty} %v{ty}
-%a{ty} = reduce.add {ty} %v{ty} on all
+%r{ty} = reduce.{red} {ty} %v{ty}
+%a{ty}, %scalar{ty} = reduce.{red} {ty} %v{ty} on all
 %p{ty} = field.{op} {ty} %v{ty}, %a{ty}
 %e{ty} = iexchange {ty} %a{ty} to next
 %j{ty} = spawn @{copy}({ty} %a{ty}) on all
@@ -685,7 +723,7 @@ print {ty} %a{ty}
 wait %e{ty}
 wait %j{ty}""")
     for m in [1, 5, 6]:
-        source = "\n".join([f"system @s = ring {m}", workers, "define llo @boot() {", *body, "ret void", "}"])
+        source = "\n".join(["llo 1", f"system @s = ring {m}", workers, "define llo @boot() {", *body, "ret void", "}"])
         image = c.build(f"all-{m}", source)
         for n in [1, 4]:
             ranks = [0 if n == 1 else (3, 0, 2)[i % 3] for i in range(m)]
@@ -719,34 +757,49 @@ def uniform_registers(c):
                              ((bc, exe), 4, {"LLVOS_PLACEMENT": "3,1,1,3,0"})]:
         out, _, _ = c.launch(program, n, **opts)
         check([x for row in rows(out).values() for _, x in row] == ["f0x3fffffc000000000"], out)
-    bad(c, source.replace("phi f64", "phi f32"), "phi")
-    bad(c, source.replace("window.sum f64 %r on all", "window.sum f64 %r"), "borrower")
+    bad(c, source.replace("phi double", "phi float"), "phi")
+    bad(c, source.replace("%grad.field, %grad = reduce.fadd double %r on all", "%grad.field = reduce.fadd double %r"), "undefined value")
     bad(c, source.replace("i64 %nodes", "i64 %rank"), "rank-dependent")
-    bad(c, source.replace("fdiv f64", "fdiv fast f64"), "fast")
+    bad(c, source.replace("fdiv double", "fdiv fast double"), "fast")
 
     for ty, large, fmt, nan, quiet, sign in [
-        ("f32", 2**24, "f", "ffa01234", "7fc00000", "80000000"),
-        ("f64", 2**53, "d", "fff0000000001234", "7ff8000000000000", "8000000000000000"),
+        ("float", 2**24, "f", "ffa01234", "7fc00000", "80000000"),
+        ("double", 2**53, "d", "fff0000000001234", "7ff8000000000000", "8000000000000000"),
     ]:
         def bits(x):
             return "f0x" + struct.pack(">" + fmt, x).hex()
 
-        source = "system @s = ring 5\n" + cancellation(ty, large) + f"""define {ty} @copy({ty} %v) {{
+        suffix = "f32" if ty == "float" else "f64"
+        source = "llo 1\nsystem @s = ring 5\n" + cancellation(ty, large) + f"""
+define {ty} @copy({ty} %v) {{
   ret {ty} %v
 }}
 define {ty} @scale({ty} %x, {ty} %a) {{
   %y = fmul {ty} %x, %a
   ret {ty} %y
 }}
+define kernel @copy.each(write {ty} %dst, {ty} %value) {{
+  %result = call {ty} @copy({ty} %value)
+  store {ty} %result to %dst
+  ret void
+}}
+
+define kernel @scale.each(read {ty} %src, write {ty} %dst, {ty} %value) {{
+  %v0 = load {ty} %src, %index
+  %result = call {ty} @scale({ty} %v0, {ty} %value)
+  store {ty} %result to %dst
+  ret void
+}}
+
 define llo @boot() {{
   %job = spawn @terms{ty}(i64 %pid) on all
   %xs = wait %job
-  %sum = reduce.add {ty} %xs on all
-  release %sum
-  %one = sqrt {ty} %sum
+  %sum.field, %sum = reduce.fadd {ty} %xs on all
+  release %sum.field
+  %one = call {ty} @llvm.sqrt.{suffix}({ty} %sum)
   %half = fdiv {ty} %one, 2.0
   %buf = alloc {ty} 7 across all
-  %t = launch @copy({ty} %half) write %buf
+  %t = launch @copy.each(%buf, %half)
   wait %t
   %many = borrow.window add %buf from 1 count 4 on all
   %single = borrow.window add %buf from 3 count 3 on 4
@@ -758,7 +811,7 @@ define llo @boot() {{
   close %single
   close %many
   %dst = alloc {ty} 7 across all
-  %j = launch @scale({ty} %buf, {ty} %half) write %dst
+  %j = launch @scale.each(%buf, %dst, %half)
   wait %j
 """
         for i in range(7):
@@ -774,12 +827,12 @@ define llo @boot() {{
   wait %a
   %b = spawn @copy({ty} %x) on 0
   wait %b
-  %init = launch @copy({ty} -0.0) write %buf
+  %init = launch @init(%buf, -0.0)
   wait %init
   %empty = borrow.window add %buf on all
   close %empty
   %read = borrow.window read %buf on 0
-  %zero = window.sum {ty} %read
+  %zero = reduce.fadd {ty} %read
   close %read
   print {ty} %zero
   release %dst
@@ -788,6 +841,11 @@ define llo @boot() {{
 }}"""
         expected = [bits(x) for x in (0.25, 0.75, 0.75, 1.125, 1.125, 0.625, 0.25)]
         expected += ["f0x" + x for x in (quiet, nan, sign)]
+        source = source.replace("define llo", f"""define kernel @init(write {ty} %dst, {ty} %v) {{
+  store {ty} %v to %dst
+  ret void
+}}
+define llo""")
         image = c.build("add-" + ty, source)
         for n, opts in [(1, {}), (2, {}), (4, {"LLVOS_PLACEMENT": "1,3,0,3,0"})]:
             out, _, capture = c.launch(image, n, **opts)
@@ -821,7 +879,8 @@ define llo @boot() {{
         # leaves 1. In the next cell, applying handles in close order
         # instead of borrow order loses the unit contribution.
         huge = large * 2
-        ordered = f"""system @s = ring 5
+        ordered = f"""llo 1
+system @s = ring 5
 define llo @boot() {{
   %buf = alloc {ty} 2 across all
   %tree = borrow.window add %buf from 0 count 1 on 3
@@ -856,7 +915,7 @@ define llo @boot() {{
             check([v for row in rows(out).values() for _, v in row] == [bits(0), bits(1)], out)
         bad(c, source.replace("window.add " + ty + " %xs", "window.add i64 %xs"), "type mismatch")
         bad(c, source.replace("%half = fdiv", "%half = fadd").replace(
-            f"%one = sqrt {ty} %sum", f"%one = uitofp i64 %rank to {ty}"), "rank-dependent")
+            f"%one = call {ty} @llvm.sqrt.{suffix}({ty} %sum)", f"%one = uitofp i64 %rank to {ty}"), "rank-dependent")
     print("Floating registers, ordered window additions and gradient descent passed", flush=True)
 
 

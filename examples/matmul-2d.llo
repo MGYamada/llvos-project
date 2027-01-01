@@ -1,0 +1,56 @@
+llo 1
+; Row-major A[2,3] times B[3,2]. The output lanes are distributed by
+; the first mutable argument. All indexing is relative to the given slice.
+system @tiles = ring 5
+
+define double @oneBased(i64 %i) {
+  %j = add i64 %i, 1
+  %x = uitofp i64 %j to double
+  ret double %x
+}
+
+define kernel @gemm(read double %a shape [2, 3], read double %b shape [3, 2], write double %c shape [2, 2]) {
+entry:
+  br label %dot
+dot:
+  %j = phi i64 [ 0, %entry ], [ %next, %dot ]
+  %sum = phi double [ 0.0, %entry ], [ %acc, %dot ]
+  %x = load double %a, [%c.row, %j]
+  %y = load double %b, [%j, %c.col]
+  %prod = fmul double %x, %y
+  %acc = fadd double %sum, %prod
+  %next = add i64 %j, 1
+  %more = icmp ult i64 %next, 3
+  br i1 %more, label %dot, label %done
+done:
+  store double %acc to %c
+  ret void
+}
+
+define kernel @oneBased.each(write double %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call double @oneBased(i64 %absolute)
+  store double %result to %dst
+  ret void
+}
+
+define llo @boot() {
+  %A = alloc double 6 across all
+  %B = alloc double 6 across all
+  %C = alloc double 4 across all
+  %x = launch @oneBased.each(%A)
+  %y = launch @oneBased.each(%B)
+  wait %x
+  wait %y
+  %t = launch @gemm(%A, %B, %C)
+  wait %t
+  ; C = [[22, 28], [49, 64]]. Print the checksum 163.
+  %w = borrow.window read %C on 0
+  %s = reduce.fadd double %w
+  close %w
+  print double %s
+  release %C
+  release %B
+  release %A
+  ret void
+}

@@ -1,3 +1,4 @@
+#include "LLVOSABI.h"
 #include "Memory.hpp"
 #include <algorithm>
 #include <cinttypes>
@@ -8,8 +9,9 @@
 namespace llvos {
 
 namespace {
-constexpr Word local = 0, shared = 1, rma = 2, messages = 3;
-constexpr Word read = 0, write = 1, add = 2;
+constexpr Word local = LLVOS_ROUTE_LOCALVIEW, shared = LLVOS_ROUTE_SHARED,
+               rma = LLVOS_ROUTE_RMA, messages = LLVOS_ROUTE_MESSAGES;
+constexpr Word read = LLVOS_ACCESS_READ, write = LLVOS_ACCESS_WRITE, add = LLVOS_ACCESS_ADD;
 constexpr Word chunk = 65536;
 constexpr int transferTag = 1, contributionTag = 2, haloTag = 3;
 constexpr const char *routes[] = {"local", "shared", "rma", "messages"};
@@ -73,7 +75,9 @@ void Memory::allocate(Word id, bool useShared, Word count) {
 
 void Memory::launch(Word id, const Word *d, RangeWorker range, Word cost) {
     auto &a = arenas.at(d[2]);
+    require(d[3] <= 2, "invalid launch argument mode");
     const bool indexed = d[3] != 0;
+    const Word scalar = d[3] == 2 ? d[4] : d[3];
     const Word value = d[4], expected = d[5];
     struct Span { Word offset, count, index; };
     std::vector<Span> spans;
@@ -86,10 +90,10 @@ void Memory::launch(Word id, const Word *d, RangeWorker range, Word cost) {
         spans.push_back({row[0], row[1], row[2]});
     }
     auto task = schedule(rt, localCount, d[6], cost, std::packaged_task<Word()>(
-        [base = a.base, range, indexed, value, spans = std::move(spans)] {
+        [base = a.base, range, indexed, value, scalar, spans = std::move(spans)] {
             Word completed = 0;
             for (const auto &s : spans) {
-                range(base + s.offset, nullptr, s.count, indexed ? s.index : value, indexed, nullptr, 0);
+                range(base + s.offset, nullptr, s.count, indexed ? s.index : value, scalar, nullptr, 0);
                 completed += s.count;
             }
             return completed;
@@ -349,29 +353,36 @@ namespace {
 // The fragments arrive in logical order. Bit k of count identifies a
 // completed subtree of 2^k elements. Fold the remaining roots from the
 // smallest upward, without inserting a zero into an odd or singleton row.
-struct WindowSum {
+struct WindowReduction {
+    Word type;
+    bool maximum;
+    explicit WindowReduction(Word code)
+        : type(code % maximumBase), maximum(code >= maximumBase) {}
+    Word combine(Word x, Word y) const {
+        return maximum ? maximumWord(x, y, type) : fieldOp(x, y, type, LLVOS_FIELD_ADD);
+    }
     Word sum = 0, count = 0;
     Word roots[64];
-    void consume(const Word *p, size_t n, Word type) {
-        if (!type) {
+    void consume(const Word *p, size_t n) {
+        if (!type && !maximum) {
             sum = std::accumulate(p, p + n, sum);
             return;
         }
         for (size_t i = 0; i < n; ++i) {
             Word x = p[i], k = 0;
             for (Word m = count; m & 1; m >>= 1, ++k)
-                x = fieldOp(roots[k], x, type, 0);
+                x = combine(roots[k], x);
             roots[k] = x;
             ++count;
         }
     }
-    Word finish(Word type) const {
+    Word finish() const {
         if (!count) return sum;
         Word result = 0, k = 0;
         bool first = true;
         for (Word m = count; m; m >>= 1, ++k) {
             if (!(m & 1)) continue;
-            result = first ? roots[k] : fieldOp(roots[k], result, type, 0);
+            result = first ? roots[k] : combine(roots[k], result);
             first = false;
         }
         return result;
@@ -381,13 +392,13 @@ struct WindowSum {
 
 Word Memory::transfer(Window &w, Word value, Word type) {
     const bool isUser = world.rank == w.borrower;
-    WindowSum sum;
+    WindowReduction sum(type);
     std::vector<Word> buffer;
     for (const auto &f : w.parts) {
         if (f.route == local || f.route == shared) {
             if (isUser) {
                 Word *p = mapped(w, f);
-                if (w.right == read) sum.consume(p, f.length, type);
+                if (w.right == read) sum.consume(p, f.length);
                 else std::fill_n(p, f.length, value);
                 if (trace) {
                     trace.event(w.right == read ? "load" : "store", step, w.id, f.rank,
@@ -434,11 +445,11 @@ Word Memory::transfer(Window &w, Word value, Word type) {
                 }
             }
             if (isUser && w.right == read)
-                sum.consume(buffer.data(), buffer.size(), type);
+                sum.consume(buffer.data(), buffer.size());
         }
     }
     if (w.mapped) sync(*w.arena, w.id);
-    return sum.finish(type);
+    return sum.finish();
 }
 
 // Each participating rank contributes one partial sum per fragment. Only the
@@ -502,15 +513,15 @@ void Memory::accumulate(Window &w) {
         }
         if (world.rank == f.rank) {
             if (w.ordered) {
-                WindowSum tree;
-                tree.consume(ordered.data(), ordered.size(), w.ordered->type);
-                sum = tree.finish(w.ordered->type);
+                WindowReduction tree(w.ordered->type);
+                tree.consume(ordered.data(), ordered.size());
+                sum = tree.finish();
             }
             for (Word j = 0; j < f.length; ++j) {
                 Word &cell = w.arena->base[f.offset + j];
                 const Word before = cell;
                 if (!w.ordered) cell += sum;
-                else if (!ordered.empty()) cell = fieldOp(before, sum, w.ordered->type, 0);
+                else if (!ordered.empty()) cell = fieldOp(before, sum, w.ordered->type, LLVOS_FIELD_ADD);
                 if (trace) trace.event("apply", step, w.id, w.region, &cell - w.arena->base,
                                        before, sum, cell);
             }
@@ -624,40 +635,40 @@ void Memory::execute(Word index, const Word *d, Word n, EdgeWorker worker, Range
     require(d && n >= 2, "empty memory command");
     const Word id = d[1];
     switch (d[0]) {
-    case 14:
-        require(n >= 11 && (n - 8) % 3 == 0 && d[7] == (n - 8) / 3,
+    case LLVOS_MEM_ARGUMENT:
+        require(n >= 12 && (n - 9) % 3 == 0 && d[7] == (n - 9) / 3,
                 "invalid slice argument descriptor");
         lend(id, d);
         break;
-    case 15:
-        require(n == 4 && d[2] && range && d[2] <= slices.size(), "invalid slice dispatch");
-        dispatch(id, d[2], d[3], range);
+    case LLVOS_MEM_DISPATCH:
+        require(n >= 4 && d[2] <= n - 4 && n - 4 - d[2] == d[3] && d[2] && range && d[2] <= slices.size(), "invalid slice dispatch");
+        dispatch(id, d[2], d[3], d + 4, range);
         break;
-    case 16:
+    case LLVOS_MEM_RECLAIM:
         require(n == 3 && d[2] <= 1, "invalid slice wait");
         reclaim(id, d[2] != 0);
         break;
-    case 0:
+    case LLVOS_MEM_ALLOC:
         require(n == 4, "invalid allocation");
         allocate(id, d[2] != 0, d[3]);
         break;
-    case 1:
+    case LLVOS_MEM_LAUNCH:
         require(n >= 9 && (n - 9) % 3 == 0 && d[6] == (n - 9) / 3 && range, "invalid task");
         launch(id, d, range, d[n - 2]);
         break;
-    case 2:
+    case LLVOS_MEM_WAIT:
         require(n == 2, "invalid task wait");
         await(id);
         break;
-    case 3:
+    case LLVOS_MEM_BORROW:
         require(n >= 8 && d[6] <= n - 8 && d[7] <= (n - 8 - d[6]) / 4, "invalid window");
         borrow(id, d, n);
         break;
-    case 4: {
+    case LLVOS_MEM_READ: {
         auto &w = windows.at(id);
-        require((n == 3 || (n == 4 && (d[3] == f32 || d[3] == f64))) && w.right == read,
+        require((n == 3 || (n == 4 && d[3] >= f32 && d[3] <= maximumBase + f64)) && w.right == read,
                 "invalid window read");
-        trace.event("read", step, id, d[2]);
+        trace.event(n == 4 && d[3] >= maximumBase ? "read-max" : "read", step, id, d[2]);
         Word sum = transfer(w, 0, n == 4 ? d[3] : 0);
         auto field = std::make_shared<Field>();
         if (world.rank == w.borrower) {
@@ -667,12 +678,12 @@ void Memory::execute(Word index, const Word *d, Word n, EdgeWorker worker, Range
         rt.publish(step, d[2], std::move(field));
         break;
     }
-    case 5:
+    case LLVOS_MEM_PUT:
         require(n == 3 && windows.at(id).right == write, "invalid window write");
         trace.event("write", step, id, d[2]);
         transfer(windows.at(id), d[2]);
         break;
-    case 6: {
+    case LLVOS_MEM_ADD: {
         auto &w = windows.at(id);
         require(n >= 4 && n == 4 + 2 * d[3] && w.right == add && !w.returned,
                 "invalid window addition");
@@ -694,21 +705,21 @@ void Memory::execute(Word index, const Word *d, Word n, EdgeWorker worker, Range
         }
         break;
     }
-    case 7:
+    case LLVOS_MEM_CLOSE:
         require(n == 3, "invalid close");
         trace.event("close", step, id, d[2]);
         close(id, d[2] != 0);
         life.event("closed-window", step, id, d[2]);
         break;
-    case 8:
+    case LLVOS_MEM_FREE:
         require(n == 2, "invalid release");
         release(id);
         break;
-    case 9:
-    case 10: {
+    case LLVOS_MEM_SHARDSUM:
+    case LLVOS_MEM_SHARDFILL: {
         require(n >= 5 && d[3] <= n - 5 && (n - 5 - d[3]) % 3 == 0 &&
                 d[4] == (n - 5 - d[3]) / 3, "invalid shard command");
-        const bool filling = d[0] == 10;
+        const bool filling = d[0] == LLVOS_MEM_SHARDFILL;
         const Word field = d[2];
         auto &arena = arenas.at(id);
         auto values = filling ? rt.fields.at(field) : std::make_shared<Field>();
@@ -738,12 +749,12 @@ void Memory::execute(Word index, const Word *d, Word n, EdgeWorker worker, Range
         }
         break;
     }
-    case 11:
+    case LLVOS_MEM_STARTREAD:
         require(n == 3 && stencilReads.emplace(id, &arenas.at(d[2])).second,
                 "invalid stencil read loan");
         life.event("stencil-read", step, id, d[2]);
         break;
-    case 12: {
+    case LLVOS_MEM_STENCIL: {
         require(n >= 11 && (n - 11) % 7 == 0 && d[5] == (n - 11) / 7 &&
                 d[n-1] <= f64 && range, "invalid stencil");
         const Word reads = d[n-5], halo = d[n-4];
@@ -752,7 +763,7 @@ void Memory::execute(Word index, const Word *d, Word n, EdgeWorker worker, Range
         stencil(id, d, worker, range, d[n-2], reads, halo != 0, d[n-3]);
         break;
     }
-    case 13:
+    case LLVOS_MEM_FINISHREAD:
         // Return each read after the next slot (task or read) has retired.
         require(n == 3 && !tasks.count(id + 1) && !stencilReads.count(id + 1) &&
                 stencilReads.at(id) == &arenas.at(d[2]), "invalid stencil read return");

@@ -1,5 +1,10 @@
 # Source checker diagnostics
 
+A distributed program must begin with `llo 1` after comments and blank
+lines. A missing or duplicate declaration or an unsupported generation
+is a source syntax error. Standalone LLVM input needs no declaration.
+The JSON schema version is independent of the [LLO ABI](llo-1.ja.md).
+
 Run `llvos --check FILE.llo --json` to check one source file without MPI.
 Use `llvos --check - --json` to check a buffer on stdin. The
 [installed C/C++ and editor clients](sdk.md) use the same schema.
@@ -13,7 +18,7 @@ For example, run `llvos --check tests/invalid/partial-cotangent.llo --json`.
   "diagnostics": [
     {
       "code": "uncommitted-epoch",
-      "line": 10,
+      "line": 11,
       "names": ["%second"],
       "first": "close %second",
       "suggestion": "Use 'close %second' first",
@@ -24,7 +29,7 @@ For example, run `llvos --check tests/invalid/partial-cotangent.llo --json`.
 ```
 
 In [this program](../tests/invalid/partial-cotangent.llo), `%first` has
-already closed. The read on line 10 needs the epoch to commit. Move
+already closed. The read on line 11 needs the epoch to commit. Move
 `close %second` before the read, keeping it after the last use of `%second`.
 
 ## Version 1

@@ -1,21 +1,35 @@
+llo 1
 ; Independent extents and typed, read-only controls. Try
 ; --llvos-arg=N=5 --llvos-arg=M=3 --llvos-arg=seed=7 --llvos-arg=enabled=true
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
+define kernel @identity.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @identity(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot(i64 %N, i64 %M, i32 %seed, i1 %enabled) {
 entry:
   %wide = zext i32 %seed to i64
   %value = select i1 %enabled, i64 %wide, i64 0
   %a = alloc i64 %N across all
   %b = alloc i64 %M across all
-  %p = launch @fill(i64 %value) write %a
-  %q = launch @identity(i64 %index) write %b
+  %p = launch @fill.each(%a, %value)
+  %q = launch @identity.each(%b)
   wait %p
   wait %q
   %x = borrow.window read %a on 0 via messages
-  %total = window.sum i64 %x
+  %total = reduce.add i64 %x
   close %x
   print i64 %total
   %y = borrow.window read %b on 0 via messages
-  %indices = window.sum i64 %y
+  %indices = reduce.add i64 %y
   close %y
   print i64 %indices
   release %a

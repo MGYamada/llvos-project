@@ -12,6 +12,10 @@ namespace LLVOS.SliceKernel
     end of their own block, after the simultaneous phi definitions. -/
 def check (k : SliceKernel) : Except String Unit := do
   unless !k.outputs.isEmpty do throw "slice kernel requires a write or add output"
+  for p in k.params do
+    if let some (rows, cols) := p.shape? then
+      unless rows > 0 && cols > 0 && rows ≤ (2^60-1) / cols do
+        throw "kernel shape must have positive dimensions and fewer than 2^60 elements"
   let idx ← SSA.index k.graph
   let defs ← SSA.inferInputs k.graph k.inputs
   unless SSA.phisOK k.graph idx defs do throw "invalid kernel phi types, dominance or predecessors"
@@ -26,11 +30,20 @@ def check (k : SliceKernel) : Except String Unit := do
       unless dst == id do throw "wrong slice kernel effect destination"
       let use := SSA.use defs idx i j (.int 64)
       match action with
-      | .load arg offset =>
+      | .offset arg _ =>
+        let some p := k.params[arg]? | throw "invalid offset argument"
+        unless p.mode == .read && k.relative arg do
+          throw "load.offset requires a read slice with only lane-relative accesses"
+        unless e.ty == .ofScalar p.ty do throw "kernel load type mismatch"
+      | .load arg offset | .load2D arg offset _ =>
         let some p := k.params[arg]? | throw "invalid kernel input slot"
-        unless p.mode == .read do throw "kernel load requires a read argument"
+        unless p.mode == .read || (p.mode == .inout && action == .load arg (.reg 0)) do
+          throw "load requires read access or inout at %index"
         unless e.ty == .ofScalar p.ty do throw "kernel load type mismatch"
         use offset
+        if let .load2D _ _ col := action then
+          unless p.shape?.isSome do throw "two-dimensional load requires a shape on the read argument"
+          use col
       | .udiv x y | .urem x y =>
         unless e.ty == .int 64 do throw "kernel division requires i64"
         use x

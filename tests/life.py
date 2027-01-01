@@ -19,11 +19,15 @@ def workers(c):
         ("eq", 2**63, lambda x: int(x == 2**63)),
         ("ult", 2**63, lambda x: int(x < 2**63)),
     ]
-    code = ["system @test = ring 1"]
+    code = ["llo 1", "system @test = ring 1"]
     boot = ["define llo @boot() {"]
     expected = []
     for op, rhs, evaluate in operations:
-        code.append(f"define i64 @{op}{rhs}(i64 %x) {{\n  %y = {op} i64 %x, {rhs}\n  ret i64 %y\n}}")
+        expr = f"{op} i64 %x, {rhs}"
+        if op in ("eq", "ult"):
+            expr = f"icmp {expr}\n  %result = zext i1 %y to i64"
+        result = "%y" if op == "lshr" else "%result"
+        code.append(f"define i64 @{op}{rhs}(i64 %x) {{\n  %y = {expr}\n  ret i64 {result}\n}}")
         for x in inputs:
             site = len(expected)
             boot.append(f"  %g{site} = spawn @{op}{rhs}(i64 {x}) on all\n  wait %g{site}")
@@ -37,18 +41,23 @@ def workers(c):
         path.write_text(image[0].read_text().replace("lshr i64 %x, 0", f"lshr i64 %x, {count}"))
         out, err = run([c.compiler, "--check", path, "--json"], success=False, expected_exit=1)
         d, = json.loads(out)["diagnostics"]
-        check(not err and (d["code"], d["line"]) == ("invalid-argument", 3), (count, d))
+        check(not err and (d["code"], d["line"]) == ("invalid-argument", 4), (count, d))
 
 
 def life(steps):
     # A horizontal three-cell sum followed by vertical shifts reaches
     # the four diagonals as well. Pack the old cell into the low bit.
-    source = ["""system @life = grid 5 5 periodic both
+    source = ["""llo 1
+system @life = grid 5 5 periodic both
 define i64 @glider(i64 %pid) {
-  %a = eq i64 %pid, 1
-  %b = eq i64 %pid, 7
-  %below = ult i64 %pid, 10
-  %under = ult i64 %pid, 13
+  %a.bit = icmp eq i64 %pid, 1
+  %a = zext i1 %a.bit to i64
+  %b.bit = icmp eq i64 %pid, 7
+  %b = zext i1 %b.bit to i64
+  %below.bit = icmp ult i64 %pid, 10
+  %below = zext i1 %below.bit to i64
+  %under.bit = icmp ult i64 %pid, 13
+  %under = zext i1 %under.bit to i64
   %row = xor i64 %below, %under
   %tip = or i64 %a, %b
   %live = or i64 %tip, %row
@@ -56,8 +65,10 @@ define i64 @glider(i64 %pid) {
 }
 define i64 @evolve(i64 %key) {
   %neighbors = lshr i64 %key, 1
-  %three = eq i64 %neighbors, 3
-  %aliveWithTwo = eq i64 %key, 5
+  %three.bit = icmp eq i64 %neighbors, 3
+  %three = zext i1 %three.bit to i64
+  %aliveWithTwo.bit = icmp eq i64 %key, 5
+  %aliveWithTwo = zext i1 %aliveWithTwo.bit to i64
   %next = or i64 %three, %aliveWithTwo
   ret i64 %next
 }

@@ -238,7 +238,8 @@ theorem execute_preserves {instr : Instruction}
     simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
     obtain ⟨_, defn, rfl, rfl⟩ := ok
     exact (Frame.field defn).preserves trivial (fun _ => rfl) (fun _ _ e => e)
-  | fpField dst field _ ty _ | fpReduce dst field ty | broadcast dst field ty | sum dst field _ ty =>
+  | fpField dst field _ ty _ | fpReduce dst field ty | reduceMax dst field ty
+  | windowMax dst field _ ty | broadcast dst field ty | sum dst field _ ty =>
     simp only [execute, bind_ok, pure_ok, Prod.mk.injEq] at ok
     obtain ⟨_, defn, rfl, rfl⟩ := ok
     exact ((Frame.withType c ty).trans (Frame.field defn)).preserves trivial

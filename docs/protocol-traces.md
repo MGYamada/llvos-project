@@ -7,26 +7,17 @@ rank that owns PID zero?
 
 ## Capture and check
 
-Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and rebuild the program with adapter ABI 12. Use a fresh private directory
-visible to all ranks. Files contain the checked image and application values.
-For offline integer replay, the checker accepts complete version 9, 8, 7, 6 and 5 images
-and programs expressible in version 4 or, for Flat and ring layouts,
-version 3. Every rank and trace kind in one run must agree on the image
-revision, run ID and placement. Any floating worker signature or operation
-requires at least version 6, including an identity worker with an empty body.
-Floating regions and `reduce.add … on all` require at least version 7.
-[Control events](control.md#inspection-and-replay) and imported SSA workers
-require at least version 8. Replication records a `broadcast` on every
-rank and one `published` value per local PID. For a reduction the root
-is PID zero. For `window.sum … on all` the root is the borrowing PID,
-and the result is recorded in the Window stream. Combined replay checks
-the concrete read and every published copy. Dynamic read offsets,
-replicated window sums, extended bulk arguments, square roots and
-imported floating graphs require at least version 9. An ABI 10 binding
-records the single `i64` declaration and value. ABI 11 records all typed
-parameters in declaration order. Pass the same
-[boot arguments](toolchain.md#binding-a-boot-parameter) to replay.
+Use a [native build](../README.md#build-the-native-compiler-and-runtime)
+and a fresh private directory visible to all ranks. Rebuild and relink
+applications from v0.1.x. Repeat the same [boot arguments](toolchain.md#binding-a-boot-parameter)
+for replay. Their order on the command line can change.
+
+Generation 1 and Trace 1 must match. Runtime and Image are recorded as
+provenance. Replay checks the logical program, all argument values, rank
+placement, launch ID, topology and expected events. Use the current source
+or newly assembled bitcode. Earlier trace headers are rejected even for
+a one-rank job. See [the compatibility rules](llo-1.ja.md).
+
 
 ```sh
 llvos examples/protocol.llo -o build/protocol
@@ -98,7 +89,7 @@ pointwise sum, shard sum or reduction field, the actual snapshots must match the
 `Run.samePlan` identifies the two FinSystem placements.
 `Run.exchange_add` connects the snapshots to the selected neighbors and
 `Run.reduce_add` connects the single writer on PID zero to the logical
-sum. Literal operands, builtins and `window.sum` values stay within
+sum. Literal operands, builtins and read-window reduction values stay within
 Window replay. The two standalone commands each read only their own
 file suffix.
 
@@ -113,7 +104,7 @@ The [launcher](../native/Launch.cpp) checks image and capture-mode
 agreement before any conditional communicator split. The
 [writer](../native/RankTrace.cpp) creates `rank-R.llvproto` exclusively
 with requested mode `0600`. The first line is
-`LLVOS_PROTOCOL_TRACE 1 N R RUN_ID`. The next two lines hold the shared
+`LLVOS_PROTOCOL_TRACE G1 T1 R1 I1 N R RUN_ID`. The next two lines hold the shared
 domain array and the checked image. Only successful execution followed by
 successful `MPI_Finalize` produces an `end` marker. Missing, extra,
 incomplete and inconsistent rank families are rejected. These files have
@@ -169,19 +160,23 @@ grep '^fp-add ' "$trace/rank-0.llvproto"
 ```
 
 Floating exchanges append a type code to `exchange`, `irecv`, `isend`
-and `received`. The code is 1 for `f32` (one `MPI_UINT32_T`) or 2 for
-`f64` (one `MPI_UINT64_T`). Integer records keep their original form.
+and `received`. The code is 1 for `float` (one `MPI_UINT32_T`) or 2 for
+`double` (one `MPI_UINT64_T`). Integer records keep their original form.
 All values in trace records are unsigned decimal encodings of the raw
 bits. A copy preserves NaN payloads. An arithmetic result uses a canonical
 NaN. A 32-bit value must have zero high bits.
 
-Every event below has the step and destination site of its `fpReduce`
-instruction. The packet header is stride, left PID, right PID, peer,
+Every event below has the step and destination site of its reduction.
+`reduce.max` uses this tree for all three types. It records `max-begin`
+on every rank before the leaves and `max-pair` at each combination.
+Replay checks the operation as well as the operand and result words. The packet header is stride, left PID, right PID, peer,
 tag (4), count (1), type and local request slot. Slots start at zero
 in each stage. Receive slots precede send slots.
 
 | Event | Remaining fields | Observation |
 | --- | --- | --- |
+| `max-begin` | input, type | Maximum over unsigned integers (0), binary32 (1) or binary64 (2) |
+| `max-pair` | stride, left PID, right PID, left bits, right bits, result bits | Maximum at the left owner |
 | `fp-term` | input, PID, bits | One local leaf in increasing PID order |
 | `fp-stage` | input, type, stride, receives, sends, local pairs | One row, including empty rows |
 | `fp-irecv` | packet header | Post a receive at the left owner |

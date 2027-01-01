@@ -15,7 +15,7 @@ inline bool bitcodeMagic(std::string_view bytes) {
 // token scanner or the LLVM reader, including in disassembled modules.
 inline bool mightBeSource(std::string_view bytes) {
     for (auto pos = bytes.find("llo"); pos != bytes.npos; pos = bytes.find("llo", pos + 3)) {
-        if (!pos || bytes[pos - 1] == ' ' || bytes[pos - 1] == '\t' || bytes[pos - 1] == '\r')
+        if (!pos || bytes[pos - 1] == ' ' || bytes[pos - 1] == '\t' || bytes[pos - 1] == '\r' || bytes[pos - 1] == '\n')
             return true;
     }
     return bytes.find("system") != bytes.npos || bytes.find("protocol") != bytes.npos;

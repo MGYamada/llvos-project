@@ -17,7 +17,7 @@ variable {g : Graph} {boot : Bool} {idx : Index} {input output : ScalarType}
 theorem validated (ok : validate g boot input output = .ok idx) :
     connected g = true ∧ idx.preds = predecessors g ∧
     ∃ defs, infer g (if boot then 3 else 1) input = .ok defs ∧ phisOK g idx defs := by
-  unfold validate at ok
+  unfold validate validateInputs at ok
   obtain ⟨index', hi, rest⟩ := bound ok
   obtain ⟨defs, hd, rest⟩ := bound rest
   dsimp only at rest

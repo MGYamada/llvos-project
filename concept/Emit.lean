@@ -11,6 +11,7 @@ structure LLVM.Module where
 
 def parse (source : String) : Except String (List Op) := do
   let lines := (source.splitOn "\n").map (·.trimAscii.toString) |>.filter (· != "")
+  let "llo 1" :: lines := lines | throw "expected llo 1"
   unless lines.head? == some "define llo @boot() {" &&
       lines.reverse.take 2 == ["}", "ret void"] do
     throw "expected define llo @boot() { ... ret void }"

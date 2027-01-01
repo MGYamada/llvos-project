@@ -1,3 +1,4 @@
+llo 1
 define llo @boot() {
   %workers = spawn @square(i64 %rank) on all
   %leader = spawn @square(i64 %size) on 0

@@ -1,5 +1,7 @@
 module
 
+public import LLVOS.ABI
+
 public import Lean.Data.Json.FromToJson.Basic
 
 @[expose] public section
@@ -29,9 +31,9 @@ def ScalarType.isFloat (t : ScalarType) : Bool := t != .i64
 
 /-- Runtime tag, independent of the size of the wire representation. -/
 def ScalarType.code : ScalarType → Nat
-  | .i64 => 0
-  | .f32 => 1
-  | .f64 => 2
+  | .i64 => ABI.scalar.i64
+  | .f32 => ABI.scalar.f32
+  | .f64 => ABI.scalar.f64
 
 def ScalarType.bytes (t : ScalarType) : Nat := if t == .f32 then 4 else 8
 
@@ -96,12 +98,23 @@ inductive FieldOp where
   deriving Repr, DecidableEq, Lean.FromJson, Lean.ToJson
 
 def FieldOp.code : FieldOp → Nat
-  | .add => 0
-  | .mul => 1
+  | .add => ABI.field.add
+  | .mul => ABI.field.mul
 
 def FieldOp.eval (op : FieldOp) (ty : ScalarType) (x y : UInt64) : UInt64 :=
   match op with
   | .add => FPOp.add.eval ty x y
   | .mul => FPOp.mul.eval ty x y
+
+/-- IEEE maximum, propagating NaNs. Return the original operand on ordinary
+    ties and prefer positive zero. Single leaves never enter this function. -/
+def maxWord (ty : ScalarType) (x y : UInt64) : UInt64 :=
+  if ty == .i64 then max x y else
+  let decode := fun v : UInt64 => if ty == .f32 then (Float32.ofBits v.toUInt32).toFloat else Float.ofBits v
+  let a := decode x
+  let b := decode y
+  if a.isNaN || b.isNaN then (if ty == .f32 then 0x7fc00000 else 0x7ff8000000000000)
+  else if a == b then min x y
+  else if a < b then y else x
 
 end LLVOS

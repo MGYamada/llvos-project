@@ -115,7 +115,7 @@ private theorem Sound.close (h : Sound env m) {commit kernel}
     (∃ x, env.slots[id]? = some (.inputRead x)) ∧ env.slots[id+1]? = some .consumed
   | .memory (.borrow _ w) | .memory (.lend _ w) => Admits env ⟨w.view, w.right⟩
   | .memory (.dispatch i k _) => kernelReady env i k = true
-  | .memory (.sum i _) => ∃ w, env.slots[i]? = some (.window w) ∧ w.right = .read
+  | .memory (.sum i _) | .memory (.maximum i _) => ∃ w, env.slots[i]? = some (.window w) ∧ w.right = .read
   | .memory (.put i _) => ∃ w, env.slots[i]? = some (.window w) ∧ w.right = .write
   | .memory (.add i users _) =>
     ∃ w g, env.slots[i]? = some (.window w) ∧ w.right = .accumulate g ∧ w.user = users
@@ -196,7 +196,7 @@ theorem Sound.memory (h : Sound env m) {a : MemoryOp}
     obtain ⟨_, held, ok⟩ := bind_ok.mp ok
     cases ok
     exact ⟨h, reserve_ok held, rfl⟩
-  | sum id dest =>
+  | sum id dest | maximum id dest =>
     obtain ⟨w, win, ok⟩ := bind_ok.mp ok
     split at ok <;> try contradiction
     next mode =>
@@ -314,7 +314,7 @@ theorem Sound.transition (h : Sound env m) {o : Op} (ok : Check.step p env o = .
     obtain ⟨_, _, ok⟩ := bind_ok.mp ok
     split at ok <;> try contradiction
     exact ⟨h.passive ok rfl rfl, trivial, sites_passive ok rfl⟩
-  | reduce | fpReduce | broadcast =>
+  | reduce | fpReduce | reduceMax | broadcast =>
     obtain ⟨_, _, ok⟩ := bind_ok.mp ok
     split at ok <;> try contradiction
     exact ⟨h.passive ok rfl rfl, trivial, sites_passive ok rfl⟩

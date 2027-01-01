@@ -1,12 +1,19 @@
+llo 1
 ; The partition changes while a disjoint task still holds its write loan.
 system @clients = ring 5
+
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
 
 define llo @boot() {
   %data = alloc i64 8 across all
   %left, %right = split %data at 3
-  %a = launch @fill(i64 2) write %left
+  %a = launch @fill.each(%left, 2)
   %mid, %tail = split %right at 2
-  %b = launch @fill(i64 5) write %tail
+  %b = launch @fill.each(%tail, 5)
   %write = borrow.window write %mid on 2
   window.put i64 9 to %write
   close %write
@@ -16,7 +23,7 @@ define llo @boot() {
   %head = merge %left, %mid
   %r1 = borrow.window read %head from 2 count 3 on 0
   %r2 = borrow.window read %head from 2 count 3 on 0
-  %part = window.sum i64 %r1
+  %part = reduce.add i64 %r1
   close %r1
   close %r2
   print i64 %part
@@ -38,7 +45,7 @@ define llo @boot() {
 
   ; [2, 9, 9, 27, 20, 5, 5, 5] sums to 82. The first sum was 20.
   %read = borrow.window read %whole on 4
-  %total = window.sum i64 %read
+  %total = reduce.add i64 %read
   close %read
   print i64 %total
   release %whole

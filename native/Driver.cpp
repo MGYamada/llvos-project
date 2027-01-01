@@ -53,7 +53,7 @@ bool information(const Args &args, const std::string &command, const std::string
                   "  --llvos-broadcast  Only rank zero reads FILE or stdin (-).\n"
                   "  --llvos-per-rank   Each rank opens its copy of FILE after MPI starts.\n"
                   "  --llvos-arg=N=512  Bind @boot(i64 %N). Repeat for each typed parameter on every rank.\n"
-                  "  --llvos-backend=cpu  v0.1.x supports offline GPU code generation only.\n"
+                  "  --llvos-backend=cpu  This build supports offline GPU code generation only.\n"
                   "Automatic mode requires the same readable input on every rank.\n"
                   "LLVOS_MPI_START_TIMEOUT_SECONDS limits automatic MPI startup (default 5).");
     if (tool != "llvos-link")

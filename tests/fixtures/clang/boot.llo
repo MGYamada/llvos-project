@@ -1,12 +1,20 @@
+llo 1
 system @s = ring 5
+define kernel @twice.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @twice(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
   %g = spawn @twice(i64 %pid) on all
   wait %g
   %buf = alloc i64 5 across all
-  %task = launch @twice(i64 %index) write %buf
+  %task = launch @twice.each(%buf)
   wait %task
   %view = borrow.window read %buf on 0 via messages
-  %sum = window.sum i64 %view
+  %sum = reduce.add i64 %view
   print i64 %sum
   close %view
   release %buf

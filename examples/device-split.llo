@@ -1,19 +1,33 @@
+llo 1
 ; Run with N=513. Only the right ticket is joined before the first Window.
 ; The second Window crosses the midpoint for N=513 on two ranks.
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
+define kernel @identity.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @identity(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot(i64 %N) {
   %data = alloc i64 %N across all
   %left, %right = split %data at 255
-  %a = launch @fill(i64 7) write %left
-  %b = launch @identity(i64 %index) write %right
+  %a = launch @fill.each(%left, 7)
+  %b = launch @identity.each(%right)
   wait %b
   %ready = borrow.window read %right from 0 count 3 on 0 via messages
-  %first = window.sum i64 %ready
+  %first = reduce.add i64 %ready
   close %ready
   print i64 %first
   wait %a
   %whole = merge %left, %right
   %crossing = borrow.window read %whole from 254 count 6 on 0 via messages
-  %last = window.sum i64 %crossing
+  %last = reduce.add i64 %crossing
   close %crossing
   print i64 %last
   release %whole

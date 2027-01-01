@@ -44,6 +44,7 @@ class Memory {
         bool mapped = false;
     };
     struct SliceArgument {
+        Word base;
         Word id, right, group, type, length;
         Arena *arena;
         std::vector<Fragment> parts;
@@ -75,7 +76,7 @@ class Memory {
                  Word cost, Word reads, bool halo, Word uniform);
     void await(Word id);
     void lend(Word id, const Word *data);
-    void dispatch(Word first, Word arity, Word uniform, RangeWorker kernel);
+    void dispatch(Word first, Word arity, Word count, const Word *access, RangeWorker kernel);
     void reclaim(Word id, bool commit);
     void borrow(Word id, const Word *data, Word length);
     Word transfer(Window &window, Word value, Word type = 0);

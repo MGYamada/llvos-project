@@ -65,14 +65,15 @@ def source(name):
     if name == "shared-add":
         return source("cotangent").replace("alloc i64", "alloc.shared i64")
     if name == "chunked":
-        return """system @cells = ring 2
+        return """llo 1
+system @cells = ring 2
 define llo @boot() {
   %data = alloc i64 131082 across all
   %w = borrow.window write %data from 2 count 65537 on 1 via rma
   window.put i64 3 to %w
   close %w
   %r = borrow.window read %data from 2 count 65537 on 1 via messages
-  %sum = window.sum i64 %r
+  %sum = reduce.add i64 %r
   close %r
   release %data
   print i64 %sum
@@ -80,6 +81,14 @@ define llo @boot() {
 }
 """
     return (ROOT / "examples" / (name + ".llo")).read_text()
+
+
+def split_worker(text):
+    """Separate the ordinary LLVM prefix from the distributed entry."""
+    header, _, body = text.partition("\n")
+    ir, marker, kernels = body.partition("define kernel")
+    check(header == "llo 1" and ir and marker and "define llo @boot" in kernels, text)
+    return ir, header + "\n" + marker + kernels
 
 
 def boot_arguments(length, binding):
@@ -200,15 +209,10 @@ def check_decisions(name, capture, out):
             check(not any(s.startswith("published ") for s in events), "rank 1 should have no PID")
 
 
-def check_short_windows(name, counts, revision, disabled):
-    """The memory and split examples read three short remote fragments."""
+def check_short_windows(name, counts):
+    """Generation 1 uses messages for small remote fragments."""
     writes = int(name != "memory")
-    # Image 5 introduced the short-fragment policy. The same checker also
-    # replays older images with the original RMA-first policy.
-    if revision >= 5 or disabled == "rma":
-        expected = (3 + writes, 0, 0)
-    else:
-        expected = (0, 3, writes)
+    expected = (3 + writes, 0, 0)
     check((counts["messages"], counts["get"], counts["put"]) == expected, counts)
     check(counts["partials"] == 1 + writes and counts["updates"] == 4 * (1 + writes), counts)
 
@@ -339,11 +343,10 @@ class Campaign:
             if key.startswith("linked-"):
                 # Keep the original single-file source for independent
                 # reference execution and replay of the linked image.
-                ir, marker, boot = src.read_text().partition("define llo")
-                check(marker and ir, src)
+                ir, boot = split_worker(src.read_text())
                 entry = self.work / (key + "-entry.llo")
                 library = self.work / (key + "-worker.ll")
-                for path, data in ((entry, marker + boot), (library, ir)):
+                for path, data in ((entry, boot), (library, ir)):
                     copy = self.out / path.name
                     copy.write_text(data)
                     run(["container", "cp", copy, f"{self.leader}:{path}"])
@@ -576,13 +579,13 @@ class Campaign:
                 values = [(3, "f0x40a544ec3a9a7344"), (5, "f0x40b37d82b2245ead")]
                 check(rows(out) == {(0, 0): values[:job["length"] // 256]}, out)
                 header = json.loads(lines(capture, 0, "llvproto")[2])
-                check(header["binding"]["value"] == job["length"], label)
+                check(header["binding"]["values"] == [job["length"]], label)
             if name == "parameters":
                 size, m, seed, enabled = job["binding"]
                 check([value for _, value in rows(out)[0, 0]] == [size*seed*enabled, m*(m-1)//2], out)
                 for r in range(n):
                     header = json.loads(lines(capture, r, "llvproto")[2])
-                    check(header["version"] == 11 and header["binding"]["values"] == job["binding"], label)
+                    check(header["binding"]["values"] == job["binding"], label)
             if name == "device-split":
                 check([value for _, value in rows(out)[0, 0]] == [768, 1292], out)
             if name == "placed":
@@ -600,9 +603,7 @@ class Campaign:
                 check(rows(out) == {(1, 1): [(4, 8), (6, 14)], (0, 0): [(11, 94)]}, out)
             # Only these placements put the two shard owners on different hosts.
             if name in ("memory", "split", "split-reverse") and slots in ((1, 1), (1, 2)):
-                revision = json.loads(lines(capture, 0, "llvproto")[2])["version"]
-                check_short_windows(name, Counter(job["counts"]), revision,
-                                    env.get("LLVOS_WINDOW_DISABLE"))
+                check_short_windows(name, Counter(job["counts"]))
         print(f"{label}  {report.strip()}", flush=True)
 
     @staticmethod

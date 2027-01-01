@@ -1,3 +1,4 @@
+#include "LLVOSABI.h"
 #include "Memory.hpp"
 
 #include <algorithm>
@@ -20,13 +21,16 @@ Word Control::resolve(Word slot, Word literal) {
     if (argumentSite == UINT64_MAX) return literal;
     require(argumentSite == slot && !literal, "dynamic argument bound to the wrong launch");
     argumentSite = UINT64_MAX;
-    return argument;
+    require(arguments.size() == 1, "expected a single argument");
+    Word value = arguments.front();
+    arguments.clear();
+    return value;
 }
 
 // No MPI calls, including on destruction. All independently reachable
 // private peaks have already been charged to the appropriate host.
 Word Control::scratch(const World &world, Word step, Word op, Word slot, Word offset, Word value) {
-    if (op == 8) {
+    if (op == LLVOS_CONTROL_ALLOC) {
         require(value && nextLocal != UINT64_MAX, "invalid rank-private allocation");
         const auto inserted = buffers.try_emplace(slot);
         require(inserted.second, "duplicate rank-private allocation");
@@ -34,11 +38,11 @@ Word Control::scratch(const World &world, Word step, Word op, Word slot, Word of
         inserted.first->second.cells.resize(value);
     }
     auto &buffer = buffers.at(slot);
-    if (op == 9) buffer.cells.at(offset) = value;
-    if (op == 10) value = buffer.cells.at(offset);
+    if (op == LLVOS_CONTROL_STORE) buffer.cells.at(offset) = value;
+    if (op == LLVOS_CONTROL_LOAD) value = buffer.cells.at(offset);
     world.protocolTrace.event("flow-local", step, buffer.generation, op, slot, offset, value);
     world.lifetimeTrace.event("flow-local", step, buffer.generation, op, slot, offset, value);
-    if (op == 11) buffers.erase(slot);
+    if (op == LLVOS_CONTROL_FREE) buffers.erase(slot);
     return value;
 }
 
@@ -49,19 +53,19 @@ void Control::translate(std::vector<Word> &d) {
     auto bind = [&](size_t i) { d.at(i) = issue(d.at(i)); };
     auto use = [&](size_t i) { d.at(i) = lookup(d.at(i)); };
     switch (code) {
-    case 0: bind(1); break;                      // alloc
-    case 1:                                     // launch
-        if (!d.at(3)) d.at(4) = resolve(d.at(1), d.at(4));
+    case LLVOS_MEM_ALLOC: bind(1); break;                      // alloc
+    case LLVOS_MEM_LAUNCH:                                     // launch
+        if (d.at(3) != 1) d.at(4) = resolve(d.at(1), d.at(4));
         bind(1); use(2);
         break;
-    case 11: bind(1); use(2); break;             // startRead
-    case 12:                                    // stencil
+    case LLVOS_MEM_STARTREAD: bind(1); use(2); break;             // startRead
+    case LLVOS_MEM_STENCIL:                                    // stencil
         require(d.size() >= 11, "incomplete stencil descriptor");
         d[d.size() - 3] = resolve(d.at(1), d[d.size() - 3]);
         bind(1); use(2); use(3);
         break;
-    case 2: case 5: case 7: case 8: use(1); break;
-    case 3:
+    case LLVOS_MEM_WAIT: case LLVOS_MEM_PUT: case LLVOS_MEM_CLOSE: case LLVOS_MEM_FREE: use(1); break;
+    case LLVOS_MEM_BORROW:
         if (readRange) {
             Memory::clipRead(d, *readRange);
             readRange.reset();
@@ -69,8 +73,8 @@ void Control::translate(std::vector<Word> &d) {
         bind(1); use(2);
         if (d.at(4) == 2) use(5);                // accumulation group
         break;
-    case 4: case 9: use(1); bind(2); break;      // window read, shard.sum
-    case 6:
+    case LLVOS_MEM_READ: case LLVOS_MEM_SHARDSUM: use(1); bind(2); break;      // window read, shard.sum
+    case LLVOS_MEM_ADD:
         if (argumentSite != UINT64_MAX) {
             require(!d.at(2), "cannot replace a field contribution");
             const Word value = resolve(d.at(1), 0);
@@ -82,16 +86,22 @@ void Control::translate(std::vector<Word> &d) {
         use(1);
         if (d.at(2)) for (size_t i = 5; i < d.size(); i += 2) use(i);
         break;
-    case 10: case 13: use(1); use(2); break;     // shard.fill, finishRead
-    case 14:                                    // slice argument
+    case LLVOS_MEM_SHARDFILL: case LLVOS_MEM_FINISHREAD: use(1); use(2); break;     // shard.fill, finishRead
+    case LLVOS_MEM_ARGUMENT:                                    // slice argument
         bind(1); use(2);
         if (d.at(3) == 2) use(4);
         break;
-    case 15:                                    // slice dispatch
-        d.at(3) = resolve(d.at(1), d.at(3));
+    case LLVOS_MEM_DISPATCH:                                    // slice dispatch
+        if (argumentSite != UINT64_MAX) {
+            require(argumentSite == d.at(1) && arguments.size() == d.at(3) &&
+                    d.size() == 4 + d.at(2) + arguments.size(), "wrong kernel arguments");
+            std::copy(arguments.begin(), arguments.end(), d.end() - arguments.size());
+            arguments.clear();
+            argumentSite = UINT64_MAX;
+        }
         use(1);
         break;
-    case 16: use(1); break;                      // return one argument
+    case LLVOS_MEM_RECLAIM: use(1); break;                      // return one argument
     default: throw std::runtime_error("invalid control memory command");
     }
 }

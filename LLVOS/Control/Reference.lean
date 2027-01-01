@@ -43,22 +43,22 @@ def Cursor.record (s : Cursor) (kind : String) (step handle : Nat) (args : Array
 private def Cursor.scratch (s : Cursor) (op : Local.Op) (step : Nat) (b : SSA.Block) :
     Except String Cursor := do
   if let .alloc id words := op then
-    let s := s.record "flow-local" step s.nextLocal #[8, id, 0, words]
+    let s := s.record "flow-local" step s.nextLocal #[ABI.control.alloc, id, 0, words]
     return {s with nextLocal := s.nextLocal + 1, buffers := s.buffers.insert id (s.nextLocal, {})}
   let some (gen, buffer) := s.buffers[op.slot]? | throw "missing rank-private allocation"
   match op with
   | .alloc .. => unreachable!
   | .store id offset value =>
     let x := value.read s.regs
-    let s := s.record "flow-local" step gen #[9, id, offset, x.toNat]
+    let s := s.record "flow-local" step gen #[ABI.control.store, id, offset, x.toNat]
     return {s with buffers := s.buffers.insert id (gen, buffer.insert offset x)}
   | .load id offset =>
     let x := buffer[offset]?.getD 0
     let (dst, _) := b.body[s.position]!
-    let s := s.record "flow-local" step gen #[10, id, offset, x.toNat]
+    let s := s.record "flow-local" step gen #[ABI.control.load, id, offset, x.toNat]
     return {s with regs := s.regs.set! dst x, position := s.position+1}
   | .free id =>
-    let s := s.record "flow-local" step gen #[11, id, 0, 0]
+    let s := s.record "flow-local" step gen #[ABI.control.free, id, 0, 0]
     return {s with buffers := s.buffers.erase id}
 
 private def advance (c : Code) (s : Cursor) (step : Nat) (sites : Array Nat)
@@ -99,6 +99,11 @@ private def advance (c : Code) (s : Cursor) (step : Nat) (sites : Array Nat)
       let op := Op.memory (.borrow id { w with view := view.val })
       let s' := s.record "flow-window" step id #[visit, offset, view.val.first, count]
       s := { s' with visits := s.visits.insert id visit, status := .data op }
+      break
+    if let .invoke id kernel args := action then
+      let values := args.map (·.read s.regs)
+      for x in values do s := s.record "flow-argument" step id #[x.toNat]
+      s := { s with status := .data (.memory (.dispatch id kernel values)) }
       break
     if let .apply op arg := action then
       let x := arg.read s.regs

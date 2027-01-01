@@ -89,12 +89,19 @@ def main(tools, llvm, mpi):
         # Admit all blocks before evaluation. The oversized allocation
         # is deliberately on an untaken edge, even if admission regresses.
         branch = d / "branch.llo"
-        branch.write_text("""define llo @boot(i64 %N, i1 %run) {
+        branch.write_text("""llo 1
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
+define llo @boot(i64 %N, i1 %run) {
 entry:
   br i1 %run, label %work, label %done
 work:
   %big = alloc i64 %N across all
-  %a = launch @fill(i64 1) write %big
+  %a = launch @fill.each(%big, 1)
   wait %a
   release %big
   br label %done

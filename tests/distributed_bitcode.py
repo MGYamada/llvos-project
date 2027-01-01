@@ -22,13 +22,13 @@ def main(tools, stock):
         def image(path):
             ir, _ = run([stock / "llvm-dis", path, "-o", "-"])
             check("@llvm.used =" in ir, ir[:500])
-            payload = re.search(r'c"LLVOS\|1\|([PC])\|([0n123szicp])\|(\d+)\|([^"]+)"', ir)
+            payload = re.search(r'c"LLVOS\|IMAGE\|1\|1\|([0n123szicp])\|(\d+)\|([^"]+)"', ir)
             check(payload, ir[:500])
-            kind, policy, length, text = payload.groups()
+            policy, length, text = payload.groups()
             body = re.sub(r'\\([0-9A-Fa-f]{2})', lambda m: chr(int(m.group(1), 16)), text)
             check(len(body.encode()) == int(length), length)
             decoded = json.loads(body)
-            check(("control" if kind == "C" else "program") in decoded, kind)
+            check("template" in decoded and decoded["version"] == 1, decoded)
             return policy, body
 
         def check_opt_inputs(inputs, program):
@@ -75,9 +75,9 @@ def main(tools, stock):
         check(f"line {line}: read window iteration 2, offset 256 count 256 outside slice of length 511" in err, err)
         fake = root / "mislabelled.ll"
         plain = run([stock / "llvm-dis", profile, "-o", "-"])[0]
-        fake.write_text(plain.replace(r"version\22:9", r"version\22:8"))
+        fake.write_text(plain.replace(r"version\22:1", r"version\22:8"))
         _, err = run([cli, "--check", fake], success=False)
-        check("requires LLVOS image version 9" in err, err)
+        check("unsupported LLVOS Image version" in err, err)
 
         for name in ("control", "llvm-worker"):
             src = ROOT / f"examples/{name}.llo"
@@ -98,12 +98,12 @@ def main(tools, stock):
             # admission must actually decode and recheck the stored image.
             outer = plain
             data = json.loads(program)
-            key, kind = ("control", "C") if "control" in data else ("program", "P")
+            key = "template"
             data[key]["launch"] = dict(placement=None, hostLimit=120,
                                        windows=dict(messages=True, shared=True, rma=True))
             configured = json.dumps(data, sort_keys=True, separators=(",", ":"))
-            for body, reason in [(configured, "launch options"), (program + " ", "noncanonical")]:
-                payload = f"LLVOS|1|{kind}|0|{len(body.encode())}|{body}"
+            for body, reason in [(configured, "noncanonical"), (program + " ", "noncanonical")]:
+                payload = f"LLVOS|IMAGE|1|1|0|{len(body.encode())}|{body}"
                 escaped = payload.replace('"', r'\22')
                 value = f'[{len(payload.encode())} x i8] c"{escaped}"'
                 injected = root / "injected.ll"
@@ -115,13 +115,9 @@ def main(tools, stock):
                     check(reason in why and "Reassemble" in why, (name, why))
             reference, _ = run([cli, "--run-ref", src, 3])
             ir, _ = run([cli, "--emit-llvm", src, 3, 1])
-            # The previous reader wrote these legacy instructions with ABI 8.
-            older = root / "abi8.ll"
-            older.write_text(plain.replace(r"version\22:9", r"version\22:8"))
-            check(older.read_text() != plain, "expected ABI 9")
-            run([cli, "--check", older])
-            check(run([cli, "--run-ref", older, 3])[0] == reference, name)
-            check(run([cli, "--emit-llvm", older, 3, 1])[0] == ir, name)
+            older = root / "obsolete.ll"
+            older.write_text(plain.replace("LLVOS|IMAGE|1|1|", "LLVOS|1|P|00000|"))
+            run([cli, "--check", older], success=False)
             standard = stock / "opt"
             for first, second in [(standard, standard), (opt, standard), (standard, opt),
                                   (opt, opt), (compat / "opt", standard)]:
@@ -183,7 +179,7 @@ def main(tools, stock):
             check(p.returncode == 1 and b"unsupported option" in p.stderr, p)
         legacy = root / "legacy.ll"
         for policy in ("0", "9"):
-            legacy.write_bytes(b"; caf\xe9\n" + original.replace("|P|0|", f"|P|{policy}|").encode())
+            legacy.write_bytes(b"; caf\xe9\n" + original.replace("|IMAGE|1|1|0|", f"|IMAGE|1|1|{policy}|").encode())
             if policy == "0":
                 run([cli, "--check", legacy])
                 check(run([cli, "--run-ref", legacy, 3])[0] == reference, legacy)
@@ -211,12 +207,12 @@ def main(tools, stock):
         # callable main. None may be mistaken for an ordinary host program.
         bad = root / "damaged.ll"
         cases = [
-            (original.replace("LLVOS|1", "LLVOS|9"), "container version"),
+            (original.replace("LLVOS|IMAGE|1", "LLVOS|IMAGE|9"), "generation"),
             (original.replace("LLVOS|", "BLVOS|"), "signature"),
-            (original.replace("|P|0|", "|C|0|"), "program kind"),
-            (original.replace("|P|0|", "|P|9|"), "policy"),
-            (re.sub(r"\|P\|0\|\d", "|P|0|0", original), "length"),
-            (original.replace("version\\22:9", "version\\22:7"), "version 7"),
+            (original.replace("|IMAGE|1|1|", "|IMAGE|1|2|"), "Image version"),
+            (original.replace("|IMAGE|1|1|0|", "|IMAGE|1|1|9|"), "policy"),
+            (re.sub(r"\|IMAGE\|1\|1\|0\|\d", "|IMAGE|1|1|0|0", original), "length"),
+            (original.replace("version\\22:1", "version\\22:7"), "Image version"),
             (original.replace("private constant", "private global"), "constant"),
             (original.replace("__llvos_program", "renamed_global"), "constant"),
             (original.replace(", section \"__DATA,__llvos\"", ""), "constant"),
@@ -256,7 +252,7 @@ def main(tools, stock):
         run([root / "host"], success=False, expected_exit=17)
         _, err = run([assembler, ROOT / "tests/invalid/partial-cotangent.llo", "-o", temp],
                      success=False)
-        check("line 10" in err and "close %second" in err, err)
+        check("line 11" in err and "close %second" in err, err)
         print("Checked full-program round trips, policies, pipe I/O, host linking and malformed images")
 
 

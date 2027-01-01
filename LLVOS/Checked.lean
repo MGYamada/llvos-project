@@ -211,7 +211,7 @@ end Env
   let mut length := none
   for p in k.params, i in [:k.params.size] do
     let some (.window w) := env.slots[first+i]? | return false
-    if w.route != .kernel || w.param != p then return false
+    if w.route != .kernel || w.param != {p with mode := if p.mode == .inout then .write else p.mode, shape? := none} then return false
     if p.mode != .read then
       if let some n := length then
         if n != w.view.count then return false
@@ -225,7 +225,7 @@ end Env
       throw "invalid allocation extent"
     fresh env v.region (.region v.total v.shared)
   | .launch ticket v k _ =>
-    unless k < p.workers.size do throw s!"unknown worker {k}"
+    unless k.worker < p.workers.size do throw s!"unknown worker {k.worker}"
     reserve env v .write
     fresh env ticket (.task v)
   | .startRead id v =>
@@ -262,9 +262,9 @@ end Env
     unless (← field env src).1 == .all do throw "shard.fill needs a full field"
     reserve env v .write
     return env
-  | .sum id dest =>
+  | .sum id dest | .maximum id dest =>
     let w ← window env id
-    unless w.right == .read do throw "sum requires read access"
+    unless w.right == .read do throw "window reduction requires read access"
     fresh env dest (.field w.user .owned)
   | .put id _ =>
     unless (← window env id).right == .write do throw "put requires write access"
@@ -325,7 +325,7 @@ end Env
   | .broadcast dest src =>
     unless (← field env src).1 != .all do throw "broadcast requires a single-PID result"
     fresh env dest (.field .all .owned)
-  | .reduce dest src | .fpReduce dest src _ =>
+  | .reduce dest src | .fpReduce dest src _ | .reduceMax dest src _ =>
     unless (← field env src).1 == .all do throw "reduction needs a full field"
     fresh env dest (.field (.one 0) .owned)
   | .print id =>
@@ -364,7 +364,8 @@ def checkSequence (p : Program) : Except String Unit := do
     match op with
     | .broadcast _ src =>
       unless i > 0 && (match p.ops[i-1]? with
-        | some (.reduce id _) | some (.fpReduce id ..) | some (.memory (.sum _ id)) => id == src
+        | some (.reduce id _) | some (.fpReduce id ..) | some (.reduceMax id ..)
+        | some (.memory (.sum _ id)) | some (.memory (.maximum _ id)) => id == src
         | _ => false) do throw "broadcast must follow its reduction"
     | .memory (.startRead id v) =>
       unless p.ops[i+1]? matches some (.memory (.startRead ..)) | some (.memory (.stencil ..)) do
@@ -391,8 +392,24 @@ def checkSequence (p : Program) : Except String Unit := do
         throw "stencil input return must follow its task wait"
     | _ => pure ()
 
-def header (p : Program) : Except String Unit := do
+/-- Loan order is fixed by kernelSequence. Check the concrete views,
+    including a real length equal to the template checker's upper bound. -/
+def kernelShapes (ops : Array Op) : Except String Unit := do
+  for op in ops, i in [:ops.size] do
+    let .memory (.dispatch _ k _) := op | continue
+    let some main := k.params.findIdx? (·.mode != .read) | throw "missing kernel output"
+    let some (.memory (.lend _ dst)) := ops[i-k.params.size+main]? | throw "missing kernel output"
+    for param in k.params, j in [:k.params.size] do
+      let some (.memory (.lend _ w)) := ops[i-k.params.size+j]? | throw "missing kernel argument"
+      if k.halo j true || k.halo j false then
+        unless w.view.count == dst.view.count do throw "load.offset requires equal input and output lengths"
+      let some (rows, cols) := param.shape? | continue
+      unless param.fits w.view.count do
+        throw s!"kernel argument {j+1} has length {w.view.count}, expected shape [{rows}, {cols}]"
+
+def header (p : Program) (concrete := true) : Except String Unit := do
   checkSequence p
+  if concrete then kernelShapes p.ops
   for worker in p.workers do workerTypes worker
 
 /-- The same numeric transitions are used for validation and for reasoning
@@ -482,19 +499,6 @@ theorem CheckedProgram.recheck (p : CheckedProgram) : p.program.check = .ok p :=
     unfold Program.check
     split <;> simp_all
 
-def Program.needsV9 (p : Program) : Bool := Id.run do
-  if p.workers.any Worker.needsV9 then return true
-  let mut windowResult := false
-  for op in p.ops do
-    if op matches .memory (.lend ..) then return true
-    if let .memory (.borrow _ w) := op then
-      if w.view.ty.isFloat && w.right.group?.isSome then return true
-    if let .memory (.stencil _ _ _ s) := op then
-      if !s.args.isEmpty then return true
-    if windowResult && (op matches .broadcast ..) then return true
-    windowResult := op matches .memory (.sum ..)
-  return false
-
 namespace CheckedProgram
 
 open Lean
@@ -507,49 +511,17 @@ def configure (p : CheckedProgram) (placement hostLimit disabled : Option String
   if policy == {} then return p
   ({ p.program with launch? := some policy } : Program).check
 
-/-- Bump on changes to the embedded program or native adapter ABI. -/
-def imageVersion : Nat := 9
+def imageVersion : Nat := ABI.image
 
-private def encodeAt (p : CheckedProgram) (version : Nat) : String :=
-  (Json.mkObj [("version", toJson version), ("program", toJson p.program)]).compress
+/-- Internal logical plan, independent of the persisted Image envelope. -/
+def encode (p : CheckedProgram) : String :=
+  (Json.mkObj [("program", toJson p.program)]).compress
 
-def encode (p : CheckedProgram) : String := p.encodeAt imageVersion
-
-/-- Rechecked on input and upgraded before specialization. -/
-def imageV8 (p : CheckedProgram) : String := p.encodeAt 8
-
-/-- Before worker and orchestration control flow. Offline replay only. -/
-def imageV7 (p : CheckedProgram) : String := p.encodeAt 7
-
-/-- Before range callbacks and the new language operations. Offline replay only. -/
-def imageV6 (p : CheckedProgram) : String := p.encodeAt 6
-
-/-- Before typed workers and floating-point fields. Offline replay only. -/
-def imageV5 (p : CheckedProgram) : String := p.encodeAt 5
-
-/-- Before size-based Window routing and the new instructions. -/
-def imageV4 (p : CheckedProgram) : String := p.encodeAt 4
-
-/-- Only used to compare archived, pre-grid captures. -/
-def imageV3 (p : CheckedProgram) : String := p.encodeAt 3
-
-/-- The Window records and numeric program schema of adapter 2 are
-    unchanged. Old images are supported only for offline Window replay. -/
-def windowImageV2 (p : CheckedProgram) : String :=
-  let legacy := Json.mkObj [("layout", toJson p.program.layout),
-    ("workers", toJson p.program.workers), ("ops", toJson p.program.ops)]
-  (Json.mkObj [("version", toJson 2), ("program", legacy)]).compress
-
-def decodeVersioned (text : String) : Except String (CheckedProgram × Nat) := do
-  let json ← Json.parse text
-  let version ← (json.getObjValAs? Nat "version").mapError fun _ => "missing or invalid LLVOS image version"
-  unless version == imageVersion || version == 8 do throw s!"unsupported LLVOS image version {version}"
-  let p ← json.getObjValAs? Program "program"
-  if version == 8 && p.needsV9 then throw "program requires LLVOS image version 9"
-  return (← p.check, version)
-
-def decode (text : String) : Except String CheckedProgram :=
-  (decodeVersioned text).map Prod.fst
+def decode (text : String) : Except String CheckedProgram := do
+  let p ← (← Json.parse text).getObjValAs? Program "program"
+  let checked ← p.check
+  unless checked.encode == text do throw "noncanonical LLVOS plan"
+  return checked
 
 end CheckedProgram
 end LLVOS

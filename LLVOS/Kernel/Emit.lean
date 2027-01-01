@@ -11,15 +11,30 @@ private def reject (key : String) (code : Nat) (bad : String) : String :=
   s!"  br i1 %{key}, label %{key}ok, label %{key}bad\n{key}bad:\n" ++
   s!"  store i64 {code}, ptr %out\n  store i64 {bad}, ptr %badIndex\n  ret void\n{key}ok:\n"
 
+private def loadIR (k : SliceKernel) (id j : Nat) (offset : String) : String :=
+  let t := k.params[j]!.ty
+  let target := if t.isFloat then s!"arg{id}" else s!"v{id}"
+  s!"  %addr{id} = getelementptr i64, ptr %input{j}, i64 {offset}\n" ++
+  s!"  %{target} = load i64, ptr %addr{id}\n" ++ SSA.unpack id t
+
+-- Codes 1..arity identify flat loads, then division, fuel and triples
+-- (length, row, column) per argument. See native/Slice.cpp.
+private def shapeCode (k : SliceKernel) (j : Nat) := k.params.size + 3 + 3*j
+
 private def effectIR (k : SliceKernel) (id : Nat) (e : KernelEffect) : String :=
   let key := s!"valid{id}"
   match e with
+  | .offset j right => loadIR k id j (if right then "1" else "-1")
   | .load j x =>
-    let t := k.params[j]!.ty
-    let target := if t.isFloat then s!"arg{id}" else s!"v{id}"
     s!"  %{key} = icmp ult i64 {x.llvm}, %v{j+1}\n" ++ reject key (j+1) x.llvm ++
-    s!"  %addr{id} = getelementptr i64, ptr %input{j}, i64 {x.llvm}\n" ++
-    s!"  %{target} = load i64, ptr %addr{id}\n" ++ SSA.unpack id t
+    loadIR k id j (if k.relative j then "0" else x.llvm)
+  | .load2D j row col =>
+    let (rows, cols) := k.params[j]!.shape?.get!
+    let code := shapeCode k j
+    s!"  %{key}r = icmp ult i64 {row.llvm}, {rows}\n" ++ reject (key ++ "r") (code+1) row.llvm ++
+    s!"  %{key}c = icmp ult i64 {col.llvm}, {cols}\n" ++ reject (key ++ "c") (code+2) col.llvm ++
+    s!"  %base{id} = mul i64 {row.llvm}, {cols}\n" ++
+    s!"  %offset{id} = add i64 %base{id}, {col.llvm}\n" ++ loadIR k id j s!"%offset{id}"
   | .udiv x y | .urem x y =>
     let op := if e matches .udiv .. then "udiv" else "urem"
     s!"  %{key} = icmp ne i64 {y.llvm}, 0\n" ++ reject key (k.params.size+1) "0" ++
@@ -31,16 +46,24 @@ private def effectIR (k : SliceKernel) (id : Nat) (e : KernelEffect) : String :=
     keeps the phi labels correct when guards split the arithmetic block. -/
 def emit (k : SliceKernel) (id : Nat) : String := Id.run do
   let n := k.params.size
-  let arg := k.uniform.elim "i64 %unused" (SSA.parameter (n+1))
   let mut ir := s!"define internal void @slice{id}(ptr noalias %out, ptr readonly %lengths, " ++
-    s!"i64 %v0, i64 %count, {arg}, ptr readonly %inputs, i64 %packed) " ++ "{\nentry:\n" ++
+    s!"i64 %v0, i64 %count, i64 %unused, ptr readonly %inputs, i64 %packed) " ++ "{\nentry:\n" ++
     "  %badIndex = getelementptr i64, ptr %out, i64 1\n" ++
     s!"  %remaining = alloca i64\n  store i64 {fuel}, ptr %remaining\n"
-  if let some t := k.uniform then ir := ir ++ SSA.unpack (n+1) t
+  for t in k.uniform, j in [:k.uniform.size] do
+    let reg := 2*n+1+j
+    let name := if t == .i64 then s!"v{reg}" else s!"arg{reg}"
+    ir := ir ++ s!"  %uniform{j} = getelementptr i64, ptr %lengths, i64 {2*n+j}\n" ++
+      s!"  %{name} = load i64, ptr %uniform{j}\n" ++ SSA.unpack reg t
   for p in k.params, i in [:n] do
     ir := ir ++ s!"  %len{i} = getelementptr i64, ptr %lengths, i64 {i}\n" ++
       s!"  %v{i+1} = load i64, ptr %len{i}\n"
-    if p.mode == .read then
+    if let some (rows, cols) := p.shape? then
+      ir := ir ++ s!"  %shape{i} = icmp eq i64 %v{i+1}, {rows*cols}\n" ++
+        reject s!"shape{i}" (shapeCode k i) s!"%v{i+1}"
+    ir := ir ++ s!"  %start{i} = getelementptr i64, ptr %lengths, i64 {n+i}\n" ++
+      s!"  %v{n+i+1} = load i64, ptr %start{i}\n"
+    if p.mode == .read || p.mode == .inout then
       ir := ir ++ s!"  %slot{i} = getelementptr ptr, ptr %inputs, i64 {i}\n" ++
         s!"  %input{i} = load ptr, ptr %slot{i}\n"
   ir := ir ++ "  br label %bb0\n"

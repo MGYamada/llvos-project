@@ -38,17 +38,25 @@ def expected_calls(events):
     return calls
 
 
-FP_SOURCE = """system @links = ring 31
+FP_SOURCE = """llo 1
+system @links = ring 31
 
-define f32 @single(i64 %i) {
-  %x = uitofp i64 %i to f32
-  ret f32 %x
+define float @single(i64 %i) {
+  %x = uitofp i64 %i to float
+  ret float %x
 }
 
-define f64 @double(i64 %i) {
+define double @double(i64 %i) {
   %j = add i64 %i, 100
-  %x = uitofp i64 %j to f64
-  ret f64 %x
+  %x = uitofp i64 %j to double
+  ret double %x
+}
+
+define kernel @fill.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @fill(i64 %absolute)
+  store i64 %result to %dst
+  ret void
 }
 
 define llo @boot() {
@@ -57,17 +65,17 @@ define llo @boot() {
   %x = wait %a
   %y = wait %b
   %tmp = alloc i64 1048576 across all
-  %first = iexchange f32 %x to next
-  %second = iexchange f64 %y to next
-  %busy = launch @fill(i64 %index) write %tmp
+  %first = iexchange float %x to next
+  %second = iexchange double %y to next
+  %busy = launch @fill.each(%tmp)
   wait %busy
   release %tmp
   %right = wait %second
   %left = wait %first
-  %sum1 = reduce.add f32 %left
-  %sum2 = reduce.add f64 %right
-  print f32 %sum1
-  print f64 %sum2
+  %sum1 = reduce.fadd float %left
+  %sum2 = reduce.fadd double %right
+  print float %sum1
+  print double %sum2
   ret void
 }
 """
@@ -223,7 +231,7 @@ def floating(compiler, launcher, directory, env):
         check(rows(out) == rows(reference), (out, reference))
         run([compiler, "--check-traces", source, n, capture, "--lifetime"], env=job)
         early = check_floating(capture, n)
-        print(f"PMPI matched f32/f64 exchanges and five reduction stages at N={n}, "
+        print(f"PMPI matched float/double exchanges and five reduction stages at N={n}, "
               f"{early} early completions", flush=True)
 
 

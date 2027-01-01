@@ -56,7 +56,7 @@ def measure(args):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         host = root / "host.ll"
-        host.write_text(source.read_text().split("define llo ")[0])
+        host.write_text(source.read_text().removeprefix("llo 1\n").split("define kernel ", 1)[0])
         bc, optimized = root / "host.bc", root / "host-o2.bc"
 
         def pipeline(assembler, optimizer, interpreter):

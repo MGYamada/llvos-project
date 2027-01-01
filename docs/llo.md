@@ -9,16 +9,22 @@ describe the wider project.
 ## A first program
 
 ```llvm
+llo 1
 system @clients = ring 2
+
+define kernel @init(write i64 %dst, i64 %value) {
+  store i64 %value to %dst
+  ret void
+}
 
 define llo @boot() {
   %data = alloc i64 8 across all
   %left, %right = split %data at 4
-  %a = launch @fill(i64 2) write %left
-  %b = launch @fill(i64 5) write %right
+  %a = launch @init(%left, 2)
+  %b = launch @init(%right, 5)
   wait %a
   %w = borrow.window read %left on 1
-  %subtotal = window.sum i64 %w
+  %subtotal = reduce.add i64 %w
   close %w
   print i64 %subtotal
   wait %b
@@ -34,6 +40,11 @@ either order. Their loans end only at the corresponding waits. A read
 window over the right slice here would require `wait %b`.
 
 ## Syntax and identity
+
+Put `llo 1` on the first non-comment, nonblank line of a distributed
+source, exactly once. A different generation or a missing declaration
+is an error. Ordinary LLVM modules and separate LLVM libraries use their
+usual syntax. The [ABI policy](llo-1.ja.md) covers saved artifacts.
 
 Use one LLO instruction or brace-delimited definition header per line.
 A semicolon
@@ -58,7 +69,7 @@ Ordinary LLVM modules can omit this entry entirely. Supply each read-only
 All ranks must agree on the values. The [profile loop](../examples/profile.llo)
 uses `@boot(i64 %N)` for an allocation and its loop bound.
 [Multiple parameters](../examples/parameters.llo) allow independent
-`i64` extents, `i1` through `i64` integer controls and `f32` or `f64` coefficients.
+`i64` extents, `i1` through `i64` integer controls and `float` or `double` coefficients.
 
 | Declaration | Logical nodes and default placement |
 | --- | --- |
@@ -152,6 +163,24 @@ The runtime verifies the model on the actual allocation. MPI failures or
 incompatible windows detected after execution starts take the fatal path.
 Switching transports midway could duplicate a write or leave peers waiting.
 
+## Scalar syntax at a glance
+
+Use the same typed SSA operations in pure functions, kernels and `@boot`.
+Integer and floating comparisons return `i1`. Use `zext` for a numerical
+indicator. A floating square root is a call to the matching intrinsic.
+
+```llvm
+%below = icmp ult i64 %x, 4
+%flag = zext i1 %below to i64
+%v = uitofp i64 %x to double
+%r = call double @llvm.sqrt.f64(double %v)
+%small = fcmp olt double %r, 2.0
+%chosen = select i1 %small, double %r, double %v
+```
+
+A single `i64` parameter can hold zero. When it supplies an allocation
+length, the same bounds as for any other extent apply.
+
 ## Pure workers and fields
 
 ```llvm
@@ -163,14 +192,11 @@ define i64 @seed(i64 %x) {
 ```
 
 Workers return one result. `spawn` takes a unary worker. A [bulk
-launch](#bulk-stencil) can also invoke an LLO worker with multiple
+launch](#bulk-stencil) can also invoke an LLVM or LLO worker with multiple
 parameters. Argument and result types can differ. Each instruction binds a fresh register. On `i64` operands,
 `add`, `sub`, `mul`, `and`, `or` and `xor` take two prior values or literals.
-`eq` and `ult` compare two such operands for equality and unsigned
-less-than, respectively. Both return i64 1 for true and 0 for false.
-For example, `%center = eq i64 %x, 4` yields 1 only for input 4.
-With a comparison result `p`, the expression `b + p * (a - b)` selects
-`a` when true and `b` when false, using `sub`, `mul` and `add`.
+For example, `%center = icmp eq i64 %x, 4` yields true only for input 4.
+Use `select i1 %center, i64 %a, i64 %b` to choose between two values.
 
 `%half = lshr i64 %x, 1` shifts right with zero fill, dividing the
 unsigned input by two and rounding down. The second operand must be a
@@ -193,8 +219,10 @@ and narrower integer operations. LLVM `icmp` yields an `i1`.
 | `%msg = iexchange i64 %v to north` | Shift a grid field one row north. Other grid directions are `south`, `west` and `east`. |
 | `%n, %s, %w, %e = iexchange i64 %v to neighbors` | Issue four grid shifts in the listed order. Each ticket needs its own wait. |
 | `%v = field.add i64 %a, %b` | Add two full fields modulo 2^64 at each logical PID, producing a new full field. |
+| `%s = reduce.umax i64 %v` or `%s = reduce.maximum double %v` | Take the [maximum](#maximum-reductions) over a full field. |
 | `%s = reduce.add i64 %v` | Sum a full field modulo 2^64. PID 0 receives the result. |
-| `%s = reduce.add TYPE %v on all` | Produce a replicated field and a uniform register on every rank. TYPE is `i64`, `f32` or `f64`. |
+| `%s = reduce.fadd double %v` | Sum floating words in logical PID order. |
+| `%field, %s = reduce.OP TYPE %v on all` | Produce a replicated field and a uniform register on every rank. TYPE is `i64`, `float` or `double`. |
 | `print i64 %v` | Print one record per participating PID. |
 | `release %v` | Retire a field that has no active loans. Owned fields also expire at return. |
 
@@ -225,7 +253,7 @@ this sum.
 
 ### Floating-point values
 
-Use `f32` for IEEE binary32 and `f64` for binary64. A decimal literal can
+Use `float` for IEEE binary32 and `double` for binary64. A decimal literal can
 have a sign, decimal point and signed `e` or `E` exponent. Examples include
 `0.1`, `-0.0` and `1.0e-45`. Each decimal rounds directly to its declared
 precision, to nearest with ties to even. A nonzero decimal that would round
@@ -233,7 +261,7 @@ to zero or infinity is an error. To specify exact bits, use `f0x` followed
 by exactly 8 or 16 hexadecimal digits. Both `print` and a destination-free
 `wait` emit this spelling with lowercase digits and leading zeros.
 
-| Value | `f32` | `f64` |
+| Value | `float` | `double` |
 | --- | --- | --- |
 | `0.1` | `f0x3dcccccd` | `f0x3fb999999999999a` |
 | Negative zero | `f0x80000000` | `f0x8000000000000000` |
@@ -249,12 +277,12 @@ from floating point to integer.
 
 | Worker instruction | Meaning |
 | --- | --- |
-| `%p = uitofp i64 %x to f32` | Convert unsigned `i64` directly to `f32` or, with `to f64`, to `f64`. |
-| `%d = fpext f32 %x to f64` | Widen to binary64. |
-| `%s = fptrunc f64 %x to f32` | Round to binary32. |
-| `%v = fadd f32 %p, 1.0` | Use `fadd`, `fsub`, `fmul` or `fdiv` for two operands of the same floating type. |
-| `%r = sqrt f64 %x` | Correctly rounded square root of an `f32` or `f64`. Negative zero stays negative zero. Negative nonzero inputs produce the canonical NaN. |
-| `%r = call f64 @helper(f64 %x)` | Inline a unary LLO helper with a floating input or output. Forward definitions are allowed. Recursion is rejected. |
+| `%p = uitofp i64 %x to float` | Convert unsigned `i64` directly to `float` or, with `to double`, to `double`. |
+| `%d = fpext float %x to double` | Widen to binary64. |
+| `%s = fptrunc double %x to float` | Round to binary32. |
+| `%v = fadd float %p, 1.0` | Use `fadd`, `fsub`, `fmul` or `fdiv` for two operands of the same floating type. |
+| `%r = call double @llvm.sqrt.f64(double %x)` | Correctly rounded square root of an `float` or `double`. Negative zero stays negative zero. Negative nonzero inputs produce the canonical NaN. |
+| `%r = call double @helper(double %x)` | Inline a unary LLO helper with a floating input or output. Forward definitions are allowed. Recursion is rejected. |
 
 For branches, loops and `select`, write the function and its callees as
 [ordinary LLVM workers](control.md#llvm-workers) with `float` and `double`.
@@ -265,7 +293,7 @@ zeros, signed infinities and gradual underflow are supported. A worker
 canonicalizes a NaN from arithmetic or conversion once at its return.
 Copies, including identity workers and exchanges, preserve all bits of
 the input, even a signaling NaN. Workers and fields store one 64-bit word.
-An `f32` occupies its low 32 bits with the high 32 bits zero.
+An `float` occupies its low 32 bits with the high 32 bits zero.
 
 As in [LLVM's commutativity test](https://github.com/llvm/llvm-project/blob/llvmorg-23.1.7/llvm/include/llvm/IR/Instruction.h#L807-L812),
 the two operands of a single floating addition or multiplication may be
@@ -275,29 +303,29 @@ both and emits no [LLVM fast-math flags](https://llvm.org/docs/LangRef.html#fast
 
 ### Mixed-precision dot product
 
-[floating.llo](../examples/floating.llo) builds two `f32` fields from the
+[floating.llo](../examples/floating.llo) builds two `float` fields from the
 logical PID. The following worker and boot instructions multiply at each
 PID and widen the rounded products before summing them.
 
 ```llvm
-define f64 @widen(f32 %v) {
-  %d = fpext f32 %v to f64
-  ret f64 %d
+define double @widen(float %v) {
+  %d = fpext float %v to double
+  ret double %d
 }
 ```
 
 ```llvm
-%products = field.mul f32 %xs, %ys
-%first = spawn @widen(f32 %products) on all
+%products = field.mul float %xs, %ys
+%first = spawn @widen(float %products) on all
 %wide = wait %first
-%dot = reduce.add f64 %wide
-print f64 %dot
+%dot = reduce.fadd double %wide
+print double %dot
 ```
 
 `field.add` and `field.mul` take two full fields of the same floating type.
 Each creates a fresh field of that type. `iexchange` supports both precisions
 with the same directions, waits and loans as `i64`. Each message carries
-4 bytes for `f32` or 8 for `f64`. The receiving PID determines the position
+4 bytes for `float` or 8 for `double`. The receiving PID determines the position
 in all subsequent operations.
 
 Run `llvos --run-ref examples/floating.llo 3`. Only PID 0 prints the sums.
@@ -309,7 +337,7 @@ Run `llvos --run-ref examples/floating.llo 3`. Only PID 0 prints the sums.
 
 ### Floating-point reduction order
 
-`reduce.add f32` and `reduce.add f64` sum a full field with a fixed
+`reduce.fadd float` and `reduce.fadd double` sum a full field with a fixed
 low-bit-first butterfly. At strides `s = 1, 2, 4, ...`, pair each surviving
 `j = 0, 2s, 4s, ...` with `j XOR s`, which equals `j + s`. Add in the field's
 precision and keep the result at `j`. A missing partner leaves the value
@@ -319,24 +347,39 @@ its input bits unchanged. An empty rank contributes no value.
 By default only PID 0 receives the result. Append `on all` to broadcast
 its exact bits after the final addition. All ranks participate, including
 those with no PIDs. The new field can feed another worker, pointwise
-arithmetic or an exchange. Its name also denotes a uniform register for
+arithmetic or an exchange. The second result is an independent uniform register for
 scalar arithmetic, comparisons, phis and launch arguments. For example,
-given a full `f64` field `%v`,
+given a full `double` field `%v`,
 
 ```llvm
-%s = reduce.add f64 %v on all
-%norm = sqrt f64 %s
-%done = fcmp olt f64 %norm, 0.0001
-%q = field.mul f64 %v, %s
-%t = iexchange f64 %s to next
+%replicas, %s = reduce.fadd double %v on all
+%norm = call double @llvm.sqrt.f64(double %s)
+%done = fcmp olt double %norm, 0.0001
+%q = field.mul double %v, %replicas
+%t = iexchange double %replicas to next
 %shifted = wait %t
 ```
 
 The [distributed protocol](protocol.md#distributed-floating-point-sums)
 fixes the tree by logical PID, so changing rank count or placement preserves
 the result when the input bits at every PID stay the same. A shift can change
-that order. For example, `[33554432, -33554432, 1]` in `f32` sums to 1.
+that order. For example, `[33554432, -33554432, 1]` in `float` sums to 1.
 Sending it `to next` gives `[1, 33554432, -33554432]`, which sums to 0.
+
+### Maximum reductions
+
+`reduce.umax i64` and `reduce.maximum float` or `reduce.maximum double`
+accept either a full field or a nonempty read window. The result field
+belongs to PID 0 for a full field and to the borrower for a window.
+`%field, %m = reduce.maximum double %w on all` broadcasts the result.
+The uniform scalar `%m` remains usable after `release %field`.
+[scale-max.llo](../examples/scale-max.llo) prints 0.875 on all five PIDs.
+
+Integer maxima compare unsigned `i64` values. Floating maxima combine
+pairs in logical order using the same tree as floating addition. Each
+pair propagates a NaN as the canonical quiet NaN. Positive zero wins
+over negative zero, and two negative zeros give negative zero. A singleton
+keeps its exact bits. Idle ranks supply no extra value.
 
 ### Grid neighbors
 
@@ -380,42 +423,22 @@ checks its completed count against its projected membership, which is zero
 on idle ranks. Only [protocol recording](protocol-traces.md) adds a World
 membership all-reduce for a spawn. An exchange wait completes local
 requests, releases its loan and always performs the membership all-reduce.
-Neither wait is a public barrier instruction. `reduce.add` is the public
-collective over a full field in World, rooted at the rank that owns PID 0. Shared-memory
+Neither wait is a public barrier instruction. Field reductions combine a
+full field in World, rooted at the rank that owns PID 0. Shared-memory
 communicators are internal. LLO 1 exposes no subgroup collective or
 communicator-relative root.
 
 ## Distributed regions and windows
 
-`alloc`, `alloc.shared`, `launch` and `neighbors` accept `i64`, `f32` and
-`f64`. Each element occupies one 64-bit slot, with the upper 32 bits zero
-for `f32`. The worker returns the output region type. For `%index`, the
-worker may also take an `i64` index and return the region type. A floating
-index argument converts the unsigned absolute index directly to the
-declared precision, rounding once.
-
-Use a one-word read window and `window.load` to copy a floating value to
-the borrower's field, preserving signed zero and NaN payloads.
-`window.sum f32` and `window.sum f64` reduce a read window in element order.
-Pairs at strides 1, 2, 4 and so on start at the first element of the
-window. The borrower combines complete subtrees as the fragments arrive.
-The order, rounding, signed zeros and NaN rules match `reduce.add`,
-regardless of placement or PID count. A singleton keeps its original bits.
-Append `on all` to `window.sum` to copy that same bit pattern from the
-borrower's rank to every PID. The read window still has a single borrower,
-which can be any PID. For all three types, the result is also a uniform register
-available on ranks with no PIDs. [Region relaxation](../examples/region-converge.llo)
-uses the replicated residual to stop after seven steps.
+A region stores `i64`, `float` or `double` elements in 64-bit slots.
+A `float` occupies the low 32 bits. A read window supports the same
+four reductions as a field. Integer sums wrap modulo 2^64. Floating
+operations use the tree above in logical element order. A single word
+preserves its exact bits. See [region convergence](../examples/region-converge.llo)
+for a replicated residual and a common stop decision.
 Shard operations and `window.put` require integer storage. Use
 [`window.add`](#cotangent-accumulation) for ordered floating contributions
 and [slice kernels](slice-kernels.md) for indexed reads and per-element outputs.
-
-An LLO worker may use `%flag = fcmp olt f64 %x, 0.0001` (also available
-for `f32`). It produces an `i64` equal to 1 for ordered less-than and
-0 otherwise. The two zeros compare equal and either operand being NaN
-makes the comparison false. [Jacobi convergence](../examples/jacobi-converge.llo)
-compares a replicated squared residual, sums the flags and branches on
-the count. A separate iteration limit stops the loop even for a NaN residual.
 
 LLO uses **element units** for the slice operations below. Lean converts
 them to byte ranges for placement. A count is positive and at most 2^60−1.
@@ -431,21 +454,16 @@ one arena in logical order. Some ranks can own zero elements.
 | `%x = alloc.shared TYPE L across all` | Allocate in each MPI shared-memory domain. L is a literal. |
 | `%a, %b = split %x at K` | Consume the owner and create nonempty adjacent owners for [0,K) and [K,L), relative to x. |
 | `%x2 = merge %a, %b` | Consume adjacent, ordered, unloaned owners of one allocation and return their union. |
-| `%job = launch @f(TYPE ARG) write %a` | Run a worker at each owned element. ARG is a literal, a uniform register or `%index`, the absolute logical element index. |
-| `%job = launch @k(read TYPE %a, write TYPE %b, add TYPE %c)` | [Launch a slice kernel](slice-kernels.md). Read arbitrary positions of `%a`. Write and add one value per output index. |
-| `%job = launch @f(TYPE element %x) write %y` | Set each `y[i]` to `f(x[i])` using a separate, equally long input region. This reads no halo. |
-| `%job = launch @f(TYPE neighbors %x) write %y` | Set each `y[i]` to `f(x[i-1] + x[i+1])`. Out-of-bounds inputs are zero. |
-| `%job = launch @f(TYPE neighbors %x, TYPE %w) write %y` | Pass `w[i]` as a second argument. `%w` can be `%x` or `%y`. |
-| `%job = launch @f(TYPE left %x, TYPE right %x) write %y` | Pass the adjacent words separately, using a single halo exchange. |
+| `%job = launch @k(%a, %b, %c, %h)` | Start a [slice kernel](slice-kernels.md). Its signature declares all types and modes. Each scalar is captured for this launch. |
 | `wait %job` | Complete all task spans, check coverage and return the task's loans. |
 | `%v = shard.sum i64 %x` | Read each PID's part of the region or slice. Return one i64 sum per PID, including zero for an empty part. |
 | `shard.fill i64 %v to %x` | Fill each PID's part of the region or slice with its own value from a live full field. |
 | `%w = borrow.window RIGHT %x on PID` | Lend the range to the indicated logical process. RIGHT is `read`, `write` or `add`. |
 | `%s = window.load TYPE %w` | Copy a single word from a read window into a field of the same type. |
-| `%s = window.sum TYPE %w` | Sum a read window into a field belonging to its borrower. |
-| `%s = window.sum TYPE %w on all` | Broadcast the borrower's sum as a full field. |
+| `%s = reduce.OP TYPE %w` | Reduce a read window into a field belonging to its borrower. |
+| `%field, %s = reduce.OP TYPE %w on all` | Broadcast the result and bind an independent scalar. |
 | `window.put i64 K to %w` | Fill a write window with the literal K. |
-| `window.add TYPE ARG to %w` | Snapshot one `i64`, `f32` or `f64` value per contributor and queue it for each element of the additive window. |
+| `window.add TYPE ARG to %w` | Snapshot one `i64`, `float` or `double` value per contributor and queue it for each element of the additive window. |
 | `close %w` | Consume this handle. The last additive handle on the allocation commits the group and returns all its loans. |
 | `release %x` | Consume a complete, unloaned allocation. All allocations must be released before return. |
 
@@ -487,79 +505,37 @@ identical readers can then borrow a range across the old boundary.
 
 ### Bulk stencil
 
-In [one Jacobi step](../examples/jacobi.llo), the worker receives the
-sum of the two neighbors modulo 2^64. Changing the two allocation sizes
-from 16 to 1000000 runs the same statements on a million words.
+[One Jacobi step](../examples/jacobi.llo) reads two neighbors and writes
+one output per lane. An offset of −1 or +1 reads relative to `%index`.
+Outside the input view it supplies zero, even inside a larger allocation.
 
 ```llvm
-%j = launch @jacobi(i64 neighbors %x) write %y
-wait %j
-```
-
-The [floating example](../examples/jacobi-f64.llo) computes
-`(1 + (x[i-1] + x[i+1])) / 2`. The neighbor addition rounds once at the
-region precision, with positive zero beyond either end. The worker then
-performs its own operations. Reading element 7 gives `f0x4021000000000000`
-(8.5).
-
-```llvm
-%step = launch @jacobi(f64 neighbors %x) write %y
-wait %step
-```
-
-A two-parameter LLO worker can also read the element at the current
-index. [Heat diffusion](../examples/heat.llo) uses `%x` for both inputs.
-A leapfrog update can use the previous time level `%w` as its second input.
-
-```llvm
-define f64 @leapfrog(f64 %neighbors, f64 %previous) {
-  %value = fsub f64 %neighbors, %previous
-  ret f64 %value
+define kernel @step(read i64 %src, write i64 %dst) {
+  %left = load.offset i64 %src, -1
+  %right = load.offset i64 %src, 1
+  %sum = add i64 %left, %right
+  store i64 %sum to %dst
+  ret void
 }
+
 ; In @boot
-%j = launch @leapfrog(f64 neighbors %x, f64 %w) write %w
-wait %j
+%job = launch @step(%x, %y)
+wait %job
 ```
 
-The [two-region loop](../examples/leapfrog.llo) overwrites the previous
-value at its own index. The range worker loads it through the output
-pointer before storing the result. This uses one write loan for `%w`
-and one read loan for `%x`. Writing the source of `neighbors`, `left` or
-`right` is always rejected.
+The [floating example](../examples/jacobi-f64.llo) rounds the neighbor
+addition once at the region precision. [Leapfrog](../examples/leapfrog.llo)
+uses `inout` to read the previous value of the output at `%index`. No
+other lane may read that output. Absolute coordinates are explicit
+with `%absolute = add i64 %dst.base, %index`. Splitting a region changes
+the base. Crossing a rank boundary preserves the coordinate.
 
-The [SSH chain](../examples/ssh.llo) uses separate neighbors and a bond
-strength. The [wave step](../examples/wave.llo) uses both the current
-element and another time level. Both run as one launch per step.
-
-```llvm
-%hop = launch @hop(f64 left %x, f64 right %x, f64 %a) write %y
-wait %hop
-%update = launch @step(f64 neighbors %x, f64 %x, f64 %w) write %y
-wait %update
-```
-
-Use complete regions of equal length. Each declared argument type must
-match its parameter and the corresponding region type. All directional
-arguments share a single source with the output's element type. They
-take one read loan together. Each additional region argument reads its
-own element without messages, taking a read loan unless it is the output.
-The loans last through the same wait. Concurrent readers of inputs are
-allowed. Single-input integer `neighbors` requires at least two words.
-For a singleton in the other forms both exterior neighbors are zero.
-
-A multi-argument launch may also pass literals, `%index` and one uniform
-`i64`, `f32` or `f64` register, in any parameter position. Repeated uses
-of the register must have the same type. The index is absolute even
-on noncontiguous placements. For example,
-`launch @axpy(f64 %x, f64 %p, i64 %scale) write %y` reads two local
-words and sends no halos. The worker can convert `%scale` with
-`uitofp`. At least one input region must be distinct from the output.
-
-Neighbors follow logical array order even on a ring or grid. Each pair of
-adjacent nonempty shards on different ranks exchanges one word in each
-direction before the local worker starts. Same-rank neighbors use local
-loads. With `LLVOS_TRACE=1`, each remote endpoint reports the ticket,
-boundary index and peer.
+The compiler can lower a kernel that calls a pure worker directly to
+a range loop. In that representation, `--inspect --json` reports the
+worker operands in `argumentSources` and an absolute `indexOrigin` for
+the recognized base-plus-index expression. General kernels retain
+relative indexing. Neighbor transfers follow logical order across
+nonempty shards. A same-rank boundary uses local memory.
 
 The runtime calls a compiled range worker for each plain span and for
 each nonempty stencil interior. It evaluates the two edges with the scalar
@@ -597,7 +573,7 @@ ordinary ranges may progress independently. A new epoch gets a fresh identity.
 
 * `i64` uses addition modulo 2^64. Each rank can combine its own
   contributions before sending a partial to each owner.
-* For `f32` and `f64`, concatenate the contributions for one handle in
+* For `float` and `double`, concatenate the contributions for one handle in
   instruction order. Within an instruction use ascending logical PID.
   Reduce this single sequence with the [same tree as `reduce.add`](#floating-point-reduction-order).
   Each owner adds the resulting delta to each affected element once.
@@ -607,7 +583,7 @@ ordinary ranges may progress independently. A new epoch gets a fresh identity.
   A literal on an `on all` window contributes once **per PID**.
 
 [Gradient descent](../examples/gradient-descent.llo) collects one derivative
-per PID and uses a uniform `f64` register for the next iterate. A
+per PID and uses a uniform `double` register for the next iterate. A
 [slice argument with `add` access](slice-kernels.md#ownership-and-publication)
 instead supplies one distinct contribution per output index.
 

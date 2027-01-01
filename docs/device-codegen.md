@@ -1,6 +1,6 @@
 # Offline code generation and device contracts
 
-**v0.1.x is CPU-only.** No device inventory, driver, context, stream
+**This build is CPU-only.** No device inventory, driver, context, stream
 or physical GPU is needed or accessed by these commands. Development,
 CI and qualification in this series exclude GPU access on other hosts
 too. Use `--llvos-backend=cpu` to make the execution path explicit.
@@ -35,8 +35,8 @@ in spans of 257 and 256 on the same GPU. Both sums must equal **44870400**.
 Colab downloads `llvos-ptx-smoke.json` on success. On failure, open
 **Files** to retrieve the report before disconnecting. It records the
 emitter revision, hashes, device, driver, launch sizes and comparisons.
-Review it before sharing. This checks standalone kernels emitted from
-LLO 1. It leaves the LLO 2 runtime, event replay and one- and two-A100
+Review it before sharing. This checks standalone kernels emitted before
+the LLO 1 migration. It leaves the LLO 1 runtime, event replay and one- and two-A100
 acceptance tests in [#42](https://github.com/MGYamada/llvos-project/issues/42)
 open.
 
@@ -81,7 +81,7 @@ its own allocation. Use one dimension, 256 elements per group and
 
 | Entry | Parameters in order | Meaning |
 | --- | --- | --- |
-| `llvos_fill_ID` | `out, count, start, stride` | Write `worker(start + i * stride)`. For `%index` use the absolute first element and stride 1. A uniform fill uses stride 0. |
+| `llvos_fill_ID` | `out, count, start, stride` | Write `worker(start + i * stride)`. For `%dst.base + %index` use the absolute first element and stride 1. A uniform fill uses stride 0. |
 | `llvos_map_ID` | `out, count, input` | Read `input[i]` and write `worker(input[i])` into a distinct region. The read loan survives until the task wait. |
 
 All pointer and scalar slots are 64 bits. The checked worker has one
@@ -197,11 +197,13 @@ llvos --emit-object examples/hello.llo 3 1 \
   --target x86_64-unknown-linux-gnu -o "$work/rank-x86.o"
 ```
 
-This exports one specialized, position-independent `llvos_entry` object
+This exports one specialized, position-independent `llvos_entry_v1_1` object
 and `rank.o.json`. It requires compatible 64-bit host callbacks and MPI
 5.0. Use the target system's compiler, linker and sysroot. The minimal
 [callback harness](../tests/rank_object.c) works only for this example
-and projection. Run `cc tests/rank_object.c "$work/rank.o" -o "$work/check"`
+and projection. It checks the Runtime version and typed requirements
+before any callback. Include the generated `LLVOSABI.h` from the same
+build (installed under `include/llvos`). Run `cc -Ibuild/native/generated tests/rank_object.c "$work/rank.o" -o "$work/check"`
 and `"$work/check"` on a matching Linux ARM64 host.
 
 | Target | Object | Validation |
@@ -211,7 +213,7 @@ and `"$work/check"` on a matching Linux ARM64 host.
 | `x86_64-unknown-linux-gnu` | ELF x86-64 | Object header in CTest. Linked callback harness under QEMU on Linux ARM64 |
 
 For an independent cross-check, generate both Linux objects on macOS,
-then copy the objects and `tests/rank_object.c` to a Linux ARM64 host.
+then copy the objects, `build/native/generated/LLVOSABI.h` and `tests/rank_object.c` to a Linux ARM64 host.
 With GCC 14, a static x86-64 cross toolchain and QEMU user mode, run
 
 ```sh

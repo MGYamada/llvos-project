@@ -17,7 +17,7 @@ namespace {
 
 constexpr size_t maxObject = 128 * 1024 * 1024;
 constexpr size_t digestLength = 64;
-constexpr std::string_view magic = "LLVOS-ORC-1\n";
+constexpr std::string_view magic = "LLVOS-ORC-" LLVOS_ENTRY_NAME "\n";
 
 struct File {
     int fd;

@@ -23,8 +23,8 @@ def exercise(c):
     if sys.platform.startswith("linux"):
         check(Path("/dev/full").is_char_device(), "expected /dev/full")
         redirects.append(">/dev/full")
-    fixture = ROOT / "tests/fixtures/v0.1.0"
     source = ROOT / "examples/mixed.llo"
+    _, _, fixture = c.launch(c.build("mixed", source.read_text()), 2)
     # A dash-prefixed filename can still be passed explicitly as a path.
     (c.root / "-hello.llo").write_text(path.read_text())
     run([c.compiler, "./-hello.llo"], cwd=c.root, env=c.env)

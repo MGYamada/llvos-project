@@ -75,7 +75,7 @@ def changesOf (t : Trace) (e : Record) : List Change :=
   | "broadcast", [src, _, _] => [.use (.field src)]
   | "field-add", [a, b] => [.use (.field a), .use (.field b)]
   | "fp-field", [a, b, _, _] => [.use (.field a), .use (.field b)]
-  | "fp-begin", [src, _] => [.use (.field src)]
+  | "fp-begin", [src, _] | "max-begin", [src, _] => [.use (.field src)]
   -- Each stage owns fresh send and receive buffers. A slot may be
   -- reused at the next stride only after its own Waitall has cleared it.
   | "fp-stage", [stride, _, _] => [.take (.fpBuffers k stride) [.workers]]

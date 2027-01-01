@@ -105,7 +105,9 @@ def use (defs : Defs) (idx : Index) (block pos : Nat) (ty : Ty) (v : Value) :
 
 def legal (boot : Bool) : Expr → Bool
   | .binary op b _ y =>
-    if op == .lshr || op == .ashr || op == .shl then
+    if op == .udiv || op == .urem then
+      b == 64 && (match y with | .lit n => n != 0 | _ => false)
+    else if op == .lshr || op == .ashr || op == .shl then
       match y with
       | .lit amount => amount.toNat < b
       | .reg .. => false
@@ -132,6 +134,7 @@ def operands (g : Graph) (idx : Index) (defs : Defs) (boot : Bool)
     for (_, e) in b.body, k in [1:b.body.size+1] do
       unless legal boot e do
         let reason := match e with
+          | .binary .udiv .. | .binary .urem .. => "division requires a nonzero i64 literal divisor"
           | .binary op bits _ (.reg _) => s!"{repr op} requires a literal shift count in 0..{bits-1}"
           | .binary op bits _ (.lit n) => s!"{repr op} shift count {n} is outside 0..{bits-1}"
           | .cast .. => "invalid cast"
@@ -148,12 +151,16 @@ def operands (g : Graph) (idx : Index) (defs : Defs) (boot : Bool)
     | _ => pure ()
 
 /-- The same admission is used when decoding a saved graph. -/
-def validate (g : Graph) (boot := false) (input := ScalarType.i64) (output := ScalarType.i64) :
+def validateInputs (g : Graph) (boot : Bool) (inputs : Array ScalarType) (output : ScalarType) :
     Except String Index := do
   let idx ← index g
-  let defs ← infer g (if boot then 3 else 1) input
+  let defs ← inferInputs g inputs
   unless phisOK g idx defs do throw "phi inputs must match predecessor edges, types and dominance"
   operands g idx defs boot output
   return idx
+
+def validate (g : Graph) (boot := false) (input := ScalarType.i64) (output := ScalarType.i64) :
+    Except String Index :=
+  validateInputs g boot (Array.replicate (if boot then 3 else 1) input) output
 
 end LLVOS.SSA

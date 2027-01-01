@@ -1,3 +1,4 @@
+llo 1
 ; Sum square roots in 256 blocks of 256 elements with one read instruction.
 system @cells = ring 5
 
@@ -10,19 +11,26 @@ entry:
   ret double %y
 }
 
+define kernel @sample.each(write double %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call double @sample(i64 %absolute)
+  store double %result to %dst
+  ret void
+}
+
 define llo @boot() {
 entry:
-  %f = alloc f64 65536 across all
-  %t = launch @sample(i64 %index) write %f
+  %f = alloc double 65536 across all
+  %t = launch @sample.each(%f)
   wait %t
   br label %read
 read:
   %k = phi i64 [ 0, %entry ], [ %next, %read ]
   %first = mul i64 %k, 256
   %w = borrow.window read %f from %first count 256 on 0
-  %s = window.sum f64 %w
+  %s = reduce.fadd double %w
   close %w
-  print f64 %s
+  print double %s
   release %s
   %next = add i64 %k, 1
   %more = icmp ult i64 %next, 256

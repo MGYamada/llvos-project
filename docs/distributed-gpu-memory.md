@@ -7,7 +7,7 @@ implemented code generation, ownership proofs and synthetic event checks.
 
 ## Release boundary
 
-**v0.1.x stays CPU-only.** Development, CI and release checks exclude
+**The current build is CPU-only.** Development, CI and release checks exclude
 physical device discovery, CUDA context creation and kernel execution
 on local and remote GPUs. CPU reference execution, proofs, replay,
 LLVM verification, PTX and Tile IR generation and offline assembly are
@@ -23,10 +23,10 @@ revision, commands, hardware and tool versions, actual route, transfer
 records, output comparisons and replay logs. A CPU fallback, a skipped
 test, a simulated receipt or a compiled artifact leaves this gate open.
 
-The [LLO 2 migration policy](llo-2.ja.md) preserves the absolute logical
+The [LLO 1 specification](llo-1.ja.md) preserves the absolute logical
 indices required by #42. The kernel computes each one as `%dst.base`
 plus the slice-relative `%index`. Changing the MPI partition or the GPU
-block size must leave the result unchanged. Compare the same LLO 2 program
+block size must leave the result unchanged. Compare the same LLO 1 program
 on the CPU reference, native CPU and required NVPTX paths. Capture fresh
 traces for each run with the matching generation of the replay tools.
 

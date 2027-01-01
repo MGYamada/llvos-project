@@ -109,6 +109,7 @@ private def kind : MemoryOp → String
   | .borrow .. => "window"
   | .close .. => "close"
   | .free .. => "release"
+  | .maximum .. => "maximum"
   | .sum .. => "sum"
   | .put .. => "put"
   | .add .. => "add"

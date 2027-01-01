@@ -55,9 +55,9 @@ def block_windows(c):
     out, _, capture = c.launch(loop, 3)
     flat = source.split("  br label %read")[0] + "".join(
         f"""  %w{k} = borrow.window read %f from {k * 256} count 256 on 0
-  %s{k} = window.sum f64 %w{k}
+  %s{k} = reduce.fadd double %w{k}
   close %w{k}
-  print f64 %s{k}
+  print double %s{k}
   release %s{k}
 """ for k in range(256)) + source.split("done:\n")[1]
     path = c.root / "unrolled.llo"
@@ -83,20 +83,34 @@ def block_windows(c):
 
     # Split at a non-shard boundary. The actual interval [254,324)
     # crosses two owners. The first two words qualify for messages.
-    view = """system @s = ring 3
+    view = """llo 1
+system @s = ring 3
+define kernel @identity.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @identity(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
 entry:
   %a = alloc i64 768 across all
-  %t = launch @identity(i64 %index) write %a
+  %t = launch @identity.each(%a)
   wait %t
   %lo, %hi = split %a at 10
   %off = add i64 240, 4
   %w = borrow.window read %hi from %off count 70 on 2
-  %other = launch @fill(i64 3) write %lo
-  %x = window.sum i64 %w on all
+  %other = launch @fill.each(%lo, 3)
+  %x.field, %x = reduce.add i64 %w on all
   close %w
   wait %other
-  print i64 %x
+  print i64 %x.field
   %b = merge %lo, %hi
   release %b
   ret void
@@ -116,10 +130,10 @@ entry:
         check(values(out) == [sum(range(254, 324))]*3 and "route=" + route in log, log)
 
     one = view.replace("240, 4", "757, 0").replace("count 70", "count 1").replace(
-        "window.sum i64 %w on all", "window.load i64 %w")
+        "%x.field, %x = reduce.add i64 %w on all", "%x.field = window.load i64 %w")
     out, _, _ = c.launch(c.build("last", one), 4)
     check(values(out) == [767], out)
-    bad(c, view.replace("write %lo", "write %hi"), "conflicts")
+    bad(c, view.replace("(%lo, 3)", "(%hi, 3)"), "conflicts")
     bad(c, view.replace("240, 4", "%rank, 4"), "rank-dependent window offset")
     bad(c, view.replace("%off count", "%missing count"), "uniform i64")
     line = next(i for i, s in enumerate(view.splitlines(), 1) if " from %" in s)
@@ -153,7 +167,8 @@ entry:
 
 
 def entry_blocks(c):
-    negative_zero = """define llo @boot() {
+    negative_zero = """llo 1
+define llo @boot() {
 entry:
   %flag = icmp eq i8 -0, 0
   br i1 %flag, label %yes, label %no
@@ -171,30 +186,33 @@ no:
     bad(c, negative_zero.replace("-0", "-129"), "exceeds")
 
     fixture = ROOT / "tests/fixtures/abi8-control"
-    source = (fixture / "replica.llo").read_text()
+    source = (fixture.parent / "replica.llo").read_text()
     image = c.build("replica", source)
     out, _, fresh = c.launch(image, 1)
     check(values(out) == [4, 4], out)
     embedded = (fresh / "rank-0.llvproto").read_text().splitlines()[2]
     check("program" in json.loads(embedded), embedded)
-    # The archived graph contains flow events. A new run of the same source
-    # can use a field argument and has a straight-line image.
     for command in ("protocol", "window", "lifetime"):
-        run([c.compiler, f"--check-{command}-trace", image[0], 1, fixture], env=c.env)
-    for capture in (fixture, fresh):
-        report, _ = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"], env=c.env)
-        check(("control path matched" in report) == (capture == fixture), report)
+        run([c.compiler, f"--check-{command}-trace", image[0], 1, fixture], env=c.env, success=False)
+    run([c.compiler, "--check-traces", image[0], 1, fresh, "--lifetime"], env=c.env)
     other = c.root / "changed.llo"
     other.write_text(source.replace("i64 2", "i64 3"))
-    _, error = run([c.compiler, "--check-traces", other, 1, fixture], env=c.env, success=False)
+    _, error = run([c.compiler, "--check-traces", other, 1, fresh], env=c.env, success=False)
     check("different program image" in error, error)
 
-    implicit = """define llo @boot() {
+    implicit = """llo 1
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
+define llo @boot() {
   %buf = alloc i64 4 across all
-  %job = launch @fill(i64 %size) write %buf
+  %job = launch @fill.each(%buf, %size)
   wait %job
   %w = borrow.window read %buf on 0
-  %sum = window.sum i64 %w
+  %sum = reduce.add i64 %w
   close %w
   print i64 %sum
   release %buf
@@ -205,11 +223,11 @@ no:
     out, _, capture = c.launch(image, 3)
     check(values(out) == [12], out)
     explicit = c.root / "explicit.llo"
-    explicit.write_text(implicit.replace("{\n", "{\nentry:\n"))
+    explicit.write_text(implicit.replace("@boot() {\n", "@boot() {\nentry:\n"))
     run([c.compiler, "--check-traces", explicit, 3, capture, "--lifetime"], env=c.env)
     for text in (implicit, explicit.read_text()):
         bad(c, text.replace("%size", "%rank"), "rank-dependent worker input")
-    print("Single-block launch, ABI 8 graph and straight-line replay passed", flush=True)
+    print("Single-block launch, old graph rejection and straight-line replay passed", flush=True)
 
 
 def loans(c, assembler):
@@ -233,9 +251,9 @@ def loans(c, assembler):
     bad(c, source.replace("wait %job", "wait %x"))
     bad(c, separate.replace("  wait %y\n", ""))
     bad(c, source.replace("%a = alloc", "%b = alloc i64 8 across all\n  %a = alloc")
-        .replace("5) write %a", "5) write %b"), "invariant")
+        .replace("(%a, 5)", "(%b, 5)"), "invariant")
     sliced = source.replace("  %g =", "  %l, %r = split %a at 4\n  %g =")
-    bad(c, sliced.replace("2) write %a", "2) write %l").replace("5) write %a", "5) write %r"),
+    bad(c, sliced.replace("(%a, 2)", "(%l, 2)").replace("(%a, 5)", "(%r, 5)"),
         "invariant")
     bad(c, source.replace("[ %y, %five ]", "[ %x, %two ]"), "predecessor")
     bad(c, source.replace("label %five", "label %nowhere"))
@@ -272,7 +290,7 @@ done:""")
                 check(ids == list(range(1, n + 1)), (kind, life))
     bad(c, loop.replace("  %next =", "  %leak = alloc i64 8 across all\n  %next ="), "invariant")
     bad(c, loop.replace("  %first =", "  %lo, %hi = split %buf at 4\n  %first =")
-        .replace("2) write %buf", "2) write %lo").replace("5) write %buf", "5) write %hi"))
+        .replace("(%buf, 2)", "(%lo, 2)").replace("(%buf, 5)", "(%hi, 5)"))
     # Keep the loop-carried resource and SSA value live across the usual 512-op boundary.
     extra = "\n".join(f"  %t{i} = spawn @identity(i64 {i}) on all\n  %v{i} = wait %t{i}\n  release %v{i}"
                       for i in range(172))
@@ -285,7 +303,8 @@ done:""")
 
 
 def switches(c, assembler):
-    source = """define llo @boot() {
+    source = """llo 1
+define llo @boot() {
   switch i64 %size, label %other [
     i64 1, label %small
     i64 2, label %small
@@ -359,12 +378,13 @@ def feedback(c, assembler):
             check(args == history, (n, rank, history, args))
             check(sum(e.startswith("reduce ") for e in trace) == len(history) - 1, trace)
     bad(c, source.replace("[ %size, %entry ]", "[ %rank, %entry ]"), "rank-dependent worker input")
-    bad(c, source.replace("launch @fill(i64 %final)", "launch @fill(i64 %below)"), "dominance")
+    bad(c, source.replace("launch @fill.each(%buffer, %final)", "launch @fill.each(%buffer, %below)"), "dominance")
     print("Replicated runtime feedback into spawn and launch with early exits passed", flush=True)
 
 
 def moving_rights(c):
-    program = """system @ring = ring 3
+    program = """llo 1
+system @ring = ring 3
 define llo @boot() {
 entry:
   %alone = icmp eq i64 %size, 1
@@ -394,7 +414,7 @@ join:
     bad(c, program.replace("  %out = wait %request\n  release %input",
                            "  release %input\n  %out = wait %request"))
     # Both incoming tickets include an implicit read at the preceding site.
-    launch = "launch @jacobi(i64 neighbors %x) write %y"
+    launch = "launch @jacobi.each(%x, %y)"
     jacobi = example("jacobi").replace(f"  %j = {launch}", f"""  %one = icmp eq i64 %size, 1
   br i1 %one, label %left, label %right
 left:
@@ -410,7 +430,8 @@ merge:
         check(values(c.launch(image, n)[0]) == [checksum(16)], n)
     # Keep a closed contributor's loan alive across the back edge, then
     # select the final read handle using a linear phi at a second join.
-    windows = """define llo @boot() {
+    windows = """llo 1
+define llo @boot() {
 entry:
   %a = alloc i64 4 across all
   %w = borrow.window add %a on 0
@@ -436,7 +457,7 @@ right:
   br label %done
 done:
   %read = phi window [ %l, %left ], [ %r, %right ]
-  %sum = window.sum i64 %read
+  %sum = reduce.add i64 %read
   print i64 %sum
   close %read
   release %a
@@ -453,7 +474,17 @@ done:
 
 
 def region_swap(c):
-    source = """define llo @boot() {
+    source = """llo 1
+define kernel @identity.each(read i64 %src, write i64 %dst) {
+  %left = load.offset i64 %src, -1
+  %right = load.offset i64 %src, 1
+  %sum = add i64 %left, %right
+  %result = call i64 @identity(i64 %sum)
+  store i64 %result to %dst
+  ret void
+}
+
+define llo @boot() {
 entry:
   %a = alloc i64 8 across all
   %b = alloc i64 8 across all
@@ -462,7 +493,7 @@ l:
   %x = phi region [ %a, %entry ], [ %y, %l ]
   %y = phi region [ %b, %entry ], [ %x, %l ]
   %i = phi i64 [ 0, %entry ], [ %i1, %l ]
-  %j = launch @identity(i64 neighbors %x) write %y
+  %j = launch @identity.each(%x, %y)
   wait %j
   %i1 = add i64 %i, 1
   %c = icmp ult i64 %i1, 4
@@ -473,9 +504,13 @@ d:
   ret void
 }
 """
-    seeded = source.replace("  br label %l", "  %seed = launch @identity(i64 %index) write %a\n"
+    seeded = source.replace("define llo", """define kernel @seed(write i64 %dst) {
+  store i64 %index to %dst
+  ret void
+}
+define llo""").replace("  br label %l", "  %seed = launch @seed(%a)\n"
                            "  wait %seed\n  br label %l").replace("  release %x", """  %w = borrow.window read %y on 0
-  %s = window.sum i64 %w
+  %s = reduce.add i64 %w
   close %w
   print i64 %s
   release %x""")
@@ -489,15 +524,16 @@ d:
             out, _, _ = c.launch(image, ranks)
             check(values(out) == [sum(xs)], out)
     bad(c, source.replace("[ %x, %l ]", "[ %y, %l ]"), "duplicate linear phi input")
-    no_task = source.replace("  %j = launch @identity(i64 neighbors %x) write %y\n  wait %j\n", "")
-    for allocation in ["alloc i64 9", "alloc.shared i64 8", "alloc f64 8"]:
+    no_task = source.replace("  %j = launch @identity.each(%x, %y)\n  wait %j\n", "")
+    for allocation in ["alloc i64 9", "alloc.shared i64 8", "alloc double 8"]:
         bad(c, no_task.replace("%b = alloc i64 8", "%b = " + allocation), "invariant")
     borrow = no_task.replace("  br label %l", "  %w = borrow.window read %a on 0\n  br label %l")
     bad(c, borrow.replace("  release %x", "  close %w\n  release %x"), "loan")
 
 
 def launch_locations(c):
-    source = """define llo @boot() {
+    source = """llo 1
+define llo @boot() {
 entry:
   %t = spawn @identity(i64 7) on 0
   %v = wait %t
@@ -517,7 +553,7 @@ join:
     for option in ("--run-ref", "--emit-protocol", "--emit-windows", "--emit-llvm"):
         args = [] if option == "--run-ref" else [0]
         _, err = run([c.compiler, option, path, 2, *args], env=c.env, success=False)
-        check(f"{path}: line 8:" in err and "%peek" in err and "%v" in err
+        check(f"{path}: line 9:" in err and "%peek" in err and "%v" in err
               and "rank 1 cannot read PID 0 in block 1" in err, err)
     _, log, _ = c.launch(image, 2, reject="cannot read PID 0")
     check("llvos --run-ref FILE.llo 2" in log and "original .llo" in log and "LLVOS_PLACEMENT" in log, log)
@@ -531,14 +567,15 @@ join:
     renamed.write_text(source.replace("on 0\n  %v", "on all\n  %v")
                        .replace("  %x =", "  %first = extract i64 %v on 1\n  %x ="))
     _, err = run([c.compiler, "--run-ref", renamed, 2], env=c.env, success=False)
-    check("line 9:" in err and "cannot read PID 0" in err, err)
+    check("line 10:" in err and "cannot read PID 0" in err, err)
     choice = ROOT / "examples/decision.llo"
     _, err = run([c.compiler, "--run-ref", choice, 2], env=c.env, success=False)
-    check(f"{choice}: line 4:" in err and "%choice" in err and "outside MPI world" in err, err)
+    check(f"{choice}: line 5:" in err and "%choice" in err and "outside MPI world" in err, err)
 
 
 def admission(c):
-    source = """define llo @boot() {
+    source = """llo 1
+define llo @boot() {
 entry:
   %one = icmp eq i64 %size, 1
   br i1 %one, label %left, label %right
@@ -585,7 +622,7 @@ private:
   br label %join
 join:
 """
-    begin, end = "define llo @boot() {\nentry:\n", "  ret void\n}\n"
+    begin, end = "llo 1\ndefine llo @boot() {\nentry:\n", "  ret void\n}\n"
     dist = "  %all = alloc i64 8 across all\n  release %all\n"
     # Rank 1 can already own its 32 bytes when rank 0 still holds 64.
     before = c.build("before", begin + pre + dist + end)
@@ -705,8 +742,12 @@ def decisions(c, assembler):
     bad(c, source.replace("  %got =", "  %twiceGot = receive i1 %choice\n  %got ="), "duplicate")
     bad(c, source.replace("  %got =", "  %leak = reduce.add i64 %values\n  %got ="))
     # A receipt never completes an unrelated task.
-    bad(c, source.replace("  %job =", "  %buf = alloc i64 8 across all\n"
-        "  %t = launch @fill(i64 1) write %buf\n  %job ="))
+    bad(c, source.replace("define llo", """define kernel @seed(write i64 %dst) {
+  store i64 1 to %dst
+  ret void
+}
+define llo""").replace("  %job =", "  %buf = alloc i64 8 across all\n"
+        "  %t = launch @seed(%buf)\n  %job ="))
     print("Runtime reductions, PID-less rank, receive/sync ordering and tamper detection passed", flush=True)
 
 

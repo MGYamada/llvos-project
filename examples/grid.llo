@@ -1,3 +1,4 @@
+llo 1
 ; Row-major PID order. The four tickets name outgoing directions.
 system @mesh = grid 2 3
 
@@ -30,7 +31,7 @@ define llo @boot() {
   window.add i64 %north to %add
   close %add
   %read = borrow.window read %dx on 0
-  %check = window.sum i64 %read
+  %check = reduce.add i64 %read
   close %read
   print i64 %check
   release %dx

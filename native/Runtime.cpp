@@ -1,4 +1,5 @@
 #include "Runtime.hpp"
+#include "LLVOSABI.h"
 #include "Memory.hpp"
 #include <algorithm>
 #include <cfenv>
@@ -151,7 +152,7 @@ static void printField(Runtime *rt, Word site, Word type) {
         require(rt->world.stdoutOpen, "cannot write results to closed stdout");
         for (auto [pid, value] : values) {
             checkBits(type, value);
-            const int written = type == 0
+            const int written = type == LLVOS_TYPE_I64
                 ? std::printf("rank=%d pid=%" PRIu64 " site=%" PRIu64 " result=%" PRIu64 "\n",
                               rt->world.rank, pid, site, value)
                 : std::printf("rank=%d pid=%" PRIu64 " site=%" PRIu64 " result=f0x%0*" PRIx64 "\n",
@@ -357,7 +358,7 @@ static Bits calculate(Bits x, Bits y, Word op) {
     Float a, b;
     std::memcpy(&a, &x, sizeof(a));
     std::memcpy(&b, &y, sizeof(b));
-    const Float result = op == 0 ? a + b : a * b;
+    const Float result = op == LLVOS_FIELD_ADD ? a + b : a * b;
     if (std::isnan(result)) {
         if constexpr (sizeof(Bits) == 4) return UINT32_C(0x7fc00000);
         else return UINT64_C(0x7ff8000000000000);
@@ -367,8 +368,22 @@ static Bits calculate(Bits x, Bits y, Word op) {
     return bits;
 }
 
+// Order non-NaN IEEE encodings directly. This also orders -0 before
+// +0 and never quiets a signaling NaN on an unpaired leaf.
+Word maximumWord(Word x, Word y, Word type) {
+    if (!type) return std::max(x, y);
+    checkBits(type, x);
+    checkBits(type, y);
+    const Word sign = type == f32 ? UINT32_C(0x80000000) : UINT64_C(0x8000000000000000);
+    const Word inf = type == f32 ? UINT32_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
+    if ((x & ~sign) > inf || (y & ~sign) > inf)
+        return type == f32 ? UINT32_C(0x7fc00000) : UINT64_C(0x7ff8000000000000);
+    if ((x ^ y) & sign) return (x & sign) ? y : x;
+    return (x & sign) ? std::min(x, y) : std::max(x, y);
+}
+
 Word fieldOp(Word x, Word y, Word type, Word op) {
-    if (type == 0) return x + y;
+    if (type == LLVOS_TYPE_I64) return x + y;
     if (type == f32) {
         checkBits(type, x);
         checkBits(type, y);
@@ -385,7 +400,7 @@ static void fieldAdd(Runtime *rt, Word step, Word dest, Word left, Word right, W
             right = rt->flow.lookup(right);
             dest = rt->flow.issue(dest);
         }
-        require(type <= f64 && (op == 0 || (type && op == 1)), "invalid field operation");
+        require(type <= f64 && (op == LLVOS_FIELD_ADD || (type && op == LLVOS_FIELD_MUL)), "invalid field operation");
         const auto &life = rt->world.lifetimeTrace;
         if (type) life.event("fp-field", step, dest, left, right, type, op);
         else life.event("field-add", step, dest, left, right);
@@ -410,8 +425,8 @@ struct TreePair {
 };
 
 template<class Bits>
-static void fpReduce(Runtime *rt, Word step, Word dest, Word src, Word root, Word type,
-                     const Word *table, Word stages) {
+static void pairReduce(Runtime *rt, Word step, Word dest, Word src, Word root, Word type,
+                       const Word *table, Word stages, bool maximum) {
     const auto &trace = rt->world.protocolTrace;
     const auto &life = rt->world.lifetimeTrace;
     const int rank = rt->world.rank;
@@ -420,12 +435,13 @@ static void fpReduce(Runtime *rt, Word step, Word dest, Word src, Word root, Wor
     constexpr int tag = 4;
     require(stages <= 64 && (stages != 0) == (table != nullptr), "invalid reduction stages");
     // Never mutate the input field: another exchange can still hold a loan.
+    if (maximum) trace.event("max-begin", step, dest, src, type);
     auto partials = std::make_shared<Field>(*rt->fields.at(src));
     for (const auto &[pid, value] : *partials) {
         checkBits(type, value);
         trace.event("fp-term", step, dest, src, pid, value);
     }
-    life.event("fp-begin", step, dest, src, type);
+    life.event(maximum ? "max-begin" : "fp-begin", step, dest, src, type);
     for (Word k = 0; k < stages; ++k) {
         const Word stride = Word{1} << k;
         // Left PIDs are multiples of twice the stride. Build the mask
@@ -494,9 +510,9 @@ static void fpReduce(Runtime *rt, Word step, Word dest, Word src, Word root, Wor
             if (a == rank) {
                 auto &lhs = partials->at(left);
                 const Word rhs = b == rank ? partials->at(right) : wire[next++];
-                const Word sum = fieldOp(lhs, rhs, type, 0);
-                trace.event("fp-add", step, dest, stride, left, right, lhs, rhs, sum);
-                lhs = sum;
+                const Word result = maximum ? maximumWord(lhs, rhs, type) : fieldOp(lhs, rhs, type, LLVOS_FIELD_ADD);
+                trace.event(maximum ? "max-pair" : "fp-add", step, dest, stride, left, right, lhs, rhs, result);
+                lhs = result;
             }
         }
         partials->retire(stride, n - receives);
@@ -518,9 +534,13 @@ static void reduce(Runtime *rt, Word step, Word dest, Word src, Word root, Word 
             dest = rt->flow.issue(dest);
         }
         require(root < static_cast<Word>(rt->world.size), "invalid reduction root");
-        if (type == f32) return fpReduce<uint32_t>(rt, step, dest, src, root, type, table, stages);
-        if (type == f64) return fpReduce<uint64_t>(rt, step, dest, src, root, type, table, stages);
-        require(type == 0 && !table && !stages, "invalid integer reduction descriptor");
+        const bool maximum = type >= maximumBase;
+        if (maximum) type -= maximumBase;
+        require(type <= f64, "invalid reduction type");
+        if (type == f32) return pairReduce<uint32_t>(rt, step, dest, src, root, type, table, stages, maximum);
+        if (type == f64 || maximum)
+            return pairReduce<uint64_t>(rt, step, dest, src, root, type, table, stages, maximum);
+        require(type == LLVOS_TYPE_I64 && !table && !stages, "invalid integer reduction descriptor");
         const auto &trace = rt->world.protocolTrace;
         Word local = 0, total = 0;
         for (const auto &[pid, value] : *rt->fields.at(src)) {
@@ -599,7 +619,7 @@ static Word control(Runtime *rt, Word op, Word id, Word value, const Word *data,
         auto &f = rt->flow;
         const auto &trace = rt->world.protocolTrace;
         switch (op) {
-        case 0:
+        case LLVOS_CONTROL_BLOCK:
             if (!f.active) {
                 require(id == 0, "control did not start at entry");
                 f.sites.assign(value, UINT64_MAX);
@@ -607,7 +627,7 @@ static Word control(Runtime *rt, Word op, Word id, Word value, const Word *data,
             }
             trace.event("flow-block", rt->pc, id);
             break;
-        case 1: {
+        case LLVOS_CONTROL_EDGE: {
             trace.event("flow-edge", rt->pc, id, value);
             if (!count) break;
             require(data && data[0] < count && (count - data[0] - 1) % 2 == 0, "invalid phi descriptor");
@@ -617,30 +637,30 @@ static Word control(Runtime *rt, Word op, Word id, Word value, const Word *data,
             for (Word i = data[0] + 1, j = 0; i < count; i += 2) f.sites.at(data[i+1]) = inputs[j++];
             break;
         }
-        case 2:
+        case LLVOS_CONTROL_FINISH:
             trace.event("flow-ret", rt->pc, id);
             break;
-        case 3: {
+        case LLVOS_CONTROL_READ: {
             const Word site = f.lookup(id);
             const Word x = value == UINT64_MAX ? f.replica : rt->fields.at(site)->at(value);
             trace.event("flow-read", rt->pc, site, value, x);
             return x;
         }
-        case 4: {
+        case LLVOS_CONTROL_PRINT: {
             const Word site = f.lookup(id);
             printField(rt, site, value);
             trace.event("flow-print", rt->pc, site);
             break;
         }
-        case 5: case 6:
-            return f.choose(rt->world, rt->pc, op == 5, id, value, data, count);
-        case 7:
-            require(f.argumentSite == UINT64_MAX && id < f.sites.size(), "invalid argument site");
+        case LLVOS_CONTROL_DECIDE: case LLVOS_CONTROL_RECEIVE:
+            return f.choose(rt->world, rt->pc, op == LLVOS_CONTROL_DECIDE, id, value, data, count);
+        case LLVOS_CONTROL_ARGUMENT:
+            require((f.argumentSite == UINT64_MAX || f.argumentSite == id) && id < f.sites.size(), "invalid argument site");
             f.argumentSite = id;
-            f.argument = value;
+            f.arguments.push_back(value);
             trace.event("flow-argument", rt->pc, id, value);
             break;
-        case 12: {
+        case LLVOS_CONTROL_READRANGE: {
             require(!f.readRange && data && count == 5 && id < f.sites.size(),
                     "invalid dynamic read site");
             const Word first = data[0], length = data[1], words = data[2], line = data[3];
@@ -663,9 +683,9 @@ static Word control(Runtime *rt, Word op, Word id, Word value, const Word *data,
             trace.event("flow-window", rt->pc, id, visit, value, first + value, words);
             break;
         }
-        case 8: case 9: case 10: case 11:
+        case LLVOS_CONTROL_ALLOC: case LLVOS_CONTROL_STORE: case LLVOS_CONTROL_LOAD: case LLVOS_CONTROL_FREE:
             return f.scratch(rt->world, rt->pc, op, id, count, value);
-        case 13: return f.rejected;
+        case LLVOS_CONTROL_REJECTED: return f.rejected;
         default: throw std::runtime_error("invalid control operation");
         }
         return 0;
@@ -673,7 +693,8 @@ static Word control(Runtime *rt, Word op, Word id, Word value, const Word *data,
 }
 
 void Runtime::execute(Entry entry) {
-    entry(this, spawn, wait, exchange, reduce, show, release, memoryOp, fieldAdd, broadcast, control);
+    require(entry(llvos_supports, this, spawn, wait, exchange, reduce, show, release, memoryOp,
+                  fieldAdd, broadcast, control) == 1, "unsupported rank ABI or operation");
     if (flow.rejected) {
         for (auto &[site, group] : pending) progress(pc, site, group, true);
         pool.join();

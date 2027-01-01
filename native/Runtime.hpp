@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RankTrace.hpp"
+#include "LLVOSABI.h"
 
 #include <mpi.h>
 #if MPI_VERSION != 5 || MPI_SUBVERSION != 0
@@ -31,7 +32,10 @@ using EdgeWorker = void (*)(Word *, Word, Word, Word, Word, const Word *const *,
 using RangeWorker = void (*)(Word *, const Word *, Word, Word, Word, const Word *const *, Word);
 Word fieldOp(Word x, Word y, Word type, Word op);
 
-constexpr Word f32 = 1, f64 = 2;
+constexpr Word f32 = LLVOS_TYPE_F32, f64 = LLVOS_TYPE_F64;
+// Reduction descriptors 0..2 denote sum, 3..5 denote maximum.
+constexpr Word maximumBase = LLVOS_MAXIMUM_BASE;
+Word maximumWord(Word x, Word y, Word type);
 
 [[noreturn]] void fatal(const char *reason);
 void mpi(int error);
@@ -165,7 +169,8 @@ struct Control {
     bool active = false;
     Word next = 0;
     Word replica = 0;
-    Word argumentSite = UINT64_MAX, argument = 0;
+    Word argumentSite = UINT64_MAX;
+    std::vector<Word> arguments;
     struct ReadRange {
         Word slot, offset, count, shortLimit;
     };
@@ -190,7 +195,8 @@ struct Control {
 };
 
 using ControlFn = Word (*)(Runtime *, Word, Word, Word, const Word *, Word);
-using Entry = void (*)(
+using Entry = Word (*)(
+    Word (*)(Word, const Word *, Word),
     Runtime *,
     void (*)(Runtime *, Word, Word, Worker, const Word *, Word, Word, Word, Word),
     void (*)(Runtime *, Word, Word, Word, Word, Word),

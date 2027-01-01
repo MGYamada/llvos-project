@@ -1,19 +1,21 @@
 # LLVM input and runtime control
 
 LLVOS uses the same input rules for `.ll` and `.llo`. The choice of entry
-point determines how a module runs.
+point determines how a module runs. Begin every distributed source with
+`llo 1`, including a module containing both LLVM and `@boot`. A separate
+LLVM library needs no declaration.
 
 | Input | Check | Execution |
 | --- | --- | --- |
 | Ordinary LLVM text, including a library | LLVM 23.1.7 assembler and verifier | Link the module's own `@main` for the host |
 | LLO with `define llo @boot()` or `define llo @boot(i64 %N)` | Lean process, ownership and protocol checks | Lean reference or a distributed MPI executable |
 | Both LLVM definitions and an LLO entry | LLVM checks the ordinary portion. Lean also checks imported workers and `@boot`. | The distributed entry runs, even with a function named `@main` |
-| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical ABI 8, 9 or 10 image and derives the shared-memory requirements. | Reference execution, MPI with `llvos-lli` or a linked launcher |
+| [Distributed bitcode or its disassembly](toolchain.md#bitcode-format) | LLVM verifies the module. Lean rechecks the canonical generation 1, Image 1 template and derives the shared-memory requirements. | Reference execution, MPI with `llvos-lli` or a linked launcher |
 
 For the native build, the same input selection applies to `--check`,
 `--run-ref`, rank IR inspection, replay and executable generation. A
-stored single-block program retains its recorded representation. The
-container version and JIT policy live outside the image compared by replay.
+stored program carries its ordered parameter list, including the empty
+list. Replay checks the logical execution independently of JIT policy.
 Whole-program bitcode currently contains one distributed entry. Linking
 several distributed modules or distributed object files is outside this scope.
 
@@ -66,7 +68,7 @@ and an LLO entry. Try the same function on both paths.
 
 ```sh
 work=$(mktemp -d)
-sed '/^define llo /,$d' examples/llvm-worker.llo > "$work/host.ll"
+sed '/^llo 1$/d; /^define kernel /,$d' examples/llvm-worker.llo > "$work/host.ll"
 llvos "$work/host.ll" -o "$work/host"
 status=0
 "$work/host" || status=$?
@@ -87,9 +89,10 @@ LLVM module. The [importer](../LLVOS/SSA/Inline.lean) reads canonical
 `llvm-dis` output for the functions called by `spawn` or `launch`.
 Unrelated functions remain subject to the ordinary LLVM verifier.
 
-* Imported functions take one argument and return one value. Each can
-  be `i64`, `float` (LLO `f32`) or `double` (LLO `f64`). Direct calls
-  to compatible definitions in the same module can be inlined. Formal
+* An imported worker takes one or more arguments and returns one value.
+  Each can be `i64`, `float` (LLO `float`) or `double` (LLO `double`).
+  An element `launch` supplies the arguments in declaration order.
+  `spawn` and direct calls to inlined helpers still take one argument. Formal
   parameters and local names are fresh for each call. Quoted LLVM
   parameters, registers and labels may contain spaces and punctuation.
   A continuation
@@ -100,7 +103,9 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
   `add`, `sub`, `mul`, bitwise `and`, `or`, `xor`, constant-count
   `shl`, `lshr`, `ashr`, signed and unsigned `icmp` predicates,
   `select`, `trunc`, `zext` and `sext`. A shift amount must be less
-  than the operand width. LLVM `icmp` produces `i1`. Existing LLO
+  than the operand width. In a distributed worker or boot block, `udiv i64`
+  and `urem i64` require a nonzero literal divisor. A slice kernel can
+  also check a dynamic divisor before publishing any output. LLVM `icmp` produces `i1`. Existing LLO
   `eq` and `ult` still produce `i64` values 0 and 1.
 * Floating computations include `fadd`, `fsub`, `fmul`, `fdiv`, `uitofp`
   from `i64`, `fpext`, `fptrunc` and the scalar intrinsics
@@ -182,7 +187,7 @@ are not copied into the image.
 ## Boot parameters
 
 Declare read-only integer inputs of width 1 through 64 or floating
-inputs of type `f32` or `f64`. For example,
+inputs of type `float` or `double`. For example,
 `define llo @boot(i64 %N, i64 %M, i32 %seed, i1 %enabled) {` declares
 the four inputs of [parameters.llo](../examples/parameters.llo). The
 single-size form is `define llo @boot(i64 %N) {`.
@@ -192,12 +197,12 @@ both the MPI world size and the number of logical processes.
 Supply `--llvos-arg=N=512` to [execution, inspection and replay](toolchain.md#binding-a-boot-parameter).
 Repeat the option for each declared input, in any order. Use ASCII
 decimal digits in the range 1 through 1152921504606846975 (2^60 − 1)
-for any allocation extent and for a solitary `i64`. Other integer values
+for any allocation extent. Other integer values
 use the unsigned range of their declared width, including zero. `i1`
 accepts `true` and `false` as well as 1 and 0. `@boot()` retains its
 no-argument interface.
 
-For `@boot(f64 %alpha, f32 %tol)`, try `--llvos-arg=alpha=0.5` and
+For `@boot(double %alpha, float %tol)`, try `--llvos-arg=alpha=0.5` and
 `--llvos-arg=tol=f0x39800000`. Use the same [floating literals](llo.md#floating-point-values)
 as in the source. Each rank rounds a decimal once to its declared precision.
 Binding and replay compare the resulting bits, so equivalent spellings
@@ -205,18 +210,16 @@ agree and `+0` and `-0` remain distinct. Text inspection prints floating
 arguments as `f0x` literals. The numeric `value` in JSON is the unsigned
 bit pattern.
 
-* Use the parameter as the length in `%x = alloc f64 %N across all`
+* Use the parameter as the length in `%x = alloc double %N across all`
   or in integer control instructions such as `%more = icmp ult i64 %next, %N`.
   An extent must be `i64`. Several allocations can share a length or use
   distinct lengths. `alloc.shared`, `alloc.local`,
   split positions and window counts still require literals.
-* For the original single `i64` signature, compute a control register
-  before using the parameter as a window offset. For example,
-  `%last = sub i64 %N, 1` gives the offset of the last element in a
-  region of length `%N`. A [slice kernel](slice-kernels.md) can take
-  the single `i64` parameter directly as its final scalar.
-  Other signatures can use a matching input directly at a scalar use. Widen
-  narrower integers explicitly, for example `%wide = zext i32 %seed to i64`.
+* Use a scalar parameter directly where its type matches, for example in
+  `%job = spawn @identity(i64 %seed) on all` with `--llvos-arg=seed=0`.
+  Widen narrower integers explicitly, for example `%wide = zext i32 %seed to i64`.
+  `%last = sub i64 %N, 1` gives the offset of the last element in a region
+  of length `%N`.
 * `llvos --check FILE` without a binding checks structure and reports
   the [unbound parameters](diagnostics.md#version-1). The checker tracks
   fixed prefixes and suffixes ending at `N`. It checks the graph at the
@@ -249,8 +252,8 @@ and available transports.
 A label occupies its own line, such as `entry:`. The implicit first
 block of `@boot` is `%0`. The entry has no predecessor. Both forms use
 the [same graph verifier](../LLVOS/Control/Verify.lean), even for a single
-block. For example, `%job = launch @fill(i64 %size) write %buf` works
-with either spelling. A `launch` using `%rank` is rejected in both cases.
+block. For example, `%job = launch @init(%buf, %size)` works
+with either spelling for a kernel declared as `@init(write i64 %dst, i64 %value)`. A `launch` using `%rank` is rejected in both cases.
 Each block starts with its `phi` instructions and ends with exactly one of the
 following terminators. Put the closing brace on a separate line.
 
@@ -275,16 +278,16 @@ The graph can compute with the worker integer operations. Its initial
 `%nodes` (logical system size). In a `spawn` argument, the original
 `%pid` and `%rank` still refer to the logical instance and the physical
 rank executing that instance. A bulk `launch` can use `%index`.
-Computed `i64`, `f32` and `f64` arguments to a spawn, a launch or
+Computed `i64`, `float` and `double` arguments to a spawn, a launch or
 `window.add` must be uniform. A field can carry a different value per
 PID where the operation accepts fields.
 
-* `%s = reduce.add TYPE %v on all` and `%s = window.sum TYPE %w on all`
-  each produce a replicated field and an
-  ordinary scalar register with the same bits, even on ranks with no
-  PIDs. `release %s` ends ownership of the field. The register remains
-  usable in comparisons, arithmetic and uniform worker arguments.
-* `%s = reduce.add TYPE %v` produces a field at PID 0. Read its value
+* `%field, %s = reduce.add i64 %v on all`, `%field, %s = reduce.fadd double %w on all`
+  and their [maximum variants](llo.md#maximum-reductions) each produce
+  a replicated field and a separate scalar register with the same bits,
+  even on ranks with no PIDs. `release %field` ends ownership of the field.
+  The register `%s` remains usable in arithmetic, comparisons and launches.
+* `%s = reduce.add i64 %v` produces an integer field at PID 0. Read its value
   with `%x = extract TYPE %s on 0` on the owning rank. In general
   `extract` requires a field covering that PID and a path confined to
   its owner under the actual placement.
@@ -295,19 +298,19 @@ PID where the operation accepts fields.
 
 ### Floating control registers
 
-Use `fadd`, `fsub`, `fmul`, `fdiv`, `sqrt`, `fcmp`, `select` and `phi`
-on `f32` or `f64` in boot blocks. Convert with `uitofp i64`, `fpext`
+Use `fadd`, `fsub`, `fmul`, `fdiv`, `llvm.sqrt` calls, `fcmp`, `select` and `phi`
+on `float` or `double` in boot blocks. Convert with `uitofp i64`, `fpext`
 and `fptrunc`. A boot `fcmp` returns `i1`, suitable for `br`. The
 [gradient example](../examples/gradient-descent.llo) updates a coefficient
 on the back edge, using a residual computed by the distributed program.
 
 ```llvm
-  %grad = window.sum f64 %r on all
+  %grad.field, %grad = reduce.fadd double %r on all
   close %r
-  %step = fmul f64 %grad, %rate
-  %next = fsub f64 %theta, %step
-  %square = fmul f64 %step, %step
-  %stop = fcmp olt f64 %square, 1.0e-8
+  %step = fmul double %grad, %rate
+  %next = fsub double %theta, %step
+  %square = fmul double %step, %step
+  %stop = fcmp olt double %square, 1.0e-8
   br i1 %stop, label %done, label %loop
 ```
 
@@ -326,10 +329,10 @@ issued. The join moves its ticket and the following wait returns the loan.
 
 ```llvm
 two:
-  %x = launch @fill(i64 2) write %a
+  %x = launch @init(%a, 2)
   br label %join
 five:
-  %y = launch @fill(i64 5) write %a
+  %y = launch @init(%a, 5)
   br label %join
 join:
   %job = phi ticket [ %x, %two ], [ %y, %five ]
@@ -492,25 +495,15 @@ checks the observed route, data protocol, windows and lifetimes against
 that path. Use `--check-lifetime-trace FILE SIZE DIRECTORY --rejected`
 for a failed preparation vote.
 
-The native adapter uses ABI 12. The trace envelope remains version 1.
-The ABI 10 capture includes a single `i64` template, normalized value
-and launch policy. ABI 11 records a typed vector and the dynamic extent
-mapping. Replay requires the same names and values even for a parameter
-that never affects a result.
-Fixed programs still use ABI 9. After checking a fixed graph and its rank
-protocol, the compiler
-[lowers a single return block](../LLVOS/Control/Lower.lean) to the
-straight-line image when all actions have a direct representation.
-It restores `print` at its original position and can pass a replicated
-scalar to `spawn` through its live field. A use of that scalar after
-`release`, a dynamic `launch`, or a rank-local read keeps the graph.
-The resulting straight-line image must pass `Program.check`.
-
-Replay also accepts [older ABI 8 traces](../tests/fixtures/abi8-control/)
-that recorded a now-lowerable block as a graph. The first stream identifies
-the image format. Every rank and stream must still match the complete
-image rebuilt from source with the same launch policy, including all
-expected control events for graph captures.
+[Generation 1](llo-1.ja.md) starts Runtime, Image and Trace at 1.
+The compiler checks the graph and rank protocol before
+[lowering a single return block](../LLVOS/Control/Lower.lean) where possible.
+A dynamic launch, a scalar used after its field has been released or a
+rank-local read may retain the graph. Every execution requires a checked
+program. Replay compares the logical program, normalized bindings
+(including unused parameters), launch configuration and event streams.
+Only generation and Trace must match for replay. Runtime and Image in the
+trace header identify the recorder. Pre-generation records are rejected.
 
 A [dynamic read](../examples/window-blocks.llo) keeps the graph. At each
 visit, `flow-window` records the site, visit number, relative offset,
@@ -518,9 +511,6 @@ absolute first element and count. Replay computes these from the scalar
 path and checks transfers against the concrete fragments. A bounds failure
 happens after admission and cannot be replayed as a rejected launch.
 
-Relink distributed programs for this ABI. The reader rechecks ABI 8
-bitcode before execution. Versions before 8 are accepted only for offline
-replay of the instructions they could encode. The [ABI 7 capture](../tests/fixtures/abi7/),
-[v0.1.1 floating example](../tests/fixtures/v0.1.1/) and
-[v0.1.0 integer example](../tests/fixtures/v0.1.0/) exercise that boundary.
+Reassemble source and relink programs when migrating from v0.1.x.
+The [archived captures](../tests/fixtures/) exercise rejection of obsolete headers.
 See [diagnostics](diagnostics.md#llvm-and-control-flow) for failure stages.

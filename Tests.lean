@@ -84,7 +84,7 @@ private def testMemory : IO Unit := do
 -- used by compile_ownership, including print positions and exact site IDs.
 private def checkStraightLine (text : String) : IO CheckedProgram := do
   let original ← IO.ofExcept (compile text)
-  let .llo p ← IO.ofExcept (← parseInput text) | throw (IO.userError "expected straight-line image")
+  let .llo p ← IO.ofExcept ((← IO.ofExcept (← parseInput text)).prepare #[] none none none) | throw (IO.userError "expected straight-line image")
   ensure (p.encode == original.encode) "straight-line image changed"
   return p
 
@@ -105,7 +105,7 @@ private def testCompiler : IO Unit := do
       for rank in List.finRange n do
         let moduleText := (family rank).ir
         ensure (moduleText.startsWith s!"; LLVOS world={n} rank={rank.val}") "rank specialization"
-        ensure (moduleText.contains "define void @llvos_entry") "JIT entry"
+        ensure (moduleText.contains "define i64 @llvos_entry_v1_1") "JIT entry"
       let output ← IO.ofExcept (Reference.run q n)
       let values := output.map (·.result)
       if file == "examples/memory.llo" then ensure (values == #[8,14,72]) "memory checksums"
@@ -122,7 +122,7 @@ private def testCompiler : IO Unit := do
   let mem ← IO.ofExcept (compile memory)
   rejects (emit mem 1 0 #[] (some 32)) "needs 64 arena bytes"
   let _ ← IO.ofExcept (emit mem 2 0 #[] (some 32))
-  let large ← IO.ofExcept (compile "system @x = ring 2\ndefine llo @boot() {\n%a = alloc i64 2147483648 across all\nrelease %a\nret void\n}")
+  let large ← IO.ofExcept (compile "llo 1\nsystem @x = ring 2\ndefine llo @boot() {\n%a = alloc i64 2147483648 across all\nrelease %a\nret void\n}")
   let bigPlan ← IO.ofExcept (specialize large 2)
   ensure ((bigPlan (0 : Fin 2)).peakArenaBytes == 8589934592) "64-bit arena planning"
   let bad ← IO.FS.readFile "tests/invalid/window-before-wait.llo"
@@ -217,7 +217,7 @@ private def testOwnership : IO Unit := do
       ("close %early", "close %early\n  close %early", "open window"),
       ("release %whole", "release %whole\n  %q = borrow.window read %whole on 0", "%whole was released")] do
     rejects (compile (text.replace before after)) reason
-  let boot := fun body : String => "define llo @boot() {\n" ++ body ++ "\nret void\n}"
+  let boot := fun body : String => "llo 1\ndefine llo @boot() {\n" ++ body ++ "\nret void\n}"
   let alloc := "%a = alloc i64 8 across all\n"
   let split := alloc ++ "%b, %c = split %a at 3\n%d, %e = split %c at 2\n"
   let merged := split ++ "%f = merge %b, %d\n%g = merge %f, %e\nrelease %g"
@@ -240,7 +240,7 @@ private def testOwnership : IO Unit := do
   IO.println "Source ownership, loan tickets and erased partitions passed"
 
 private def testDiagnostics : IO Unit := do
-  let boot := fun body : String => "define llo @boot() {\n" ++ body ++ "\nret void\n}"
+  let boot := fun body : String => "llo 1\ndefine llo @boot() {\n" ++ body ++ "\nret void\n}"
   let launch := "%a = spawn @square(i64 %pid) on all\n"
   let field := launch ++ "%v = wait %a\n"
   let alloc := "%x = alloc i64 4 across all\n"
@@ -248,26 +248,26 @@ private def testDiagnostics : IO Unit := do
   for (body, reason) in [
       ("wait %a", "no pending operation %a"),
       (launch ++ "wait %aa", "Check the ticket name. Only %a is pending"),
-      (launch, "line 2: unjoined operation %a at ret void. Use 'wait %a' first"),
-      (window "read", "line 3: unclosed window %w at ret void. Use 'close %w' first"),
-      (alloc, "line 2: unreleased allocation or slice %x at ret void. Use 'release %x' first"),
+      (launch, "line 3: unjoined operation %a at ret void. Use 'wait %a' first"),
+      (window "read", "line 4: unclosed window %w at ret void. Use 'close %w' first"),
+      (alloc, "line 3: unreleased allocation or slice %x at ret void. Use 'release %x' first"),
       (launch ++ launch, "duplicate"),
-      (launch ++ "wait %a\nwait %a", "line 4: already waited on %a at line 3"),
+      (launch ++ "wait %a\nwait %a", "line 5: already waited on %a at line 4"),
       ("%size = spawn @identity(i64 0) on all", "reserved"),
       ("%a = spawn @bad(i64 9) on 0", "unknown worker"),
       ("%a = spawn @identity(i64 18446744073709551616) on all", "exceeds"),
       (field ++ "release %v\nprint i64 %v", "released"),
       (field ++ "%x = iexchange i64 %v to next", "needs a ring"),
-      (alloc ++ "%j = launch @fill(i64 %v) write %x", "launch takes a literal or %index"),
+      (alloc ++ "%j = launch @fill(i64 %v) write %x", "expected launch @kernel"),
       (window "write" ++ "window.put i64 %v to %w", "window.put takes a literal"),
       (window "read" ++ "release %x", "Use 'close %w' first"),
       (window "read" ++ "window.put i64 3 to %w", "has 'read' access. Use 'borrow.window write'"),
-      (window "add" ++ "%s = window.sum i64 %w", "has 'add' access. Use 'borrow.window read'"),
+      (window "add" ++ "%s = reduce.add i64 %w", "has 'add' access. Use 'borrow.window read'"),
       (window "write" ++ "window.add i64 1 to %w", "has 'write' access. Use 'borrow.window add'"),
       (window "add" ++ "%g = spawn @identity(i64 1) on 1\n%v = wait %g\nwindow.add i64 %v to %w",
         "field %v does not cover window borrower"),
       (alloc ++ "%l, %r = split %x at 1\nrelease %l", "merge"),
-      (alloc ++ "%l, %r = split %x at 1\nrelease %x", "%x was consumed by split on line 3"),
+      (alloc ++ "%l, %r = split %x at 1\nrelease %x", "%x was consumed by split on line 4"),
       ("%g = spawn @identity(i64 1)", "spawn @worker(i64 ARG) on PID_OR_ALL"),
       ("%g = spawn @identity(i64 1, i64 2) on all", "spawn @worker(i64 ARG) on PID_OR_ALL"),
       ("%x = alloc i64 4", "alloc TYPE COUNT across all"),
@@ -275,8 +275,8 @@ private def testDiagnostics : IO Unit := do
       ("%g = spwan @identity(i64 1) on all", "unknown process instruction 'spwan'"),
       ("call void @MPI_Finalize()", "unknown process instruction 'call'")] do
     rejects (compile (boot body)) reason
-  let both := "system @x = ring 2\n" ++ boot (field ++
-      "%r = iexchange i64 %v to next\n%s = iexchange i64 %v to prev\nwait %s\nrelease %v\nwait %r")
+  let both := (boot (field ++
+      "%r = iexchange i64 %v to next\n%s = iexchange i64 %v to prev\nwait %s\nrelease %v\nwait %r")).replace "llo 1" "llo 1\nsystem @x = ring 2"
   rejects (compile both) "still borrowed"
   let overflow ← IO.ofExcept (compile (boot "%a = spawn @square(i64 18446744073709551615) on 0\nwait %a"))
   ensure ((← IO.ofExcept (Reference.run overflow 1)).map (·.result) == #[1]) "wrapping i64"
@@ -327,7 +327,8 @@ private def unchecked : Program := ⟨.flat, #[], #[.print 7], none⟩
 #guard_msgs (drop info) in
 #check_failure Reference.run unchecked 1
 
-private def wireImage (raw : Program) (version := CheckedProgram.imageVersion) : String :=
+private def wireImage (raw : Program) (version := 0) : String :=
+  if version == 0 then (Lean.Json.mkObj [("program", Lean.toJson raw)]).compress else
   (Lean.Json.mkObj [("version", Lean.toJson version), ("program", Lean.toJson raw)]).compress
 
 private def testCheckedProgram : IO Unit := do
@@ -360,7 +361,7 @@ private def testCheckedProgram : IO Unit := do
   let typed := graphWorker #[⟨#[], #[(1, .sqrt .f64 (.reg 0))], .ret (some (.reg 1))⟩]
   let sqrtProgram : Program := ⟨.flat, #[{typed with input := .f64, output := .f64}], #[], none⟩
   discard <| IO.ofExcept (CheckedProgram.decode (wireImage sqrtProgram))
-  rejects (CheckedProgram.decode (wireImage sqrtProgram 8)) "requires LLVOS image version 9"
+  rejects (CheckedProgram.decode (wireImage sqrtProgram 8)) "noncanonical"
   let returning := graphWorker #[⟨#[], #[], .ret (some (.reg 0))⟩]
   checkBad ⟨.flat, #[{ returning with body := Worker.square.body }], #[], none⟩ "ambiguous worker"
   -- Raw numeric images and the FFI must enforce the same types as source
@@ -417,12 +418,12 @@ private def testCheckedProgram : IO Unit := do
   let inputs := #[alloc, .memory (.alloc dst), .memory (.startRead 2 data)]
   let launched := inputs.push (.memory (.stencil 3 dst 0 ⟨0, #[]⟩))
   let done := launched.push (.memory (.awaitTask 3))
-  checkBad (fp #[alloc, .memory (.launch 1 data 0 none)]) "type mismatch"
+  checkBad (fp #[alloc, .memory (.launch 1 data ⟨0, #[]⟩ none)]) "type mismatch"
   checkBad (fp launched) "type mismatch"
   let floats := { data with element? := some ScalarType.f32 }
   let typed := Op.memory (.alloc floats)
-  checkBad (fp #[typed, .memory (.launch 1 data 1 none)]) "type mismatch"
-  checkBad (fp #[typed, .memory (.launch 1 floats 0 (some 0x100000000))]) "nonzero upper bits"
+  checkBad (fp #[typed, .memory (.launch 1 data ⟨1, #[]⟩ none)]) "type mismatch"
+  checkBad (fp #[typed, .memory (.launch 1 floats ⟨0, #[]⟩ (some 0x100000000))]) "nonzero upper bits"
   checkBad (fp #[typed, .memory (.shardSum floats 1)]) "type mismatch"
   checkBad (fp #[typed, .memory (.borrow 1 { read with view := floats, right := .write })]) "read or add"
   let fpDeltas := #[typed, Op.memory (.borrow 1 { add with view := { floats with count := 1 } })]
@@ -431,24 +432,28 @@ private def testCheckedProgram : IO Unit := do
     .memory (.close 1 true), .memory (.free 0)])).check
   -- The encoded kernel cannot swap a read for a write, skip an output,
   -- invent an address or consume a pending argument as a scalar window.
-  let copy : SliceKernel := ⟨#[⟨.read, .f32⟩, ⟨.write, .f32⟩], none,
-    #[⟨#[], #[(3, .fpExternal .f32)], .ret none⟩], #[(3, .load 0 (.reg 0))], #[#[.reg 3]]⟩
+  let copy : SliceKernel := ⟨#[⟨.read, .f32, none⟩, ⟨.write, .f32, none⟩], #[],
+    #[⟨#[], #[(5, .fpExternal .f32)], .ret none⟩], #[(5, .load 0 (.reg 0))], #[#[.reg 5]]⟩
   let loans := #[typed, Op.memory (.alloc { floats with region := 1 }),
     .memory (.lend 2 ⟨floats, .all, .read, .kernel⟩),
     .memory (.lend 3 ⟨{ floats with region := 1 }, .all, .write, .kernel⟩)]
-  let call := fun k => loans.push (.memory (.dispatch 2 k none))
+  let call := fun k => loans.push (.memory (.dispatch 2 k #[]))
   let complete := fun k => fp (call k ++ #[.memory (.reclaim 2 true),
     .memory (.reclaim 3 true), .memory (.free 1), .memory (.free 0)])
   discard <| IO.ofExcept (CheckedProgram.decode (wireImage (complete copy)))
-  rejects (CheckedProgram.decode (wireImage (complete copy) 8)) "requires LLVOS image version 9"
+  rejects (CheckedProgram.decode (wireImage (complete copy) 8)) "noncanonical"
   checkBad (fp loans) "loans without dispatch"
   checkBad (fp ((call copy).push (.memory (.close 2 true)))) "wrong kind"
-  checkBad (fp ((call copy).push (.memory (.dispatch 2 copy none)))) "missing kernel arguments"
+  checkBad (fp ((call copy).push (.memory (.dispatch 2 copy #[])))) "missing kernel arguments"
   checkBad (complete {copy with results := #[#[]]}) "every output"
   checkBad (complete {copy with effects := #[]}) "missing slice kernel effect"
-  checkBad (complete {copy with effects := #[(3, .load 1 (.reg 0))]}) "read argument"
-  checkBad (complete {copy with effects := #[(3, .load 0 (.reg 3))]}) "type or dominance"
-  checkBad (complete {copy with params := #[⟨.read, .f32⟩, ⟨.add, .f32⟩]}) "kernel signature"
+  checkBad (complete {copy with effects := #[(5, .load2D 0 (.reg 0) (.lit 0))]}) "requires a shape"
+  let shaped := fun n => { copy with params := copy.params.modify 0 fun p => {p with shape? := some (1, n)} }
+  checkBad (complete (shaped (floats.count+1))) "expected shape"
+  discard <| IO.ofExcept (CheckedProgram.decode (wireImage (complete (shaped floats.count))))
+  checkBad (complete {copy with effects := #[(5, .load 1 (.reg 0))]}) "read access"
+  checkBad (complete {copy with effects := #[(5, .load 0 (.reg 5))]}) "type or dominance"
+  checkBad (complete {copy with params := #[⟨.read, .f32, none⟩, ⟨.add, .f32, none⟩]}) "kernel signature"
   checkBad (mk #[start, finish, .broadcast 1 0]) "follow its reduction"
   checkBad (mk #[start, finish, .reduce 1 0, .broadcast 2 0]) "follow its reduction"
   let buffer := { data with region := 1 }
@@ -459,6 +464,8 @@ private def testCheckedProgram : IO Unit := do
   let paired := fun (ops : Array Op) =>
     { (mk ops) with workers := #[{ Worker.identity with extra := #[.i64], result := .reg 1 }] }
   checkBad (paired #[start]) "multi-argument worker"
+  checkBad (paired #[alloc, .memory (.launch 1 data ⟨0, #[.index, .element]⟩ none)]) "invalid input-free"
+  checkBad (paired #[alloc, .memory (.launch 1 data ⟨0, #[.index, .left]⟩ none)]) "invalid input-free"
   checkBad (paired launched) "missing stencil center input"
   let pairOps := inputs ++ #[Op.memory (.startRead 3 data), .memory (.stencil 4 dst 0 ⟨0, #[]⟩)]
   checkBad (mk pairOps) "invalid stencil center input"
@@ -469,7 +476,7 @@ private def testCheckedProgram : IO Unit := do
   let resumed := inPlace ++ #[Op.memory (.awaitTask 3), .memory (.finishRead 2 0),
     .memory (.free 0), .memory (.free 1)]
   let _ ← IO.ofExcept (paired resumed).check
-  rejects (CheckedProgram.decode (wireImage (paired resumed) 8)) "requires LLVOS image version 9"
+  rejects (CheckedProgram.decode (wireImage (paired resumed) 8)) "noncanonical"
   checkBad (paired (inPlace.push (.memory (.borrow 4 {read with view := dst})))) "conflicting loan"
   checkBad (paired (inputs.push (.memory (.stencil 3 data 0 ⟨0, #[.left, .output]⟩)))) "conflicting loan"
   checkBad (paired (inputs.push (.memory (.stencil 3 dst 0 ⟨0, #[.left, .element]⟩)))) "read count"
@@ -479,7 +486,7 @@ private def testCheckedProgram : IO Unit := do
   checkBad (mk (inputs.push (.memory (.stencil 4 dst 0 ⟨0, #[]⟩)))) "wrong stencil ticket"
   checkBad (mk (inputs.push (.memory (.stencil 3 dst 1 ⟨0, #[]⟩)))) "invalid stencil"
   checkBad (mk (inputs.push (.memory (.stencil 3 data 0 ⟨0, #[]⟩)))) "conflicting loan"
-  checkBad (mk (launched.push (.memory (.launch 4 data 0 none)))) "conflicting loan"
+  checkBad (mk (launched.push (.memory (.launch 4 data ⟨0, #[]⟩ none)))) "conflicting loan"
   checkBad (mk (launched.push (.memory (.borrow 4 { read with view := dst })))) "conflicting loan"
   checkBad (mk (launched.push (.memory (.finishRead 2 0)))) "must follow its task wait"
   checkBad (mk (done.push (.memory (.finishRead 2 1)))) "wrong stencil input"
@@ -489,7 +496,7 @@ private def testCheckedProgram : IO Unit := do
   checkBad (mk #[alloc, .memory (.borrow 1 { read with view.shared := true })]) "invalid slice"
   checkBad (mk #[alloc, .memory (.borrow 1 { read with route := .shared })]) "alloc.shared"
   checkBad (mk #[alloc, .memory (.free 0), .memory (.borrow 1 read)]) "invalid allocation"
-  checkBad (mk #[alloc, .memory (.launch 1 data 0 none), .memory (.borrow 2 read)]) "conflicting loan"
+  checkBad (mk #[alloc, .memory (.launch 1 data ⟨0, #[]⟩ none), .memory (.borrow 2 read)]) "conflicting loan"
   checkBad (mk #[alloc, .memory (.borrow 1 read), .memory (.put 1 0)]) "write access"
   checkBad (mk #[alloc, .memory (.borrow 1 { add with right := .accumulate 9 })]) "group"
   checkBad (mk (many.push (.memory (.close 1 true)))) "commit boundary"
@@ -503,19 +510,16 @@ private def testCheckedProgram : IO Unit := do
   checkBad (mk #[alloc, shard, .release 1, fill]) "unavailable field"
   checkBad (mk #[alloc, shard, .reduce 2 1, .memory (.shardFill data 2)]) "full field"
   checkBad (mk #[alloc, shard, .memory (.borrow 2 read), fill]) "conflicting loan"
-  checkBad (mk #[alloc, .memory (.launch 1 data 0 none), .memory (.shardSum data 2)])
+  checkBad (mk #[alloc, .memory (.launch 1 data ⟨0, #[]⟩ none), .memory (.shardSum data 2)])
     "conflicting loan"
   let good := mk (many ++ #[.memory (.close 1 false), .memory (.close 2 true), .memory (.free 0)])
   let checked ← IO.ofExcept good.check
   ensure ((← IO.ofExcept (CheckedProgram.decode checked.encode)).program == good) "verified image"
-  rejects (CheckedProgram.decode checked.windowImageV2) "unsupported LLVOS image version 2"
-  rejects (CheckedProgram.decode checked.imageV3) "unsupported LLVOS image version 3"
-  rejects (CheckedProgram.decode checked.imageV4) "unsupported LLVOS image version 4"
-  rejects (CheckedProgram.decode checked.imageV5) "unsupported LLVOS image version 5"
-  rejects (CheckedProgram.decode checked.imageV6) "unsupported LLVOS image version 6"
-  rejects (CheckedProgram.decode checked.imageV7) "unsupported LLVOS image version 7"
-  rejects (CheckedProgram.decode (wireImage good 99)) "unsupported LLVOS image version"
-  rejects (CheckedProgram.decode good.encode) "version"
+  for old in [2,3,4,5,6,7,8,9,99] do
+    rejects (CheckedProgram.decode (wireImage good old)) "noncanonical"
+  ensure (ABI.entry == "llvos_entry_v1_1" && ABI.packed == 65537 &&
+    ABI.imagePrefix == "LLVOS|IMAGE|1|1|" && ABI.trace == 1) "initial LLO 1 ABI"
+  ensure (CheckedProgram.decode good.encode).toOption.isNone "missing program envelope"
   let shared ← parseFile "examples/shared.llo"
   ensure ((specializeImage shared.encode "[]" 2 0 1024).contains "inconsistent shared-memory flag")
     "missing domain discovery"
@@ -602,7 +606,7 @@ open LLVOS.Protocol in
 private def testProtocol : IO Unit := do
   -- Same collective signatures, distinct inputs. The global order must
   -- survive projection, even on ranks with no logical work.
-  let p ← IO.ofExcept (compile "system @s = ring 5
+  let p ← IO.ofExcept (compile "llo 1\nsystem @s = ring 5
 define llo @boot() {
   %a = spawn @identity(i64 %pid) on all
   %b = spawn @square(i64 %pid) on all
@@ -830,7 +834,7 @@ private def testWindowProtocol : IO Unit := do
     if x.source != x.target then ensure (x.route == .messages) "cross-domain messages"
   rejects (Window.inspect p 2 2) "outside MPI world"
   -- A very large logical allocation must never be expanded by the checker.
-  let huge ← IO.ofExcept (compile "define llo @boot() {
+  let huge ← IO.ofExcept (compile "llo 1\ndefine llo @boot() {
 %x = alloc i64 1099511627776 across all
 %w = borrow.window add %x on all
 window.add i64 1 to %w
@@ -955,7 +959,7 @@ private def testNativeProtocol : IO Unit := do
 
 open Protocol.Native in
 private def testFieldAdd : IO Unit := do
-  let text := "system @s = ring 3
+  let text := "llo 1\nsystem @s = ring 3
 define llo @boot() {
   %g = spawn @identity(i64 18446744073709551615) on all
   %a = wait %g
@@ -988,7 +992,8 @@ define llo @boot() {
 
 open Protocol.Native in
 private def testFloating : IO Unit := do
-  let p ← parseFile "examples/floating.llo"
+  let input ← IO.ofExcept (← parseInput (← IO.FS.readFile "examples/floating.llo"))
+  let .llo p ← IO.ofExcept (input.prepare #[] none none none) | throw (IO.userError "expected linear FP program")
   ensure ((← IO.ofExcept (CheckedProgram.decode p.encode)).program == p.program) "typed image"
   ensure ((← IO.ofExcept p.program.siteTypes) ==
     #[.f32, .f32, .f32, .f32, .f64, .f64, .f32, .f64, .f64]) "ticket and result types"
@@ -1202,7 +1207,7 @@ private def testHosts : IO Unit := do
   IO.println "Host identity, kernel separation, shared-domain placement and direct accesses passed"
 
 private def parseControl (text : String) : IO Control.Checked := do
-  let .control p ← IO.ofExcept (← parseInput text) | throw (IO.userError "expected boot graph")
+  let .control p _ ← IO.ofExcept ((← IO.ofExcept (← parseInput text)).prepare #[] none none none) | throw (IO.userError "expected boot graph")
   let decoded ← IO.ofExcept (Control.Checked.decode p.code.encode)
   ensure (decoded.code == p.code) "control image round-trip"
   return decoded
@@ -1214,24 +1219,26 @@ private def testBootEntry : IO Unit := do
     let explicitBlock ← parseControl (label text)
     ensure (implicitBlock.code == explicitBlock.code) "entry label changed the graph"
     return implicitBlock
-  let replica ← IO.FS.readFile "tests/fixtures/abi8-control/replica.llo"
+  let kernel := "define kernel @init(write i64 %dst, i64 %value) {\n  store i64 %value to %dst\n  ret void\n}\n"
+  let replica ← IO.FS.readFile "tests/fixtures/replica.llo"
   let simple := replica.replace "entry:\n" ""
-  let p ← checkStraightLine simple
-  let .llo q ← IO.ofExcept (← parseInput replica) | throw (IO.userError "expected lowered replica")
+  let .llo p ← IO.ofExcept ((← IO.ofExcept (← parseInput simple)).prepare #[] none none none) |
+    throw (IO.userError "expected implicit lowered replica")
+  let .llo q ← IO.ofExcept ((← IO.ofExcept (← parseInput replica)).prepare #[] none none none) | throw (IO.userError "expected lowered replica")
   ensure (p.encode == q.encode) "entry label changed the straight-line image"
-  let released := simple.replace "  %j =" "  release %s\n  %j ="
+  let released := simple.replace "  %j =" "  release %s.field\n  %j ="
   let scalar ← dynamic released
   ensure ((← IO.ofExcept (Control.Reference.run scalar 3)).out.map (·.result) == #[4, 4])
     "replicated scalar outlives its field"
   let fill := fun (arg : String) =>
-    s!"%buf = alloc i64 4 across all\n%job = launch @fill(i64 {arg}) write %buf\n" ++
-    "wait %job\n%w = borrow.window read %buf on 0\n%sum = window.sum i64 %w\n" ++
+    s!"%buf = alloc i64 4 across all\n%job = launch @init(%buf, {arg})\n" ++
+    "wait %job\n%w = borrow.window read %buf on 0\n%sum = reduce.add i64 %w\n" ++
     "close %w\nprint i64 %sum\nrelease %buf\n"
-  let withSum := released.replace "release %s\n" ("release %s\n" ++ fill "%s")
+  let withSum := (released.replace "define llo" (kernel ++ "define llo")).replace "release %s.field\n" ("release %s.field\n" ++ fill "%s")
   let both ← dynamic withSum
   ensure ((← IO.ofExcept (Control.Reference.run both 3)).out.map (·.result) == #[16, 4, 4])
     "use a released replica's scalar for launch and spawn"
-  let boot := fun body => "system @s = ring 5\ndefine llo @boot() {\n" ++ body ++ "ret void\n}"
+  let boot := fun body => "llo 1\nsystem @s = ring 5\n" ++ kernel ++ "define llo @boot() {\n" ++ body ++ "ret void\n}"
   for (arg, expected) in [("%size", 12), ("%nodes", 20)] do
     let g ← dynamic (boot (fill arg))
     ensure ((← IO.ofExcept (Control.Reference.run g 3)).out.map (·.result) == #[expected])

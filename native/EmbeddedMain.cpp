@@ -1,13 +1,13 @@
 #include "Launch.hpp"
 
 extern "C" {
-extern const char llvos_image[];
-extern const int llvos_shared;
-extern const int llvos_jit_o2;
+extern const char LLVOS_EMBED_IMAGE[];
+extern const int LLVOS_EMBED_SHARED;
+extern const int LLVOS_EMBED_POLICY;
 }
 
 int main(int argc, char **argv) {
     return llvos::launch(argc, argv, {[] {
-        return llvos::Program{llvos_image, static_cast<llvos::Policy>(llvos_jit_o2), llvos_shared != 0};
+        return llvos::Program{LLVOS_EMBED_IMAGE, static_cast<llvos::Policy>(LLVOS_EMBED_POLICY), LLVOS_EMBED_SHARED != 0};
     }, nullptr, false, nullptr, {argv + 1, argv + argc}});
 }

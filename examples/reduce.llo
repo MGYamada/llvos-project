@@ -1,3 +1,4 @@
+llo 1
 system @workers = ring 11
 
 define llo @boot() {

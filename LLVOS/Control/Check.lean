@@ -93,7 +93,7 @@ def checkScalar (c : Code) (idx : SSA.Index) (defs : SSA.Defs) (types : Array Sc
     (i k : Nat) (env : Check.Env) (last : Option Op) (a : Action) : Except String Unit := do
   let some (_, expr) := c.scalar[i]!.body[k]? | throw "extra scalar action"
   match a, expr with
-  | .resource .., _ | .observe .., _ | .apply .., _ | .readRange .., _ => throw "expected a scalar action"
+  | .invoke .., _ | .resource .., _ | .observe .., _ | .apply .., _ | .readRange .., _ => throw "expected a scalar action"
   | .calc, .external .. | .calc, .fpExternal .. => throw "missing external effect"
   | .calc, _ => pure ()
   | .scratch (.load ..), .external 64 => pure ()
@@ -138,6 +138,10 @@ def checkBlock (c : Code) (p : Program) (idx : SSA.Index) (defs : SSA.Defs)
           throw "invalid dynamic read window"
         unless offset matches .reg .. do throw "expected an offset register"
         (SSA.use defs idx i (k+1) (.int 64) offset).mapError fun why => s!"line {line}: window offset requires a dominating i64 register ({why})"
+      if let .invoke _ kernel args := a then
+        unless args.size == kernel.uniform.size do throw "kernel scalar argument mismatch"
+        for ty in kernel.uniform, arg in args do
+          SSA.use defs idx i (k+1) (.ofScalar ty) arg
       if let .apply _ arg := a then
         let some _ := setArgument op 0 | throw "invalid dynamic argument template"
         let some ty := argumentType? p.workers types op | throw "missing dynamic parameter"
@@ -247,7 +251,7 @@ def analyze (c : Code) : Except String (Analysis c) := do
   for choice in c.choices do choice.check
   let defs ← SSA.infer c.scalar 3
   let p := c.static idx
-  Check.header p
+  Check.header p false
   let types ← p.siteTypes
   let mut states := (Array.replicate c.blocks.size (none : Option Entry)).set! 0 (some {})
   let mut rows := Array.replicate c.blocks.size (none : Option (Record c idx defs types))
@@ -287,28 +291,21 @@ structure Checked where
   admitted : analyze code = .ok analysis
   source : SourceMap := {}
 
-def Code.check (c : Code) : Except String Checked :=
+/-- An unbound template uses symbolic suffix lengths. Binding and
+    decoding always check the concrete lengths before admission. -/
+def Code.check (c : Code) (concrete := true) : Except String Checked :=
   match h : analyze c with
-  | .ok a => .ok ⟨c, a, h, {}⟩
   | .error s => .error s
+  | .ok a =>
+    match (if concrete then Check.kernelShapes (c.static a.cfg).ops else .ok ()) with
+    | .error s => .error s
+    | .ok () => .ok ⟨c, a, h, {}⟩
 
 def Checked.program (p : Checked) := p.code.static p.analysis.cfg
 
-def Checked.needsV9 (p : Checked) : Bool :=
-  p.program.needsV9 || p.code.blocks.any fun b => b.actions.any (· matches .readRange ..)
-
-def Checked.decodeGraphVersioned (s : String) : Except String (Checked × Nat) := do
-  let json ← Lean.Json.parse s
-  let version ← json.getObjValAs? Nat "version"
-  unless version == CheckedProgram.imageVersion || version == 8 do
-    throw "unsupported LLVOS control image version"
-  let c ← json.getObjValAs? Code "control"
-  unless c.encodeAt version == s do throw "noncanonical control image"
-  let p ← c.check
-  if version == 8 && p.needsV9 then throw "control program requires LLVOS image version 9"
-  return (p, version)
-
-def Checked.decodeGraph (s : String) : Except String Checked :=
-  (Checked.decodeGraphVersioned s).map Prod.fst
+def Checked.decodeGraph (s : String) : Except String Checked := do
+  let c ← (← Lean.Json.parse s).getObjValAs? Code "control"
+  unless c.encode == s do throw "noncanonical control plan"
+  c.check
 
 end LLVOS.Control

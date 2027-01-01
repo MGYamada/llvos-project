@@ -159,7 +159,7 @@ bitcode to a file on rank zero's host and use
 
 ## Linking separate workers
 
-Use one source containing `define llo @boot` and one or more ordinary
+Use one source beginning with `llo 1` and containing `define llo @boot` and one or more ordinary
 LLVM 23.1.7 text or bitcode modules. The boot file may also contain
 ordinary LLVM definitions and declarations. The arguments may be in
 any order. Use `-` for one input stream. Output defaults to stdout.
@@ -170,8 +170,8 @@ The normal `llvm-link` command is unchanged.
   set -eu
   work=$(mktemp -d)
   llvm_bin=$(head -n 1 build/native/llvos.llvm)
-  awk '/^define llo/{exit} {print}' examples/llvm-worker.llo > "$work/math.ll"
-  awk '/^define llo/{body=1} body' examples/llvm-worker.llo > "$work/entry.llo"
+  awk '/^llo 1$/{next} /^define kernel/{exit} {print}' examples/llvm-worker.llo > "$work/math.ll"
+  awk '/^define kernel/{body=1} /^llo 1$/ || body' examples/llvm-worker.llo > "$work/entry.llo"
   "$llvm_bin/llvm-as" "$work/math.ll" -o "$work/math.bc"
   llvos-link "$work/entry.llo" "$work/math.bc" -o "$work/job.bc"
   llvos --inspect "$work/job.bc"
@@ -192,12 +192,10 @@ exercise Clang fixtures, transitive helpers, stdin, ORC, linking and replay.
 Keep the linked bitcode with any traces. For example, after recording
 the three trace families on three ranks, run
 `llvos --check-traces job.bc 3 "$capture" --lifetime` with the original
-`--llvos-arg` values. Replay compares the entire checked image.
-Splitting the [profile example](../examples/profile.llo) at `define llo`
-moves its dynamic Window from line 19 to line 9 in the new entry.
-The graph stores that location for bounds diagnostics. A replay against
-the old single-file source therefore reports `different program image`
-even when all the numerical results agree.
+`--llvos-arg` values. Replay compares the logical program and normalized bindings.
+The current graph includes the source locations of dynamic window bounds
+checks. Moving those instructions to different lines can change the replay
+identity. The bitcode header and JIT optimization policy are excluded.
 
 ### Starting with a C worker
 
@@ -240,11 +238,10 @@ Decimal spellings such as `00512` and `512` denote the same value.
 For [multiple inputs](../examples/parameters.llo), repeat the flag in
 any order. Names are case sensitive. Every declared input must be bound
 exactly once. Omitting all flags during checking reports the unbound
-signature. One `i64` retains its positive size range. With other
-signatures, an `i64` used as an extent must be in 1 through 2^60 − 1 and
+signature. An `i64` used as an extent must be in 1 through 2^60 − 1 and
 meet all slice bounds. Scalar-only integers accept unsigned decimal bit
 patterns from 0 through 2^width − 1. `i1` also accepts `true` and `false`.
-For `f32` and `f64`, use a [decimal or exact bit literal](control.md#boot-parameters).
+For `float` and `double`, use a [decimal or exact bit literal](control.md#boot-parameters).
 Matching the argument vector across ranks and during replay includes the
 exact floating bits.
 
@@ -345,7 +342,7 @@ unused entries when the cache is idle.
 
 ## Running on multiple ranks
 
-In v0.1.x the execution backend is CPU. An explicit `--llvos-backend=cpu`
+The execution backend is CPU. An explicit `--llvos-backend=cpu`
 selects that path. Requests for `nvptx` or `tile` fail collectively before
 any device access. For `--emit-object`, `--emit-device-plan`, `--emit-ptx`,
 `--emit-tile` and offline replay, see the [code generation guide](device-codegen.md).
@@ -408,23 +405,19 @@ The fields are ASCII and the length counts the exact bytes after the
 last header delimiter.
 
 ```text
-LLVOS|1|P|0|<byte count>|<canonical ABI 9 JSON>
-LLVOS|1|T|2|<byte count>|<canonical ABI 10 JSON>
-LLVOS|1|T|3|<byte count>|<canonical ABI 11 JSON>
+LLVOS|IMAGE|1|1|<policy>|<byte count>|<canonical template JSON>
 ```
 
-Version 1 stores a straight-line program (`P`), control graph (`C`)
-or unbound template (`T`) and a one-byte JIT policy. The original `0`
-(default) and `2` (O2) retain their meanings. Other tags are `n` (O0),
-`1`, `3`, `s`, `z`, `i` (instcombine), `c` (simplifycfg) and `p` (both).
-Readers reject unknown codes. Fixed programs use ABI 9. A single `i64`
-keeps the ABI 10 name, minimum extent, symbolic slices and control
-graph. ABI 11 stores an ordered list of typed parameters, a minimum for
-each, and a mapping from each dynamic allocation to its parameter.
-Rebuild and relink all ranks with adapter ABI 12.
-The [Lean reader](../LLVOS/Toolchain.lean)
-decodes, checks and compares the canonical encoding. ABI 8 images remain
-readable and are upgraded for execution. A dynamic read stores its offset
+The numbers following `IMAGE` are generation and Image version.
+The reader requires both to match exactly. The policy tags are `0`
+(default), `2` (O2), `n` (O0), `1`, `3`, `s`, `z`, `i` (instcombine),
+`c` (simplifycfg) and `p` (both). Unknown codes are rejected.
+[Lean](../LLVOS/Control/Template.lean) decodes and checks the template
+and compares its canonical encoding. Every program has an ordered list of
+typed parameters, possibly empty, and a mapping from dynamic allocations
+to extents. No special version is assigned to any parameter count.
+For v0.1.x programs update the distributed source to [LLO 1](llo.md)
+and run `llvos-as` again. A dynamic read stores its offset
 register, count and source line in the graph. No placement, launch
 limits, host map or runtime MPI world size is saved. Source-level logical
 layouts are part of the program. The stored image preserves distributed
@@ -478,7 +471,7 @@ The version 1 JSON report groups the answers as follows.
 
 | Fields | Meaning |
 | --- | --- |
-| `format`, `containerVersion`, `kind`, `abi`, `policy` | Input form, container version (`null` for source), straight-line program, control graph or template, image ABI and stored JIT policy. |
+| `format`, `containerVersion`, `kind`, `generation`, `abi`, `runtime`, `trace`, `policy` | Input form, container version (`null` for source), straight-line program, control graph or template, generation, Image, Runtime, Trace and stored JIT policy. |
 | `layout`, `parameter`, `prediction` | Logical layout, optional declaration with minimum and bound value, and optional rank projection. |
 | `workers`, `blocks`, `calls` | Signatures, control successors, and links from sites to workers, source lines, generated symbols and optional local PIDs. |
 | `locations` | `source` for source sites, `metadata` for display hints in the container, `unknown` for unavailable or inconsistent hints. Missing names and lines are `null`. |

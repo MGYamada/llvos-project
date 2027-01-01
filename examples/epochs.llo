@@ -1,3 +1,4 @@
+llo 1
 ; Equal values at two sites, interleaved allocations and a second epoch.
 system @uses = ring 5
 
@@ -25,11 +26,11 @@ define llo @boot() {
   ; dx = [0, 70, 69, 80, 80, 81, 11], dy = [97, 97].
   ; Exercise collective fences on idle ranks even for these short reads.
   %x = borrow.window read %dx on 0 via rma
-  %sx = window.sum i64 %x
+  %sx = reduce.add i64 %x
   close %x
   print i64 %sx
   %y = borrow.window read %dy on 0 via rma
-  %sy = window.sum i64 %y
+  %sy = reduce.add i64 %y
   close %y
   print i64 %sy
   release %dx

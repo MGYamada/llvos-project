@@ -1,3 +1,4 @@
+llo 1
 ; Both directions borrow the same immutable input until their own wait.
 system @cells = ring 7
 

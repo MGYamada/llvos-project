@@ -39,7 +39,7 @@ def main(tools, llvm, mpi):
             signature = [(p["type"], p["name"]) for p in report["unbound"]]
             check(signature == [("i64", "N"), ("i64", "M"), ("i32", "seed"), ("i1", "enabled")], report)
             inspect = json.loads(invoke(cli, "--inspect", path, "--json")[0])
-            check(inspect["abi"] == 11 and inspect["parameter"] is None and
+            check(inspect["abi"] == 1 and inspect["parameter"] is None and
                   inspect["extents"] == [[0, "N"], [1, "M"]], inspect)
             check([p["minimum"] for p in inspect["parameters"]] == [1, 1, 0, 0], inspect)
             check([v["count"] for v in inspect["regions"]] == [None, None], inspect)
@@ -63,7 +63,7 @@ def main(tools, llvm, mpi):
                 out, _ = invoke(mpi, "-n", 3, *cmd, *reversed(flags), env=local)
                 check(rows(out) == ref, out)
                 canonical = json.loads((capture / "rank-0.llvproto").read_text().splitlines()[2])
-                check(canonical["version"] == 11 and canonical["binding"]["values"] == [n, m, seed, enabled],
+                check("version" not in canonical and canonical["binding"]["values"] == [n, m, seed, enabled],
                       canonical)
                 replay = [cli, "--check-traces", source, 3, capture, "--lifetime"]
                 invoke(*replay, *arguments(f"00{n}", m, seed, "true" if enabled else "false"))
@@ -81,15 +81,22 @@ def main(tools, llvm, mpi):
             check(not out and "inconsistent global program" in err, err)
 
         shape = d / "shape.llo"
-        shape.write_text("""define llo @boot(i64 %n, i64 %m, i64 %v) {
+        shape.write_text("""llo 1
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
+define llo @boot(i64 %n, i64 %m, i64 %v) {
   %a = alloc i64 %n across all
   %l, %r = split %a at 4
   %joined = merge %l, %r
   %b = alloc i64 %m across all
-  %t = launch @fill(i64 %v) write %b
+  %t = launch @fill.each(%b, %v)
   wait %t
   %w = borrow.window read %b from 1 count 2 on 0
-  %s = window.sum i64 %w
+  %s = reduce.add i64 %w
   close %w
   print i64 %s
   release %joined
@@ -113,27 +120,34 @@ def main(tools, llvm, mpi):
         check(rows(out)[0, 0][0][1] == 2**64 - 2, out)
 
         floats = d / "floats.llo"
-        floats.write_text("""system @s = ring 5
-define f64 @copy64(f64 %v) {
-  ret f64 %v
+        floats.write_text("""llo 1
+system @s = ring 5
+define double @copy64(double %v) {
+  ret double %v
 }
-define f32 @copy32(f32 %v) {
-  ret f32 %v
+define float @copy32(float %v) {
+  ret float %v
 }
-define llo @boot(f64 %alpha, f32 %tol, i64 %N) {
-  %w = fpext f32 %tol to f64
-  %v = fmul f64 %alpha, %w
-  %a = spawn @copy64(f64 %v) on 0
+define kernel @copy32.each(write float %dst, float %value) {
+  %result = call float @copy32(float %value)
+  store float %result to %dst
+  ret void
+}
+
+define llo @boot(double %alpha, float %tol, i64 %N) {
+  %w = fpext float %tol to double
+  %v = fmul double %alpha, %w
+  %a = spawn @copy64(double %v) on 0
   wait %a
-  %b = spawn @copy64(f64 %alpha) on 0
+  %b = spawn @copy64(double %alpha) on 0
   wait %b
-  %s = alloc f32 %N across all
-  %init = launch @copy32(f32 %tol) write %s
+  %s = alloc float %N across all
+  %init = launch @copy32.each(%s, %tol)
   wait %init
   %r = borrow.window read %s from 0 count 1 on 0
-  %t = window.load f32 %r
+  %t = window.load float %r
   close %r
-  print f32 %t
+  print float %t
   release %s
   ret void
 }
@@ -162,7 +176,7 @@ define llo @boot(f64 %alpha, f32 %tol, i64 %N) {
                 check(not out and "inconsistent global program" in err, (out, err))
 
         invalid = d / "invalid.llo"
-        invalid.write_text(floats.read_text().replace("alloc f32 %N", "alloc f32 %tol"))
+        invalid.write_text(floats.read_text().replace("alloc float %N", "alloc float %tol"))
         reject(invalid, "allocation length")
         for old, new, why in [("i64 %N,", "i32 %N,", "allocation length"),
                               ("i32 %seed", "i65 %seed", "must be i1..i64"),
@@ -177,7 +191,7 @@ define llo @boot(f64 %alpha, f32 %tol, i64 %N) {
         invoke(cli, "--check", invalid, "--llvos-arg=debug=false", "--llvos-arg=sender=3")
         reject(invalid, "rank 3 has no path", "--llvos-arg=debug=1", "--llvos-arg=sender=0")
 
-        for old, new in [('"version":11', '"version":10'), ('"extents":[[0,0]', '"extents":[[0,2]'),
+        for old, new in [('"version":1', '"version":2'), ('"extents":[[0,0]', '"extents":[[0,2]'),
                          ('"extents":[[0,0]', '"extents":[[1,0]'), ('"type":"i32"', '"type":"i65"')]:
             damaged = plain.read_text().replace(old.replace('"', r'\22'), new.replace('"', r'\22'), 1)
             check(damaged != plain.read_text(), old)

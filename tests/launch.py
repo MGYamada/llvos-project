@@ -80,7 +80,7 @@ def long_program(c):
     for i in range(512):
         body.extend([f"%g{i} = spawn @identity(i64 {i}) on 0", f"%v{i} = wait %g{i}"])
     body.extend(["%values = wait %first", "%s = reduce.add i64 %values", "print i64 %s"])
-    program = "\n".join(["system @s = ring 3", "define llo @boot() {", *body, "ret void", "}"])
+    program = "\n".join(["llo 1", "system @s = ring 3", "define llo @boot() {", *body, "ret void", "}"])
     image = c.build("long", program)
     ir, _ = run([c.compiler, "--emit-llvm", image[0], 2, 0], env=c.env)
     check(ir.count("define internal void @part") == 3 and ir.count("call void @part") == 3, ir[-1500:])
@@ -118,7 +118,7 @@ def placements(c):
 
 
 def large_group(c):
-    lines = ["system @mesh = ring 1024", "define llo @boot() {",
+    lines = ["llo 1", "system @mesh = ring 1024", "define llo @boot() {",
              "%start = spawn @identity(i64 %pid) on all", "%x0 = wait %start"]
     for i in range(16):
         lines.extend([f"%l{i} = iexchange i64 %x{i} to next",
@@ -142,14 +142,15 @@ def large_group(c):
 
 
 def short_windows(c):
-    source = """system @clients = ring 2
+    source = """llo 1
+system @clients = ring 2
 define llo @boot() {
   %a = alloc i64 2 across all
   %w = borrow.window write %a from 0 count 1 on 1
   window.put i64 7 to %w
   close %w
   %r = borrow.window read %a from 0 count 1 on 1
-  %s = window.sum i64 %r
+  %s = reduce.add i64 %r
   close %r
   print i64 %s
   release %a
@@ -179,16 +180,10 @@ define llo @boot() {
     _, log, forced = c.launch(rma, 2)
     check(log.count("owner=0 elements=1 route=rma") == 2, log)
 
-    # Adapter 4 chose RMA on this same unqualified source. Replay the
-    # forced run with its original auto program and all five image revisions.
-    header = (chosen / "rank-0.llvtrace").read_text().splitlines()[2]
+    # The same data on a different route must still be rejected.
     replay = [c.compiler, "--check-traces", auto[0], 2, forced, "--lifetime"]
-    for version in (4, 5, 6, 7, 8):
-        for path in forced.glob("*.llv*"):
-            lines = path.read_text().splitlines()
-            lines[2] = header.replace('"version":9}', '"version":%d}' % version)
-            path.write_text("\n".join(lines) + "\n")
-        run(replay, env=c.env, success=version == 4)
+    run(replay, env=c.env, success=False)
+    run([c.compiler, "--check-traces", auto[0], 2, chosen, "--lifetime"], env=c.env)
 
     # Both fragments are on one remote rank. Only the second fragment
     # should enter the MPI window, at its nonzero offset.
@@ -242,7 +237,8 @@ def admission(c):
         c.launch(forced, 1, LLVOS_WINDOW_DISABLE="rma,shared,messages")
     additive = c.build("additive", (ROOT / "examples/cotangent.llo").read_text())
     c.launch(additive, 2, LLVOS_WINDOW_DISABLE="messages", reject="cannot reach")
-    disjoint = """define llo @boot() {
+    disjoint = """llo 1
+define llo @boot() {
   %a = alloc i64 17 across all
   release %a
   %b = alloc.shared i64 17 across all

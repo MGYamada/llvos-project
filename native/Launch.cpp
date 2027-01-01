@@ -98,10 +98,7 @@ static void initializeEmbedded() {
 }
 
 static void configure(Program &program, const char *hostLimit, const std::vector<std::string> &arguments) {
-    if (arguments.empty() && !program.isTemplate() &&
-        !hostLimit && !std::getenv("LLVOS_PLACEMENT") && !std::getenv("LLVOS_WINDOW_DISABLE"))
-        return;
-    // v0.1.x never probes, initializes or runs on a GPU. Reject a forced
+    // Reject a forced
     // device route inside the input vote, even if requested on one rank.
     bool selected = false;
     for (const auto &arg : arguments) {
@@ -109,7 +106,7 @@ static void configure(Program &program, const char *hostLimit, const std::vector
         if (selected) throw std::runtime_error("duplicate --llvos-backend");
         selected = true;
         if (arg != "--llvos-backend=cpu")
-            throw std::runtime_error(arg + " unavailable: v0.1.x is CPU-only. Use offline device emission");
+            throw std::runtime_error(arg + " unavailable: this build is CPU-only. Use offline device emission");
     }
     auto args = lean_mk_empty_array();
     for (const auto &arg : arguments)
@@ -158,16 +155,18 @@ static bool exchangeImage(const World &world, Program &program, bool broadcast, 
     const Word flags = static_cast<Word>(!broadcast && program.shared) | (windows ? 2 : 0) |
                        (protocol ? 4 : 0) | (lifetime ? 8 : 0) | (hosts ? 16 : 0) |
                        policy | (broadcast ? distribute : 0);
-    const std::array<Word, 3> local = {adapterVersion, flags, image.size()};
+    const std::array<Word, 5> local = {adapterVersion, flags, image.size(), LLVOS_IMAGE,
+        windows || protocol || lifetime || hosts ? LLVOS_TRACE : 0u};
     auto header = local;
-    mpi(MPI_Bcast(header.data(), 3, MPI_UINT64_T, 0, MPI_COMM_WORLD));
+    mpi(MPI_Bcast(header.data(), header.size(), MPI_UINT64_T, 0, MPI_COMM_WORLD));
     bool same = header == local;
     // The initial broadcast carries the unconfigured image. Receivers
     // do not know its length or policy. If modes disagree, all ranks
     // still drain the same chunks and take the same first vote.
     const bool receive = broadcast && world.rank != 0;
     if (receive) {
-        same = header[0] == adapterVersion && (header[1] & ~(optimize | extended)) == flags;
+        same = header[0] == adapterVersion && header[3] == local[3] && header[4] == local[4] &&
+                (header[1] & ~(optimize | extended)) == flags;
         const Word code = (header[1] & extended) >> 8;
         program.policy = (header[1] & optimize) ? Policy::O2 : static_cast<Policy>(code);
         if (code && ((header[1] & optimize) || program.policy == Policy::O2)) same = false;

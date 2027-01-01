@@ -1,53 +1,67 @@
+llo 1
 ; Richardson iteration for [4 1; 1 3] x = [6, 7]. The solution is [1, 2].
 ; Run with --llvos-arg=rate=0.25 --llvos-arg=tol=1.0e-6
 system @rows = ring 5
 
-define f64 @copy(f64 %x) {
-  ret f64 %x
+define double @copy(double %x) {
+  ret double %x
 }
 
-define f64 @rhs(i64 %i) {
-  %x = uitofp i64 %i to f64
-  %b = fadd f64 6.0, %x
-  ret f64 %b
+define double @rhs(i64 %i) {
+  %x = uitofp i64 %i to double
+  %b = fadd double 6.0, %x
+  ret double %b
 }
 
-define kernel @step(read f64 %a, read f64 %b, read f64 %x, write f64 %y, write f64 %squares, f64 %rate) {
+define kernel @step(read double %a, read double %b, read double %x, write double %y, write double %squares, double %rate) {
   %first = mul i64 %index, 2
   %last = add i64 %first, 1
-  %left = load f64 %a, %first
-  %right = load f64 %a, %last
-  %x0 = load f64 %x, 0
-  %x1 = load f64 %x, 1
-  %p = fmul f64 %left, %x0
-  %q = fmul f64 %right, %x1
-  %ax = fadd f64 %p, %q
-  %target = load f64 %b, %index
-  %r = fsub f64 %target, %ax
-  %r2 = fmul f64 %r, %r
-  %delta = fmul f64 %rate, %r
-  %previous = load f64 %x, %index
-  %new = fadd f64 %previous, %delta
-  store f64 %new to %y
-  store f64 %r2 to %squares
+  %left = load double %a, %first
+  %right = load double %a, %last
+  %x0 = load double %x, 0
+  %x1 = load double %x, 1
+  %p = fmul double %left, %x0
+  %q = fmul double %right, %x1
+  %ax = fadd double %p, %q
+  %target = load double %b, %index
+  %r = fsub double %target, %ax
+  %r2 = fmul double %r, %r
+  %delta = fmul double %rate, %r
+  %previous = load double %x, %index
+  %new = fadd double %previous, %delta
+  store double %new to %y
+  store double %r2 to %squares
   ret void
 }
 
-define llo @boot(f64 %rate, f64 %tol) {
+define kernel @copy.each(write double %dst, double %value) {
+  %result = call double @copy(double %value)
+  store double %result to %dst
+  ret void
+}
+
+define kernel @rhs.each(write double %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call double @rhs(i64 %absolute)
+  store double %result to %dst
+  ret void
+}
+
+define llo @boot(double %rate, double %tol) {
 entry:
-  %A = alloc f64 4 across all
-  %b = alloc f64 2 across all
-  %u = alloc f64 2 across all
-  %v = alloc f64 2 across all
-  %s = alloc f64 2 across all
-  %init = launch @copy(f64 1.0) write %A
-  %rhs = launch @rhs(i64 %index) write %b
+  %A = alloc double 4 across all
+  %b = alloc double 2 across all
+  %u = alloc double 2 across all
+  %v = alloc double 2 across all
+  %s = alloc double 2 across all
+  %init = launch @copy.each(%A, 1.0)
+  %rhs = launch @rhs.each(%b)
   wait %init
   ; Assemble the diagonal while the right-hand side is in flight.
   %d0 = borrow.window add %A from 0 count 1 on 0
   %d1 = borrow.window add %A from 3 count 1 on 1
-  window.add f64 3.0 to %d0
-  window.add f64 2.0 to %d1
+  window.add double 3.0 to %d0
+  window.add double 2.0 to %d1
   close %d1
   close %d0
   wait %rhs
@@ -56,14 +70,14 @@ loop:
   %x = phi region [ %u, %entry ], [ %y, %loop ]
   %y = phi region [ %v, %entry ], [ %x, %loop ]
   %i = phi i64 [ 0, %entry ], [ %next, %loop ]
-  %j = launch @step(read f64 %A, read f64 %b, read f64 %x, write f64 %y, write f64 %s, f64 %rate)
+  %j = launch @step(%A, %b, %x, %y, %s, %rate)
   wait %j
   %r = borrow.window read %s on 2
-  %sum = window.sum f64 %r on all
+  %sum.field, %sum = reduce.fadd double %r on all
   close %r
-  release %sum
-  %norm = sqrt f64 %sum
-  %small = fcmp ole f64 %norm, %tol
+  release %sum.field
+  %norm = call double @llvm.sqrt.f64(double %sum)
+  %small = fcmp ole double %norm, %tol
   %next = add i64 %i, 1
   %limit = icmp eq i64 %i, 100
   %done = or i1 %small, %limit
@@ -72,16 +86,16 @@ end:
   ; %norm measures the input iterate, so report that same %x.
   %iters = spawn @identity(i64 %i) on 0
   wait %iters
-  %res = spawn @copy(f64 %norm) on 0
+  %res = spawn @copy(double %norm) on 0
   wait %res
   %l = borrow.window read %x from 0 count 1 on 0
-  %x0 = window.load f64 %l
+  %x0 = window.load double %l
   close %l
-  print f64 %x0
+  print double %x0
   %h = borrow.window read %x from 1 count 1 on 0
-  %x1 = window.load f64 %h
+  %x1 = window.load double %h
   close %h
-  print f64 %x1
+  print double %x1
   release %s
   release %y
   release %x

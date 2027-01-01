@@ -66,7 +66,7 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   [JIT policies](../tests/policies.py), [ORC cache integrity and reuse](../tests/jit_cache.py),
   [cross objects and offline PTX and Tile IR](../tests/targets.py),
   [projected device loans and event replay](../tests/device_plan.py),
-  [Clang worker import, 120 generated integer graphs and ABI 7 replay](../tests/llvm_worker.py),
+  [Clang worker import, 120 generated integer graphs and obsolete ABI rejection](../tests/llvm_worker.py),
   [control flow, loan transfers, choices and replay](../tests/control.py),
   [placement and resource admission](../tests/launch.py),
   [stack use](../tests/shards.py), [stdout failures](../tests/stdout.py),
@@ -78,11 +78,10 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   or skipped tests. The worker suite checks [ARM64 IR at `-O0` and `-O2`](../tests/fixtures/clang/)
   against a compiled C reference, replays one producer's traces with the
   other producer's bitcode and checks fresh IR when `clang` is installed
-  next to `llvm-as`. The native suite replays the [v0.1.0 capture](../tests/fixtures/v0.1.0/)
-  with all three trace families. The floating-point suite replays the
-  [v0.1.1 capture](../tests/fixtures/v0.1.1/) and checks intermediate
-  fields and both binary64 sums. The [ABI 7 capture](../tests/fixtures/abi7/)
-  tests offline replay and rejection at startup. The
+  next to `llvm-as`. The [ABI suite](../tests/abi.py) checks generation,
+  Runtime requirements, scalar snapshots, bitcode round trips and split
+  indices. The native, floating and worker suites require rejection of
+  [archived v0.1.x captures](../tests/fixtures/). The
   [choice probe](../tests/control_probe.c) holds back one receipt until
   both uninvolved ranks have reached finalization.
   [Synthetic tests](../scripts/test_qualification.py)
@@ -133,7 +132,7 @@ initialization, argument binding and specialization. `LLVOS cache`
 separates lookup, compilation or loading, and storage. These finer timers
 overlap the original phases. Performance is recorded for comparison.
 
-The v0.1.x jobs run on CPU only. They never enumerate GPUs or initialize
+These jobs run on CPU only. They never enumerate GPUs or initialize
 CUDA. [Optional offline assembly](device-codegen.md#offline-assembly)
 and [A100 release qualification](https://github.com/MGYamada/llvos-project/issues/42)
 are separate. The latter is required for v0.2.0.

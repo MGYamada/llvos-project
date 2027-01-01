@@ -34,7 +34,7 @@ def probe(size):
     queries = []
     for i in range(size):
         queries.extend([f"  %r{i} = borrow.window read %y from {i} count 1 on 0 via messages",
-                        f"  %v{i} = window.sum i64 %r{i}", f"  close %r{i}", f"  print i64 %v{i}"])
+                        f"  %v{i} = reduce.add i64 %r{i}", f"  close %r{i}", f"  print i64 %v{i}"])
     return program(size).replace("  release %y", "\n".join(queries + ["  release %y"]))
 
 
@@ -70,7 +70,7 @@ def verify(out, ranks, expected):
 def check_loans(c):
     path = c.root / "bad.llo"
     for action in ["%wbad = borrow.window read %y on 0\n  close %wbad",
-                   "%clear = launch @fill(i64 0) write %x\n  wait %clear",
+                   "%clear = launch @seed.each(%x)\n  wait %clear",
                    "%overwrite = borrow.window write %x on 0\n  close %overwrite"]:
         path.write_text(SOURCE.replace("  wait %j", f"  {action}\n  wait %j"))
         _, err = run([c.compiler, "--check", path], env=c.env, success=False)
@@ -88,38 +88,45 @@ def check_loans(c):
     # different owner partition. Reassembling the complete region is valid.
     sliced = SOURCE.replace("%x = alloc i64 16", "%x = alloc i64 32").replace(
         "  %j =", "  %left, %right = split %x at 16\n  %j =").replace(
-        "neighbors %x", "neighbors %left").replace(
+        "@jacobi.each(%x,", "@jacobi.each(%left,").replace(
         "  release %x", "  %whole = merge %left, %right\n  release %whole")
     merged = SOURCE.replace("  %j =", "  %l, %r = split %x at 8\n  %full = merge %l, %r\n  %j =")
-    path.write_text(merged.replace("neighbors %x", "neighbors %full").replace("release %x", "release %full"))
+    path.write_text(merged.replace("@jacobi.each(%x,", "@jacobi.each(%full,").replace("release %x", "release %full"))
     run([c.compiler, "--check", path], env=c.env)
     for text in [SOURCE.replace("%y = alloc i64 16", "%y = alloc i64 15"),
-                 SOURCE.replace("neighbors %x", "neighbors %y"), program(1), sliced]:
+                 SOURCE.replace("@jacobi.each(%x,", "@jacobi.each(%y,"), program(1), sliced]:
         path.write_text(text)
         run([c.compiler, "--check", path], env=c.env, success=False)
 
 
 def two_inputs(c):
     heat = (ROOT / "examples/heat.llo").read_text()
-    wave = heat.replace("  %s = fmul f64 %neighbors, 0.25\n  %c = fmul f64 %center, 0.5\n"
-                        "  %value = fadd f64 %s, %c", "  %value = fsub f64 %neighbors, %center")
-    wave = wave.replace("  %job =", """  %prev = alloc f64 19 across all
-  %old = launch @seed(f64 1.0) write %prev
+    wave = heat.replace("  %s = fmul double %neighbors, 0.25\n  %c = fmul double %center, 0.5\n"
+                        "  %value = fadd double %s, %c", "  %value = fsub double %neighbors, %center")
+    wave = wave.replace("define llo", """define kernel @init(write double %dst, double %value) {
+  %v = call double @seed(double %value)
+  store double %v to %dst
+  ret void
+}
+define llo""").replace("@step.each(read double %src, ", "@step.each(read double %src, read double %old, ")
+    wave = wave.replace("load double %src, %index", "load double %old, %index")
+    wave = wave.replace("  %job =", """  %prev = alloc double 19 across all
+  %old = launch @init(%prev, 1.0)
   wait %old
-  %job =""").replace("neighbors %x, f64 %x", "neighbors %x, f64 %prev")
+  %job =""").replace("@step.each(%x, %y)", "@step.each(%x, %prev, %y)")
     wave = wave.replace("  release %x", "  release %prev\n  release %x")
-    for name, source, size, ty in [("heat", heat, 19, "f64"), ("tiny", heat, 1, "f32"),
-                                   ("wave", wave, 23, "f64"), ("short", wave, 4, "f32")]:
+    for name, source, size, ty in [("heat", heat, 19, "double"), ("tiny", heat, 1, "float"),
+                                   ("wave", wave, 23, "double"), ("short", wave, 4, "float")]:
         loads = []
         for i in range(size):
             loads.extend([f"%r{i} = borrow.window read %y from {i} count 1 on 0",
-                          f"%v{i} = window.load f64 %r{i}", f"close %r{i}", f"print f64 %v{i}"])
+                          f"%v{i} = window.load double %r{i}", f"close %r{i}", f"print double %v{i}"])
         text = source.replace("  release %x", "\n".join(loads + ["  release %x"]))
-        image = c.build(name, text.replace("f64", ty).replace("19 across", f"{size} across"))
+        image = c.build(name, text.replace("double", ty).replace("19 across", f"{size} across"))
         xs = [0] + list(range(1, size + 1)) + [0]
         values = [((xs[i] + xs[i+2]) * 0.25 + xs[i+1] * 0.5 if source == heat
                    else xs[i] + xs[i+2] - 2) for i in range(size)]
-        fmt = ">d" if ty == "f64" else ">f"
+        fmt = ">d" if ty == "double" else ">f"
         expected = ["f0x" + struct.pack(fmt, v).hex() for v in [sum(values), *values]]
         for n, options in [(1, {}), (3, {}), (4, {"LLVOS_PLACEMENT": ",".join(map(str, IRREGULAR))})]:
             out, log, capture = c.launch(image, n, **options)
@@ -130,7 +137,7 @@ def two_inputs(c):
             check(sum(s.startswith("stencil-return ") for s in life) == 2, life)
 
     # Each incoming ticket must carry both implicit read loans through the join.
-    launch = "launch @step(f64 neighbors %x, f64 %prev) write %y"
+    launch = "launch @step.each(%x, %prev, %y)"
     carried = wave.replace(f"  %job = {launch}", f"""  %one = icmp eq i64 %size, 1
   br i1 %one, label %left, label %right
 left:
@@ -151,14 +158,14 @@ join:
         path.write_text(carried.replace("  wait %job", f"  release {src}\n  wait %job"))
         run([c.compiler, "--check", path], env=c.env, success=False)
     for text in [wave.replace("  wait %job", "  release %prev\n  wait %job"),
-                 wave.replace("  wait %job", "  %k = launch @seed(f64 0.0) write %prev\n  wait %job")]:
+                 wave.replace("  wait %job", "  %k = launch @init(%prev, 0.0)\n  wait %job")]:
         path.write_text(text)
         _, err = run([c.compiler, "--check", path], env=c.env, success=False)
         check("wait %job" in err, err)
-    for text in [wave.replace("alloc f64 19", "alloc f64 18", 1),
-                 wave.replace("f64 %prev) write", "f32 %prev) write"),
-                 wave.replace("write %y", "write %x"),
-                 wave.replace(", f64 %prev) write", ") write")]:
+    for text in [wave.replace("alloc double 19", "alloc double 18", 1),
+                 wave.replace("read double %old", "read float %old"),
+                 wave.replace("(%x, %prev, %y)", "(%x, %prev, %x)"),
+                 wave.replace("(%x, %prev, %y)", "(%x, %y)")]:
         path.write_text(text)
         run([c.compiler, "--check", path], env=c.env, success=False)
 
@@ -169,8 +176,8 @@ def inspected(text, names, size):
         for i in range(size):
             key = f"probe{name}{i}"
             code.extend([f"  %{key} = borrow.window read %{name} from {i} count 1 on 0",
-                         f"  %v{key} = window.load f64 %{key}",
-                         f"  close %{key}", f"  print f64 %v{key}"])
+                         f"  %v{key} = window.load double %{key}",
+                         f"  close %{key}", f"  print double %v{key}"])
     return text.replace("  release ", "\n".join(code + ["  release "]), 1)
 
 
@@ -180,17 +187,17 @@ def pair_sum(xs):
     return xs[0]
 
 
-def bits(xs, ty="f64"):
-    return ["f0x" + struct.pack(">d" if ty == "f64" else ">f", x).hex() for x in xs]
+def bits(xs, ty="double"):
+    return ["f0x" + struct.pack(">d" if ty == "double" else ">f", x).hex() for x in xs]
 
 
 def bulk_inputs(c):
     ssh, wave, leap = [(ROOT / f"examples/{name}.llo").read_text() for name in ("ssh", "wave", "leapfrog")]
     irregular = {"LLVOS_PLACEMENT": ",".join(map(str, IRREGULAR))}
     for name, text, reads in [("ssh", ssh, 2), ("wave", wave, 3)]:
-        for size, ty in [(23, "f64"), (7, "f64"), (1, "f32")]:
+        for size, ty in [(23, "double"), (7, "double"), (1, "float")]:
             source = inspected(text.replace("23 across", f"{size} across"), ["y"], size)
-            image = c.build(f"{name}-{size}", source.replace("f64", ty))
+            image = c.build(f"{name}-{size}", source.replace("double", ty))
             x = [0, *range(1, size+1), 0]
             if name == "ssh":
                 a = [1.0 - (i % 2) * 0.5 for i in range(size)]
@@ -217,7 +224,7 @@ def bulk_inputs(c):
                     check("rank 1" in err, err)
 
     # Forward a three-read ticket through either predecessor of a join.
-    stmt = "launch @step(f64 neighbors %x, f64 %x, f64 %w) write %y"
+    stmt = "launch @step.each(%x, %w, %y)"
     joined = wave.replace(f"  %j = {stmt}", f"""  %one = icmp eq i64 %size, 1
   br i1 %one, label %a1, label %a2
 a1:
@@ -234,11 +241,11 @@ merge:
         verify(out, [i % n for i in range(7)], bits([511.5]))
 
     path = c.root / "invalid-bulk.llo"
-    for bad in [ssh.replace("right %x", "right %a"), ssh.replace("write %y", "write %x"),
-                wave.replace("f64 %w) write", "i64 %w) write"),
-                wave.replace("%w = alloc f64 23", "%w = alloc f64 24"),
+    for bad in [ssh.replace("(%x, %a, %y)", "(%x, %y, %y)"), ssh.replace("(%x, %a, %y)", "(%x, %a, %x)"),
+                wave.replace("read double %src1", "read i64 %src1"),
+                wave.replace("%w = alloc double 23", "%w = alloc double 24"),
                 joined.replace("  wait %j", "  release %w\n  wait %j"),
-                leap.replace("write %w", "write %x"),
+                leap.replace("@advance.each(%x, %w)", "@advance.each(%x, %x)"),
                 leap.replace("  wait %a", "  %bad = borrow.window read %w on 0\n  close %bad\n  wait %a"),
                 leap.replace("  wait %a", "  release %x\n  wait %a")]:
         path.write_text(bad)
@@ -252,17 +259,19 @@ def leapfrog(c):
     # Independent four-buffer spelling. Each loop iteration writes the
     # other two regions and swaps both pairs on the back edge.
     four = text.replace("%x = alloc", "%x0 = alloc").replace("%w = alloc", "%w0 = alloc")
-    four = four.replace("  %s = launch", """  %x1 = alloc f64 23 across all
-  %w1 = alloc f64 23 across all
-  %s = launch""").replace("write %x\n  wait %s", "write %x0\n  wait %s")
+    four = four.replace("  %s = launch", """  %x1 = alloc double 23 across all
+  %w1 = alloc double 23 across all
+  %s = launch""").replace("@seed.each(%x)", "@seed.each(%x0)")
     four = four.replace("  %i = phi", """  %x = phi region [ %x0, %entry ], [ %x2, %loop ]
   %x2 = phi region [ %x1, %entry ], [ %x, %loop ]
   %w = phi region [ %w0, %entry ], [ %w2, %loop ]
   %w2 = phi region [ %w1, %entry ], [ %w, %loop ]
   %i = phi""")
-    four = four.replace("write %w\n", "write %w2\n").replace("neighbors %w,", "neighbors %w2,")
-    four = four.replace("write %x\n", "write %x2\n").replace("read %x on", "read %x2 on")
-    four = four.replace("read %w on", "read %w2 on").replace("  ret void", "  release %x2\n  release %w2\n  ret void")
+    four = four.replace("inout double %dst", "read double %old, write double %dst")
+    four = four.replace("load double %dst,", "load double %old,")
+    four = four.replace("@advance.each(%x, %w)", "@advance.each(%x, %w, %w2)")
+    four = four.replace("@retreat.each(%w, %x)", "@retreat.each(%w2, %x, %x2)").replace("read %x on", "read %x2 on")
+    four = four.replace("read %w on", "read %w2 on").replace("  release %x\n", "  release %x\n  release %x2\n  release %w2\n")
     for size in (23, 7):
         x, w = [float(i+1) for i in range(size)], [0.0] * size
         for _ in range(8):
@@ -290,36 +299,61 @@ def scalar_inputs(c):
     # One worker can have different input layouts at different calls.
     # Test both absolute-index conversions and the register at a nonzero
     # parameter position. A purely local update must send no halos.
-    source = """system @s = ring 7
-define f64 @seed(f64 %i) {
-  %v = fadd f64 %i, 1.0
-  ret f64 %v
+    source = """llo 1
+system @s = ring 7
+define double @seed(double %i) {
+  %v = fadd double %i, 1.0
+  ret double %v
 }
-define f64 @mix(f64 %x, f64 %p, i64 %a, f64 %b, f64 %i, i64 %j) {
-  %r = uitofp i64 %a to f64
-  %z = uitofp i64 %j to f64
-  %s = fmul f64 %p, %r
-  %t = fadd f64 %x, %s
-  %u = fadd f64 %t, %b
-  %v = fadd f64 %u, %i
-  %w = fadd f64 %v, %z
-  ret f64 %w
+define double @mix(double %x, double %p, i64 %a, double %b, double %i, i64 %j) {
+  %r = uitofp i64 %a to double
+  %z = uitofp i64 %j to double
+  %s = fmul double %p, %r
+  %t = fadd double %x, %s
+  %u = fadd double %t, %b
+  %v = fadd double %u, %i
+  %w = fadd double %v, %z
+  ret double %w
 }
+define kernel @seed.each(write double %dst) {
+  %absolute = add i64 %dst.base, %index
+  %i = uitofp i64 %absolute to double
+  %result = call double @seed(double %i)
+  store double %result to %dst
+  ret void
+}
+
+define kernel @seed.eachX(write double %dst, double %value) {
+  %result = call double @seed(double %value)
+  store double %result to %dst
+  ret void
+}
+
+define kernel @mix.each(read double %src, read double %src1, write double %dst, i64 %value) {
+  %v0 = load double %src, %index
+  %v1 = load double %src1, %index
+  %absolute = add i64 %dst.base, %index
+  %i = uitofp i64 %absolute to double
+  %result = call double @mix(double %v0, double %v1, i64 %value, double 0.25, double %i, i64 %absolute)
+  store double %result to %dst
+  ret void
+}
+
 define llo @boot() {
-  %x = alloc f64 23 across all
-  %p = alloc f64 23 across all
-  %y = alloc f64 23 across all
-  %s = launch @seed(f64 %index) write %x
-  %t = launch @seed(f64 1.0) write %p
+  %x = alloc double 23 across all
+  %p = alloc double 23 across all
+  %y = alloc double 23 across all
+  %s = launch @seed.each(%x)
+  %t = launch @seed.eachX(%p, 1.0)
   wait %s
   wait %t
   %a = add i64 %nodes, 1
-  %j = launch @mix(f64 %x, f64 %p, i64 %a, f64 0.25, f64 %index, i64 %index) write %y
+  %j = launch @mix.each(%x, %p, %y, %a)
   wait %j
   %w = borrow.window read %y on 0
-  %sum = window.sum f64 %w
+  %sum = reduce.fadd double %w
   close %w
-  print f64 %sum
+  print double %sum
   release %x
   release %p
   release %y
@@ -327,21 +361,26 @@ define llo @boot() {
 }
 """
     options = {"LLVOS_PLACEMENT": ",".join(map(str, IRREGULAR))}
+    def in_place(s):
+        return (s.replace("load double %src, %index", "load.offset double %src, -1")
+                .replace("read double %src1, write double %dst", "inout double %dst")
+                .replace("load double %src1,", "load double %dst,")
+                .replace("@mix.each(%x, %p, %y, %a)", "@mix.each(%x, %p, %a)"))
+
     expected = [i+1 + 2*8 + 0.25 + i+i for i in range(23)]
     for mode in ("local", "halo", "pooled"):
         text = source
         ys = expected
         if mode == "halo":
-            text = text.replace("f64 %x, f64 %p, i64 %a, f64 0.25", "f64 right %x, f64 %p, i64 %a, f64 0.25")
+            text = text.replace("load double %src, %index", "load.offset double %src, 1")
             ys = [v+1 if i != 22 else v-23 for i, v in enumerate(expected)]
         if mode == "pooled":
             # An in-place update with a body longer than the inline limit.
             # Keep the uniform and index operands live on both edge paths.
-            text = text.replace("f64 %x, f64 %p, i64 %a, f64 0.25", "f64 left %x, f64 %p, i64 %a, f64 0.25")
-            text = text.replace("write %y", "write %p").replace("read %y on", "read %p on")
-            text = text.replace("  ret f64 %w", "\n".join(
-                ["  %p0 = fadd f64 %w, 1.0"] + [f"  %p{i+1} = fadd f64 %p{i}, 1.0" for i in range(32)] +
-                ["  ret f64 %p32"]))
+            text = in_place(source).replace("read %y on", "read %p on")
+            text = text.replace("  ret double %w", "\n".join(
+                ["  %p0 = fadd double %w, 1.0"] + [f"  %p{i+1} = fadd double %p{i}, 1.0" for i in range(32)] +
+                ["  ret double %p32"]))
             ys = [v + 32 for v in expected]
         key = "p" if mode == "pooled" else "y"
         image = c.build("mixed-" + mode, inspected(text, [key], 23))
@@ -353,7 +392,10 @@ define llo @boot() {
             check([s.split()[-1] for s in lines if s.startswith("flow-argument ")] == ["8"], lines)
     # The same worker at two sites must not accidentally reuse a literal
     # or the first site's halo/element mapping.
-    both = source.replace("  %w = borrow", """  %k = launch @mix(f64 left %x, f64 %y, i64 2, f64 1.5, f64 %index, i64 %index) write %y
+    second = in_place(source).split("define kernel @mix.each")[1].split("define llo")[0]
+    second = second.replace("double 0.25", "double 1.5")
+    both = source.replace("define llo", "define kernel @next" + second + "define llo")
+    both = both.replace("  %w = borrow", """  %k = launch @next(%x, %y, 2)
   wait %k
   %w = borrow""")
     out, log, _ = c.launch(c.build("both-layouts", inspected(both, ["y"], 23)), 4, **options)
@@ -364,8 +406,8 @@ define llo @boot() {
     for old, new, reason in [
             ("add i64 %nodes", "add i64 %rank", "rank-dependent worker input"),
             ("add i64 %nodes", "add i32 3", "type or dominance"),
-            ("i64 %a, f64 0.25", "i64 %a, f64 %size", "one uniform"),
-            ("i64 %a, f64 0.25", "i64 %a, f64 %a", "conflicting types i64, f64")]:
+            ("(%x, %p, %y, %a)", "(%x, %p, %y, %a, %size)", "argument list"),
+            ("(%x, %p, %y, %a)", "(%x, %p, %y, %rank)", "rank-dependent")]:
         path.write_text(source.replace(old, new))
         _, error = run([c.compiler, "--check", path], env=c.env, success=False)
         check(reason in error, error)
@@ -377,16 +419,24 @@ define llo @boot() {
 
 def range_workers(c):
     # The two instcombine passes may need more than one iteration.
-    program = """define i64 @mod8(i64 %x) {
+    program = """llo 1
+define i64 @mod8(i64 %x) {
   %r = and i64 %x, 7
   ret i64 %r
 }
+define kernel @mod8.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @mod8(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
   %a = alloc i64 16 across all
-  %j = launch @mod8(i64 %index) write %a
+  %j = launch @mod8.each(%a)
   wait %j
   %w = borrow.window read %a on 0
-  %s = window.sum i64 %w
+  %s = reduce.add i64 %w
   close %w
   print i64 %s
   release %a
@@ -396,11 +446,11 @@ define llo @boot() {
     for name, body, result in [
         ("mask", "and i64 %x, 7", 56),
         ("negate", "sub i64 0, %x", MOD - 120),
-        ("nonzero", "eq i64 %x, 0\n  %r = eq i64 %h, 0", 15),
+        ("nonzero", "icmp ne i64 %x, 0\n  %r = zext i1 %h to i64", 15),
     ]:
         text = program.replace("and i64 %x, 7", body)
         if name == "nonzero":
-            text = text.replace("%r = eq i64 %x", "%h = eq i64 %x")
+            text = text.replace("%r = icmp ne i64 %x", "%h = icmp ne i64 %x")
         out, _, _ = c.launch(c.build(name, text), 2)
         check(rows(out) == {(0, 0): [(3, result)]}, out)
 
@@ -425,15 +475,15 @@ def main(c):
     # Two jobs may share the same input. The second wait must release only
     # its own read loan. After both waits the input is safe to release.
     twin = SOURCE.replace("  wait %j", """  %z = alloc i64 16 across all
-  %k = launch @jacobi(i64 neighbors %x) write %z
+  %k = launch @jacobi.each(%x, %z)
   %input = borrow.window read %x on 0 via messages
-  %before = window.sum i64 %input
+  %before = reduce.add i64 %input
   close %input
   print i64 %before
   wait %k
   wait %j
   %read = borrow.window read %z on 0 via messages
-  %other = window.sum i64 %read
+  %other = reduce.add i64 %read
   close %read
   print i64 %other
   release %z""")

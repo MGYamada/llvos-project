@@ -50,7 +50,7 @@ def scalarType : String → Except Diagnostic ScalarType
   | "f32" => .ok .f32
   | "f64" => .ok .f64
   | ty => .error <| diagnostic .typeMismatch s!"unknown scalar type '{ty}'" []
-      (some "Use i64, f32 or f64")
+      (some "Use i64, float or double")
 
 def typedLiteral (ty : ScalarType) (s : String) : Except Diagnostic UInt64 :=
   if ty.isFloat then floatLiteral ty s
@@ -62,10 +62,10 @@ def requireType (expected actual : ScalarType) (site : String) (names : List Str
   unless actual == expected do
     let hint := match expected, actual with
       | .i64, _ => "Use an i64 value"
-      | _, .i64 => s!"Use an {expected} value or convert i64 with 'uitofp' in a worker"
-      | .f64, _ => "Use an f64 value or widen f32 with 'fpext' in a worker"
-      | .f32, _ => "Use an f32 value or narrow f64 with 'fptrunc' in a worker"
-    throw <| diagnostic .typeMismatch s!"type mismatch for {site}: expected {expected}, got {actual}"
+      | _, .i64 => s!"Use a {expected.llvm} value or convert i64 with 'uitofp' in a worker"
+      | .f64, _ => "Use a double value or widen float with 'fpext' in a worker"
+      | .f32, _ => "Use a float value or narrow double with 'fptrunc' in a worker"
+    throw <| diagnostic .typeMismatch s!"type mismatch for {site}: expected {expected.llvm}, got {actual.llvm}"
       names (some hint)
 
 private def layout : List String → Except Diagnostic Layout
@@ -100,12 +100,14 @@ private def binary (s : String) (ty : ScalarType) : Except Diagnostic Binary :=
   | "and" => .ok .and
   | "or" => .ok .or
   | "xor" => .ok .xor
+  | "udiv" => .ok .udiv
+  | "urem" => .ok .urem
   | "lshr" => .ok .lshr
   | "eq" => .ok .eq
   | "ult" => .ok .ult
   | _ =>
     let ops := if ty.isFloat then "'fadd', 'fsub', 'fmul', 'fdiv', 'sqrt'"
-      else "'add', 'sub', 'mul', 'and', 'or', 'xor', 'lshr', 'eq', 'ult'"
+      else "'add', 'sub', 'mul', 'and', 'or', 'xor', 'lshr', 'eq', 'ult', 'udiv', 'urem'"
     .error <| diagnostic .unknownInstruction s!"unsupported {ty} operation '{s}'" []
       (some s!"Expected one of {ops}")
 
@@ -139,6 +141,9 @@ private def calculation (env : Registers) (dst : String) (rhs : List String) :
     if (fpOp? op).isSome && ["fast", "reassoc", "contract", "nnan", "ninf", "nsz", "arcp", "afn"].contains flag then
       throw <| diagnostic .malformedInstruction s!"unsupported floating-point flag '{flag}'" []
         (some s!"Remove '{flag}' and use '{op} TYPE VALUE, VALUE' to round each operation separately")
+  if rhs.head? == some "select" then
+    throw <| diagnostic .malformedInstruction "select requires an i1 condition" [dst]
+      (some "Use an LLVM worker with 'icmp' or 'fcmp' and 'select i1', or a slice kernel")
   match rhs with
   | ["sqrt", ty, x] =>
     let ty ← scalarType ty
@@ -170,7 +175,11 @@ private def calculation (env : Registers) (dst : String) (rhs : List String) :
     -- A call returning a literal is inlined as an alias. The source
     -- count must still be written as a literal, even for such a call.
     if intOp == .lshr && y.startsWith "%" then throw <| shiftError dst op name x y 64
-    step.checkShift.mapError fun _ => shiftError dst op name x y 64
+    if intOp == .udiv || intOp == .urem then
+      if y.startsWith "%" || !step.checkImmediate.isOk then
+        throw <| diagnostic .invalidArgument s!"{op} requires a nonzero i64 literal divisor" [dst, y]
+          (some "Use a nonzero i64 literal or a slice kernel for a checked dynamic divisor")
+    else step.checkImmediate.mapError fun _ => shiftError dst op name x y 64
     return (step, ty)
   | [op, src, x, "to", dst] =>
     let src ← scalarType src
@@ -198,6 +207,9 @@ private def inlineCall (env : Registers) (workers : Array (String × Worker)) (b
   let output ← scalarType out
   unless input.isFloat || output.isFloat do
     throw <| diagnostic .malformedInstruction "use LLVM for integer helper calls"
+  if fn == s!"@llvm.sqrt.{ty}" && input == output then
+    throw <| diagnostic .unknownInstruction s!"{fn} is an LLVM intrinsic" [x]
+      (some s!"Use 'sqrt {ty} {x}' here or call the intrinsic in an LLVM worker using {input.llvm}")
   let some (_, w) := workers.find? (·.1 == fn) |
     throw <| diagnostic .unknownWorker s!"missing local helper definition for {fn}" [fn]
   if !w.extra.isEmpty || w.graph?.isSome then
@@ -297,7 +309,7 @@ def bulk? (words : List String) : Option Bulk := do
   let mut args := #[]
   for p in rev.reverse.splitOn "," do
     let a ← match p with
-      | [ty, "element", src] => some (BulkArg.mk ty .element src)
+      | [ty, "element", src] => some (BulkArg.mk ty (if src == dst then .output else .element) src)
       | [ty, "neighbors", src] => some (BulkArg.mk ty .neighbors src)
       | [ty, "left", src] => some ⟨ty, .left, src⟩
       | [ty, "right", src] => some ⟨ty, .right, src⟩
@@ -326,19 +338,25 @@ def Bulk.inputs (b : Bulk) (n : Nat) : Array Line := Id.run do
     if a.kind == .element then reads := reads.push a.value
   return (reads.mapIdx fun i src => Line.mk n ["stencil input", inputName b.job i, src]).reverse
 
+/-- Only normalize inside LLVOS extensions. Native LLVM workers must
+    reach the LLVM reader with their original spelling and semantics. -/
+def lloToken : String → String
+  | "float" => "f32"
+  | "double" => "f64"
+  | other => other
+
 def bootLines (lines : List Line) : List Line := Id.run do
   let mut out := #[]
   for line in lines do
+    let line := { line with words := line.words.map lloToken }
     match line.words with
-    | [dst, "=", op, ty, src, "on", "all"] =>
-      if op != "reduce.add" && op != "window.sum" then
+    | [dst, ",", scalar, "=", op, ty, src, "on", "all"] =>
+      if !op.startsWith "reduce." then
         out := out.push line
         continue
-      -- The root field is internal. Preserve the ordinary reduction and
-      -- release the temporary as soon as all PIDs have its exact bits.
       let root := "root " ++ dst
       out := out.push { line with words := [root, "=", op, ty, src] }
-      out := out.push { line with words := ["broadcast root", dst, root, ty] }
+      out := out.push { line with words := ["broadcast root", dst, root, ty, scalar] }
       out := out.push { line with words := ["release", root] }
     | _ => for expanded in expand line do out := out.push expanded
   return out.toList
@@ -402,7 +420,7 @@ def parseWithReturn (text : String) : Except Diagnostic Source := do
 /-- The straight-line proof API treats the final return as shutdown.
     Graph admission inserts the same reads after identifying registers
     and returns them according to the live loans at each wait. -/
-def parse (text : String) : Except Diagnostic Source := do
+def parseCore (text : String) : Except Diagnostic Source := do
   let src ← parseWithReturn text
   let mut jobs : Std.HashMap String Nat := {}
   let mut out := #[]

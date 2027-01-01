@@ -39,7 +39,7 @@ structure Shape where
   bounds : Array LowerBound := #[]
 
 def Shape.start (params : Array Parameter) : Shape :=
-  { bounds := Array.replicate params.size { minimum := if Parameter.legacy params then 1 else 0 } }
+  { bounds := Array.replicate params.size { minimum := 0 } }
 
 def Shape.require (s : Shape) (region minimum line : Nat) : Shape := Id.run do
   let some idx := s.regions[region]? | return s
@@ -82,7 +82,7 @@ private def captureView (s : Shape) (v : Slice) : Option View := do
 inductive Step where
   | fixed (action : Action)
   | alloc (id : Nat) (element? : Option ScalarType)
-  | launch (ticket : Nat) (view : View) (worker : Nat) (value : Option UInt64) (arg : Option SSA.Value)
+  | launch (ticket : Nat) (view : View) (worker : Stencil) (value : Option UInt64) (arg : Option SSA.Value)
   | startRead (id : Nat) (view : View)
   | stencil (ticket : Nat) (dst : View) (source : Nat) (worker : Stencil) (arg : Option SSA.Value)
   | borrow (id : Nat) (view : View) (user : Target) (right : Right) (route : Route)
@@ -131,12 +131,6 @@ private def Step.minimum : Step → Nat
   | .launch _ v .. | .startRead _ v | .stencil _ v .. | .borrow _ v .. | .lend _ v ..
   | .shardSum v _ | .shardFill v _ => v.first + v.count?.getD 1
 
-private def directArgument : Action → Bool
-  | .apply (.memory (.dispatch ..)) _ => false
-  | .apply _ (.reg id) | .readRange _ _ (.reg id) .. | .scratch (.store _ _ (.reg id)) =>
-    id == Parameter.register
-  | _ => false
-
 structure Body where
   steps : Array Step
   edges : Array Edge
@@ -157,38 +151,11 @@ structure Template where
 
 namespace Template
 
-/-- ABI 10 already has a unique, implicit binding for every dynamic region.
-    Use its original encoding byte-for-byte, including inside trace headers. -/
-structure V10 where
-  parameter : Parameter
-  bound : LowerBound
-  layout : Layout
-  workers : Array Worker
-  choices : Array Choice
-  scalar : SSA.Graph
-  blocks : Array Template.Body
-  deriving FromJson, ToJson
-
-def version (t : Template) : Nat := if Parameter.legacy t.parameters then 10 else 11
-
-def legacy (t : Template) : V10 :=
-  ⟨t.parameters[0]!, t.bounds[0]!, t.layout, t.workers, t.choices, t.scalar, t.blocks⟩
-
 private def extentTable (s : Shape) : Array (Nat × Nat) :=
   s.regions.toArray.qsort (fun a b => a.1 < b.1)
 
-def V10.upgrade (old : V10) : Except String Template := do
-  unless old.parameter.type == "i64" do throw "expected an i64 @boot parameter"
-  let mut s : Shape := { bounds := #[old.bound] }
-  for b in old.blocks do
-    for step in b.steps do
-      if let .alloc region _ := step then s := s.allocate region 0
-  return ⟨#[old.parameter], #[old.bound], extentTable s, old.layout, old.workers,
-    old.choices, old.scalar, old.blocks⟩
-
 def encode (t : Template) : String :=
-  let body := if t.version == 10 then toJson t.legacy else toJson t
-  (Json.mkObj [("template", body), ("version", toJson t.version)]).compress
+  (Json.mkObj [("template", toJson t), ("version", toJson ABI.image)]).compress
 
 /-- Entry definitions exist only during checking and execution. -/
 def capture (params : Array Parameter) (s : Shape) (c : Code) : Template :=
@@ -233,7 +200,7 @@ def instantiate (t : Template) (values : Array Nat) (policy : Option Launch) : C
   ⟨t.layout, t.workers, t.choices, scalar, blocks, policy⟩
 
 /-- These bounds apply independently to every occurrence. The minimum
-    is nonzero precisely for an allocation extent or the ABI 10 parameter. -/
+    is nonzero precisely for a parameter used as an allocation extent. -/
 structure ValidValues (t : Template) (values : Array Nat) : Prop where
   arity : values.size = t.parameters.size
   shape : t.bounds.size = values.size
@@ -247,8 +214,10 @@ structure ValidValues (t : Template) (values : Array Nat) : Prop where
 def arguments (t : Template) (args : Array String) :
     Except Diagnostic (Array Nat) := do
   let params := t.parameters
+  if params.isEmpty && !args.isEmpty then
+    throw <| diagnostic .invalidArgument "unexpected --llvos-arg, this program has no @boot parameters"
   let names := params.map (·.name)
-  let hint := if Parameter.legacy params then
+  let hint := if params.size == 1 then
       params[0]?.bind fun p => t.bounds[0]?.bind fun b => p.hint b.minimum
     else some ("Supply one --llvos-arg=NAME=VALUE for each of " ++ String.intercalate ", " names.toList)
   let mut fields : Std.HashMap String String := {}
@@ -338,6 +307,8 @@ theorem bind_exact (t : Template) (values : Array Nat) (policy : Option Launch) 
         subst p
         refine ⟨?_, protocol⟩
         unfold Code.check at checked
+        split at checked
+        · contradiction
         split at checked <;> cases checked
         rfl
 
@@ -345,7 +316,7 @@ theorem bind_exact (t : Template) (values : Array Nat) (policy : Option Launch) 
     tagged use. A fixed operation may never hide a parameter-sized view.
     The extent table must cover exactly the symbolic allocations. -/
 def check (t : Template) : Except String Unit := do
-  unless !t.parameters.isEmpty && t.parameters.size == t.bounds.size do throw "invalid @boot signature"
+  unless t.parameters.size == t.bounds.size do throw "invalid @boot signature"
   let mut names : Std.HashSet String := {}
   for p in t.parameters do
     p.check.mapError toString
@@ -369,24 +340,16 @@ def check (t : Template) : Except String Unit := do
       let some r := step.region? | continue
       let some i := s.regions[r]? | throw "unbound parameter region"
       unless t.bounds[i]?.any (·.minimum ≥ step.minimum) do throw "parameter lower bound does not cover a slice"
-  let p ← (t.instantiate t.maximums none).check
+  let p ← (t.instantiate t.maximums none).check false
   Protocol.validate p.code t.parameters.size
-  if t.version == 10 && p.code.blocks.any (fun b => b.actions.any directArgument) then
-    throw "unsupported direct use of @boot parameter"
   unless (capture t.parameters { s with bounds := t.bounds } p.code).encode == t.encode do
     throw "invalid parameter use in control graph"
 
 def decode (text : String) : Except String Template := do
   let json ← Json.parse text
   let version ← json.getObjValAs? Nat "version"
-  let t ← match version with
-    | 10 => do (← json.getObjValAs? V10 "template").upgrade
-    | 11 => do
-      let body ← json.getObjVal? "template"
-      if (body.getObjVal? "parameters").isOk then fromJson? (α := Template) body
-      else throw "unsupported LLVOS template version"
-    | _ => throw "unsupported LLVOS template version"
-  unless version == t.version do throw "unsupported LLVOS template version"
+  unless version == ABI.image do throw "unsupported LLVOS Image version"
+  let t ← json.getObjValAs? Template "template"
   t.check
   unless t.encode == text do throw "noncanonical LLVOS template"
   return t
@@ -400,17 +363,8 @@ structure Invocation where
   launch? : Option Launch := none
   deriving FromJson, ToJson
 
-structure Invocation.V10 where
-  template : Template.V10
-  value : Nat
-  launch? : Option Launch := none
-  deriving FromJson, ToJson
-
 def Invocation.encode (i : Invocation) : String :=
-  let body := if i.template.version == 10 then
-      toJson (Invocation.V10.mk i.template.legacy i.values[0]! i.launch?)
-    else toJson i
-  (Json.mkObj [("binding", body), ("version", toJson i.template.version)]).compress
+  (Json.mkObj [("binding", toJson i)]).compress
 
 def Invocation.prepare (t : Template) (args : Array String)
     (placement limit disabled : Option String) : Except String (Invocation × Checked) := do
@@ -421,14 +375,7 @@ def Invocation.prepare (t : Template) (args : Array String)
 
 def Invocation.decode (text : String) : Except String Checked := do
   let json ← Json.parse text
-  let version ← json.getObjValAs? Nat "version"
-  let i ← match version with
-    | 10 => do
-      let old ← json.getObjValAs? V10 "binding"
-      pure (Invocation.mk (← old.template.upgrade) #[old.value] old.launch?)
-    | 11 => json.getObjValAs? Invocation "binding"
-    | _ => throw "unsupported LLVOS binding version"
-  unless version == i.template.version do throw "unsupported LLVOS binding version"
+  let i ← json.getObjValAs? Invocation "binding"
   i.template.check
   let p ← (i.template.bind i.values i.launch?).mapError toString
   unless i.encode == text do throw "noncanonical LLVOS binding"

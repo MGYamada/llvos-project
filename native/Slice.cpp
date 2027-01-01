@@ -5,19 +5,20 @@
 
 namespace llvos {
 namespace {
-constexpr Word read = 0, write = 1, add = 2;
+constexpr Word read = LLVOS_ACCESS_READ, write = LLVOS_ACCESS_WRITE, add = LLVOS_ACCESS_ADD;
 constexpr Word chunk = 65536;
+constexpr int sliceTag = 8;
 }
 
 void Memory::lend(Word id, const Word *d) {
     auto &arena = arenas.at(d[2]);
     require(d[3] <= add && d[5] <= f64 && d[6] > 0, "invalid slice type or length");
-    auto [it, fresh] = slices.emplace(id, SliceArgument{id, d[3], d[4], d[5], d[6], &arena, {}, {}});
+    auto [it, fresh] = slices.emplace(id, SliceArgument{d[8], id, d[3], d[4], d[5], d[6], &arena, {}, {}});
     require(fresh, "slice argument already borrowed");
     auto &s = it->second;
     Word remaining = d[6];
     for (Word i = 0; i < d[7]; ++i) {
-        const Word *row = d + 8 + 3 * i;
+        const Word *row = d + 9 + 3 * i;
         require(row[0] < static_cast<Word>(world.size) && row[2] && row[2] <= remaining,
                 "invalid slice fragment");
         const int owner = static_cast<int>(row[0]);
@@ -35,7 +36,7 @@ void Memory::lend(Word id, const Word *d) {
 // All ranks follow identical shard and argument order. Only the owner of
 // the first output evaluates a lane. Secondary outputs can have a different
 // physical layout, for example when using disjoint slices of one allocation.
-void Memory::dispatch(Word first, Word arity, Word uniform, RangeWorker kernel) {
+void Memory::dispatch(Word first, Word arity, Word count, const Word *access, RangeWorker kernel) {
     std::vector<Word> lengths;
     std::vector<const Word *> inputs(arity);
     std::vector<SliceArgument *> outputs;
@@ -45,6 +46,8 @@ void Memory::dispatch(Word first, Word arity, Word uniform, RangeWorker kernel) 
         lengths.push_back(s.length);
         if (s.right != read) outputs.push_back(&s);
     }
+    for (Word i = 0; i < arity; ++i) lengths.push_back(slices.at(first + i).base);
+    lengths.insert(lengths.end(), access + arity, access + arity + count);
     require(!outputs.empty(), "missing slice output");
     const auto &main = *outputs.front();
     const Word width = main.length;
@@ -65,15 +68,58 @@ void Memory::dispatch(Word first, Word arity, Word uniform, RangeWorker kernel) 
         scratch.resize(count);
         return scratch.data();
     };
+    // Two zero padding words per local shard also represent the exterior.
+    Word fragments = 0;
+    for (const auto &f : main.parts) fragments += f.rank == world.rank;
+    std::vector<std::vector<Word>> snapshots(arity);
     for (Word i = 0; i < arity; ++i) {
         auto &s = slices.at(first + i);
-        if (s.right != read) continue;
-        if (lanes) s.words.resize(s.length);
+        if (s.right != read && !(access[i] & 1)) continue;
+        if (access[i] & 2) {
+            auto &local = snapshots[i];
+            local.resize(lanes + fragments * 2, 0);
+            Word pos = 0, cursor = 1;
+            for (const auto &dest : main.parts) {
+                Word offset = 0;
+                const Word stop = pos + dest.length;
+                for (const auto &src : s.parts) {
+                    const Word lo = std::max(offset, pos - Word(pos && (access[i] & 4)));
+                    const Word hi = std::min(offset + src.length, stop + Word(bool(access[i] & 8)));
+                    if (src.rank == world.rank || dest.rank == world.rank) {
+                        for (Word j = lo; j < hi; j += chunk) {
+                            const int n = static_cast<int>(std::min(chunk, hi - j));
+                            Word *buffer;
+                            if (dest.rank == world.rank) {
+                                buffer = local.data() + (cursor + j - pos);
+                                if (src.rank == world.rank)
+                                    std::copy_n(s.arena->base + (src.offset + j - offset), n, buffer);
+                                else
+                                    mpi(MPI_Recv(buffer, n, MPI_UINT64_T, src.rank, sliceTag,
+                                                 MPI_COMM_WORLD, MPI_STATUS_IGNORE));
+                            } else {
+                                buffer = s.arena->base + (src.offset + j - offset);
+                                mpi(MPI_Send(buffer, n, MPI_UINT64_T, dest.rank, sliceTag, MPI_COMM_WORLD));
+                            }
+                            if (s.right == read) {
+                                trace.event("slice-input", step, s.id, src.rank, dest.rank, j, n);
+                                trace.data(step, s.id, buffer, n);
+                            }
+                        }
+                    }
+                    offset += src.length;
+                }
+                if (dest.rank == world.rank) cursor += dest.length + 2;
+                pos = stop;
+            }
+            continue;
+        }
+        auto &words = s.words;
+        if (lanes) words.resize(s.length);
         Word base = 0;
         for (const auto &f : s.parts) {
             for (Word j = 0; j < f.length; j += chunk) {
                 const Word count = std::min(chunk, f.length - j);
-                Word *buffer = lanes ? s.words.data() + base + j : receive(count);
+                Word *buffer = lanes ? words.data() + base + j : receive(count);
                 if (f.rank == world.rank)
                     std::copy_n(s.arena->base + f.offset + j, count, buffer);
                 if (world.size > 1)
@@ -83,19 +129,23 @@ void Memory::dispatch(Word first, Word arity, Word uniform, RangeWorker kernel) 
             }
             base += f.length;
         }
-        inputs[i] = s.words.data();
+        inputs[i] = words.data();
     }
     std::vector<Word> result(2 + outputs.size());
-    Word failed = width, base = 0, local = 0;
+    Word failed = width, base = 0, local = 0, cursor = 1;
     for (const auto &f : main.parts) {
         if (world.rank == f.rank) {
             for (Word i = base; i < base + f.length; ++i) {
-                kernel(result.data(), lengths.data(), i, width, uniform, inputs.data(), 0);
+                for (Word j = 0; j < arity; ++j)
+                    if (access[j] & 2) inputs[j] = snapshots[j].data() + cursor;
+                ++cursor;
+                kernel(result.data(), lengths.data(), i, width, 0, inputs.data(), 0);
                 if (result[0]) { failed = i; break; }
                 for (size_t j = 0; j < outputs.size(); ++j)
                     outputs[j]->words[local] = result[j+2];
                 ++local;
             }
+            cursor += 2;
             if (failed != width) break;
         }
         base += f.length;
@@ -118,7 +168,13 @@ void Memory::dispatch(Word first, Word arity, Word uniform, RangeWorker kernel) 
                 std::fprintf(stderr, "argument %" PRIu64 ": index %" PRIu64
                              " outside slice of length %" PRIu64 "\n",
                              result[0], result[1], lengths.at(result[0] - 1));
-            else std::fprintf(stderr, "%s\n", result[0] == arity + 1 ?
+            else if (result[0] >= arity + 3) {
+                const Word code = result[0] - arity - 3;
+                const char *axis[] = {"length", "row", "column"};
+                std::fprintf(stderr, "argument %" PRIu64 ": %s %" PRIu64 " %s slice shape\n",
+                             code / 3 + 1, axis[code % 3], result[1],
+                             code % 3 == 0 ? "incompatible with" : "outside");
+            } else std::fprintf(stderr, "%s\n", result[0] == arity + 1 ?
                               "division by zero" : "kernel block visit limit exceeded");
         }
         return;
@@ -196,7 +252,7 @@ void Memory::reclaim(Word id, bool commit) {
                     const auto *src = arg.words.data() + start;
                     if (arg.right == write) std::copy_n(src, f.length, dest);
                     else for (Word i = 0; i < f.length; ++i)
-                        dest[i] = fieldOp(dest[i], src[i], arg.type, 0);
+                        dest[i] = fieldOp(dest[i], src[i], arg.type, LLVOS_FIELD_ADD);
                     start += f.length;
                 }
             }

@@ -1,3 +1,4 @@
+llo 1
 ; The fourth successive square root of |x| is its sixteenth root.
 system @points = ring 5
 
@@ -25,16 +26,24 @@ done:
   ret double %r
 }
 
+define kernel @sixteenth.each(write double %dst) {
+  %absolute = add i64 %dst.base, %index
+  %i = uitofp i64 %absolute to double
+  %result = call double @sixteenth(double %i)
+  store double %result to %dst
+  ret void
+}
+
 define llo @boot() {
-  %t = spawn @sixteenth(f64 -65536.0) on 0
+  %t = spawn @sixteenth(double -65536.0) on 0
   wait %t
-  %x = alloc f64 17 across all
-  %j = launch @sixteenth(f64 %index) write %x
+  %x = alloc double 17 across all
+  %j = launch @sixteenth.each(%x)
   wait %j
   %w = borrow.window read %x on 2
-  %s = window.sum f64 %w
+  %s = reduce.fadd double %w
   close %w
-  print f64 %s
+  print double %s
   release %x
   ret void
 }

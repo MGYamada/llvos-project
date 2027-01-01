@@ -1,3 +1,4 @@
+llo 1
 ; Seven logical nodes share the available MPI ranks.
 system @cells = ring 7
 

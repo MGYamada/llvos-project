@@ -30,7 +30,7 @@ variable {S : FinSystem} {n : Nat}
   | .reclaim id .. => (id, 16)
   | .awaitTask id => (id, 2)
   | .borrow id _ => (id, 3)
-  | .sum id _ => (id, 4)
+  | .sum id _ | .maximum id _ => (id, 4)
   | .put id _ => (id, 5)
   | .add id .. => (id, 6)
   | .close id _ => (id, 7)
@@ -87,13 +87,14 @@ private def partialAt (xs : Array UInt64) (stride pid : Nat) : Except String Nat
     once per stage performs one addition per internal node. Only pairs
     involving this rank give rise to observations. -/
 private def pairwise (inputs : Inputs) (projection : Projection) (pids : List Nat)
-    (rank step dest src : Nat) (ty : ScalarType) (events : Trace) : Except String Trace := do
+    (rank step dest src : Nat) (ty : ScalarType) (isMax : Bool) (events : Trace) : Except String Trace := do
   let some initial := inputs.fields[src]? | throw s!"missing reduction input {src}"
   unless projection.rounds.size == Butterfly.height initial.size do
     throw "incorrect number of pairwise reduction stages"
   let mut row := initial
   let mut stride := 1
   let mut out := events
+  if isMax then out := out.push ⟨"max-begin", step, dest, #[src, ty.code]⟩
   for pid in pids do
     out := out.push ⟨"fp-term", step, dest, #[src, pid, ← value inputs src pid]⟩
   for pairs in projection.rounds do
@@ -114,10 +115,10 @@ private def pairwise (inputs : Inputs) (projection : Projection) (pids : List Na
       for p in recv, j in [:recv.size] do
         out := out.push ⟨"fp-received", step, dest,
           #[stride, p.left, p.right, p.rightRank, 4, 1, ty.code, j, ← partialAt row stride p.right]⟩
-    let next := Butterfly.round (FieldOp.add.eval ty) row
+    let next := Butterfly.round (if isMax then maxWord ty else FieldOp.add.eval ty) row
     for p in pairs do
       if p.leftRank == rank then
-        out := out.push ⟨"fp-add", step, dest, #[stride, p.left, p.right,
+        out := out.push ⟨if isMax then "max-pair" else "fp-add", step, dest, #[stride, p.left, p.right,
           ← partialAt row stride p.left, ← partialAt row stride p.right,
           ← partialAt next (2 * stride) p.left]⟩
     row := next
@@ -159,8 +160,8 @@ def expected (plan : Plan S n) (inputs : Inputs) (r : Fin n) : Except String Tra
     | .fieldAdd dest _ _ | .fpField dest .. =>
       for pid in pids do
         out := out.push ⟨"published", i, dest, #[pid, ← value inputs dest pid]⟩
-    | .fpReduce dest src ty =>
-      out ← pairwise inputs projection pids r.val i dest src ty out
+    | .fpReduce dest src ty | .reduceMax dest src ty =>
+      out ← pairwise inputs projection pids r.val i dest src ty (op matches .reduceMax ..) out
     | .world (.broadcast dest src root) =>
       -- Every logical PID gets the same bits, irrespective of the borrower.
       let bits ← value inputs dest 0

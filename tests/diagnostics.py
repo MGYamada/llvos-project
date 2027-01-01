@@ -14,7 +14,25 @@ FIELD = [SPAWN, "%v = wait %g"]
 
 
 def boot(*lines):
-    return "\n".join(["system @s = ring 4", "define llo @boot() {", *lines, "ret void", "}"])
+    source = "\n".join(["llo 1", "system @s = ring 4", "define llo @boot() {", *lines, "ret void", "}"])
+    if "launch @init(" in source:
+        source += """
+define kernel @init(write i64 %dst, i64 %v) {
+  %x = call i64 @identity(i64 %v)
+  store i64 %x to %dst
+  ret void
+}"""
+    if "launch @pair(" in source:
+        source += """
+define kernel @pair(read i64 %src, write i64 %dst) {
+  %a = load.offset i64 %src, -1
+  %b = load.offset i64 %src, 1
+  %sum = add i64 %a, %b
+  %x = call i64 @identity(i64 %sum)
+  store i64 %x to %dst
+  ret void
+}"""
+    return source
 
 
 def report(status, *args, env=None):
@@ -41,7 +59,7 @@ def reject(path, text):
 
 
 def floating(path):
-    def source(*lines, ty="f32"):
+    def source(*lines, ty="float"):
         worker = f"define {ty} @fp({ty} %x) {{\nret {ty} %x\n}}\n"
         return boot(*lines).replace("define llo", worker + "define llo")
 
@@ -50,62 +68,50 @@ def floating(path):
         check((d["line"], d["code"]) == (line, code) and hint in d.get("suggestion", ""), d)
 
     for ty, digits, invalid in [
-        ("f32", 8, ("1.2.3", "1e-", "1_1", "-inf", "f0x1234567z", "f0x0000000000000000",
+        ("float", 8, ("1.2.3", "1e-", "1_1", "-inf", "f0x1234567z", "f0x0000000000000000",
                     "1e-80", "3.5e38", "1e99999999999999999999")),
-        ("f64", 16, ("f0x00000000", "f0x10000000000000000", "-1e-400", "1e309")),
+        ("double", 16, ("f0x00000000", "f0x10000000000000000", "-1e-400", "1e309")),
     ]:
         for literal in invalid:
             problem(source(f"%j = spawn @fp({ty} {literal}) on all", ty=ty),
-                    6, f"{digits} hexadecimal digits", "invalid-number")
-    for op, hint in [("fadd f64 %x, 1.0", "fpext"), ("add f32 %x, 1.0", "fadd"),
-                     ("uitofp f32 %x to f64", "uitofp i64"), ("fpext f64 %x to f32", "fptrunc"),
-                     ("fptrunc f32 %x to f64", "fpext")]:
-        problem(source().replace("ret f32 %x", f"%v = {op}\nret f32 %x"), 3, hint)
-    problem(source().replace("ret f32 %x", "%v = fptoui f32 %x to i64\nret f32 %x"),
-            3, "unavailable", "unknown-instruction")
-    for flag in ("reassoc", "contract", "fast"):
-        problem(source().replace("ret f32 %x", f"%v = fadd {flag} f32 %x, %x\nret f32 %v"),
-                3, flag, "malformed-instruction")
-    problem(source("%j = spawn @fp(f32 %pid) on all"), 6, "uitofp")
-    xs = ["%j = spawn @fp(f32 0.1) on all", "%xs = wait %j"]
-    for op, hint in [("print f64 %xs", "print f32 %xs"), ("%s = reduce.add i64 %xs", "reduce.add f32"),
-                     ("%e = iexchange f64 %xs to next", "iexchange f32"), ("%r = field.add f64 %xs, %xs", "fpext"),
-                     ("%k = spawn @identity(i64 %xs) on all", "i64"), ("%a = alloc f16 8 across all", "f32")]:
-        problem(source(*xs, op), 8, hint)
-    for op in ["shard.fill i64 %xs to %a", "%k = launch @fp(i64 %index) write %a"]:
-        problem(source(*xs, ALLOC, op), 9, "i64")
-    problem(source(*xs, ALLOC, "%b = alloc i64 8 across all",
-                   "%k = launch @fp(i64 neighbors %a) write %b"), 10, "i64")
-    problem(source(*xs, ALLOC, "%w = borrow.window add %a on all", "window.add i64 %xs to %w"), 10, "i64")
-    problem(boot(*FIELD, "%x = field.mul i64 %v, %v"), 5, "uitofp")
-    region = "%x = alloc f32 4 across all"
-    for op, hint in [("%k = launch @identity(i64 %index) write %x", "f32"),
-                     ("%k = launch @fp(f64 1.0) write %x", "f32"),
-                     ("%w = borrow.window write %x on 0", "window.load"),
-                     ("%s = shard.sum i64 %x", "window.load")]:
-        problem(source(region, op), 7, hint)
-    problem(source(region, "%w = borrow.window read %x on 0", "%v = window.load f32 %w"),
-            8, "count 1", "invalid-range")
-    problem(source(region, "%a = alloc f64 4 across all",
-                   "%j = launch @fp(f32 neighbors %a) write %x"), 8, "alloc f32")
-    for op in ["%s = window.load f64 %w", "%s = window.sum i64 %w"]:
-        problem(source(region, "%w = borrow.window read %x from 1 count 1 on 0", op), 8,
-                "window.load f32")
-
+                    7, f"{digits} hexadecimal digits", "invalid-number")
+    # LLVM parses the pure part of a mixed module. Only functions used
+    # from boot have to satisfy the distributed worker restrictions.
+    for op in ("fadd double %x, 1.0", "add float %x, 1.0", "uitofp float %x to double",
+               "fpext double %x to float", "fptrunc float %x to double"):
+        d, = reject(path, source().replace("ret float %x", f"%v = {op}\nret float %x"))
+        check((d["line"], d["code"]) == (4, "syntax") and op in d["message"], d)
+    for op in ["fptoui float %x to i64", *(f"fadd {flag} float %x, %x" for flag in
+                                           ("reassoc", "contract", "fast"))]:
+        used = source("%j = spawn @fp(float 0.0) on all", "wait %j")
+        d, = reject(path, used.replace("ret float %x", f"%v = {op}\nret float %x"))
+        check("fp" in d["message"] and d["line"] in (4, 8), d)
+    problem(source("%j = spawn @fp(float %pid) on all"), 7, "uitofp")
+    xs = ["%j = spawn @fp(float 0.1) on all", "%xs = wait %j"]
+    for op, hint in [("print double %xs", "print float %xs"), ("%s = reduce.add i64 %xs", "reduce.fadd float"),
+                     ("%e = iexchange double %xs to next", "iexchange float"), ("%r = field.add double %xs, %xs", "fpext"),
+                     ("%k = spawn @identity(i64 %xs) on all", "i64"), ("%a = alloc f16 8 across all", "float")]:
+        problem(source(*xs, op), 9, hint)
+    problem(source(*xs, ALLOC, "shard.fill i64 %xs to %a"), 10, "i64")
+    problem(source(*xs, ALLOC, "%w = borrow.window add %a on all", "window.add i64 %xs to %w"), 11, "i64")
+    problem(boot(*FIELD, "%x = field.mul i64 %v, %v"), 6, "uitofp")
+    region = "%x = alloc float 4 across all"
+    for op in ["%w = borrow.window write %x on 0", "%s = shard.sum i64 %x"]:
+        problem(source(region, op), 8, "window.load")
+    problem(source(region, "%w = borrow.window read %x on 0", "%v = window.load float %w"),
+            9, "count 1", "invalid-range")
+    for op, hint in [("%s = window.load double %w", "window.load float"),
+                     ("%s = reduce.add i64 %w", "reduce.fadd float")]:
+        problem(source(region, "%w = borrow.window read %x from 1 count 1 on 0", op), 9, hint)
 
     # Check the proposed repairs, including the exact comparison operands.
     window = "%w = borrow.window read %x on 0"
     fixes = [
-        (source(region, window, "%s = window.sum i64 %w", "close %w", "release %x"),
-         "window.sum f32 %w", "window.sum i64 %w", "window.sum f32 %w"),
-        (source(region, "%s = shard.sum f32 %x", "release %x"), "window.sum f32 %w",
-         "%s = shard.sum f32 %x", window + "\n%s = window.sum f32 %w\nclose %w"),
-        (source(region, "%z = alloc f32 4 across all", "%j = launch @fp(f32 %x) write %z",
-                "wait %j", "release %x", "release %z"), "neighbors %x",
-         "@fp(f32 %x) write", "@fp(f32 neighbors %x) write"),
-        (source().replace("define f32", "define i64").replace("ret f32 %x",
-          "%b = fcmp ogt f32 %x, 0.0\nret i64 %b"), "fcmp olt f32 0.0, %x",
-         "fcmp ogt f32 %x, 0.0", "fcmp olt f32 0.0, %x"),
+        (source(region, window, "%s = reduce.add i64 %w", "close %w", "release %x"),
+         "reduce.fadd float %w", "reduce.add i64 %w", "reduce.fadd float %w"),
+        (source(region, "%s = shard.sum float %x", "release %x"), "reduce.fadd float %w",
+         "%s = shard.sum float %x", window + "\n%s = reduce.fadd float %w\nclose %w"),
+        (source(*xs, "print double %xs"), "print float %xs", "print double", "print float"),
     ]
     for text, hint, old, new in fixes:
         d, = reject(path, text)
@@ -123,11 +129,12 @@ def control_errors(path):
         (["%m = alloc.local i64 2", "%x = local.load i64 %m, 2"], 4, "%m"),
         (["%a = icmp eq i64 %size, 1", branch, "yes:", "%m = alloc.local i64 2",
           "br label %done", "done:"], 6, "%m"),
-        (["%a = fcmp olt f64 %s, 1.0", branch, *arms], 3, "fcmp"),
+        (["%a = fcmp olt double %s, 1.0", branch, *arms], 3, "fcmp"),
     ]:
         d, = reject(path, boot(*lines))
-        check(d["line"] == number and token in d["message"], d)
-    repeated = """protocol %pick = choice i1 from 0 to all
+        check(d["line"] == number + 1 and token in d["message"], d)
+    repeated = """llo 1
+protocol %pick = choice i1 from 0 to all
 define llo @boot() {
   %owner = icmp eq i64 %rank, 0
   br i1 %owner, label %yes, label %no
@@ -150,7 +157,7 @@ done:
 }
 """
     d, = reject(path, repeated)
-    check(d["line"] in (14, 17) and "reuses" in d["message"], d)
+    check(d["line"] in (15, 18) and "reuses" in d["message"], d)
     for lines, name, kind, hint in [
         ([*FIELD, "%s = reduce.add i64 %v", "%a = icmp ult i64 %s, 5", branch, *arms],
          "%s", "field", "reduce.add i64 %v on all"),
@@ -166,9 +173,9 @@ done:
 def cases(path):
     # Keep the identification tests independent of the wording tested by Lake.
     for code, line, text in [
-        ("syntax", 2, "system @s = flat\n"),
-        ("syntax", 2, "\ndefine llo @boot() {\nret void"),
-        ("syntax", 3, "define llo @boot() {\n; no return\n}"),
+        ("syntax", 1, "system @s = flat\n"),
+        ("syntax", 2, "llo 1\ndefine llo @boot() {\nret void"),
+        ("syntax", 4, "llo 1\ndefine llo @boot() {\n; no return\n}"),
         ("syntax", 1, "define i64 @f(i64 %x) {\n}"),
         ("invalid-identifier", 3, boot("%1 = alloc i64 4 across all")),
         ("invalid-number", 3, boot("%a = alloc i64 -1 across all")),
@@ -177,7 +184,7 @@ def cases(path):
         ("unknown-worker", 3, boot("%g = spawn @missing(i64 0) on 0")),
         ("unknown-instruction", 3, boot('%g = sp"awn @identity(i64 1) on all')),
         ("malformed-instruction", 3, boot("print %v")),
-        ("invalid-argument", 4, boot(ALLOC, "%j = launch @fill(i64 %v) write %a")),
+        ("syntax", 4, boot(ALLOC, "%j = launch @init(i64 %v) write %a")),
         ("invalid-target", 3, boot("%g = spawn @identity(i64 0) on 4")),
         ("invalid-reference", 4, boot("; comment", "print i64 %v", "wait %bad")),
         ("consumed-name", 5, boot(ALLOC, "%l, %r = split %a at 1", "release %a")),
@@ -185,13 +192,13 @@ def cases(path):
         ("already-waited", 5, boot(*FIELD, "wait %g")),
         ("target-mismatch", 5, boot("%g = spawn @identity(i64 0) on 1", "%v = wait %g",
                                     "%h = spawn @identity(i64 %v) on 0")),
-        ("window-right", 5, boot(ALLOC, "%w = borrow.window add %a on 1", "%s = window.sum i64 %w")),
+        ("window-right", 5, boot(ALLOC, "%w = borrow.window add %a on 1", "%s = reduce.add i64 %w")),
         ("window-mode", 4, boot(ALLOC, "%w = borrow.window read %a on all")),
         ("invalid-range", 4, boot(ALLOC, "%l, %r = split %a at 8")),
         ("resource-state", 6, boot(*FIELD, "release %v", "print i64 %v")),
     ]:
         d, = reject(path, text)
-        check((d["code"], d["line"]) == (code, line) and "first" not in d, (text, d))
+        check((d["code"], d["line"]) == (code, line + int(text.startswith("llo 1\nsystem"))) and "first" not in d, (text, d))
 
     for k in [8, 9, 2**60 - 1, 2**60, "1_0"]:
         code = "invalid-number" if k in [2**60, "1_0"] else "invalid-range"
@@ -199,13 +206,13 @@ def cases(path):
                    f"%w = borrow.window read %a from {k} count 1 on 0",
                    f"%w = borrow.window read %a from 1 count {k} on 0"]:
             d, = reject(path, boot(ALLOC, op))
-            check((d["code"], d["line"]) == (code, 4), d)
+            check((d["code"], d["line"]) == (code, 5), d)
 
     # Locate the first nonuniform input even after a valid dynamic launch.
     for entry in ([], ["entry:"]):
         for arg in ("%rank", "%local"):
-            text = boot(*entry, ALLOC, "%j = launch @fill(i64 %size) write %a", "wait %j",
-                        "%local = add i64 %rank, 1", f"%k = launch @fill(i64 {arg}) write %a",
+            text = boot(*entry, ALLOC, "%j = launch @init(%a, %size)", "wait %j",
+                        "%local = add i64 %rank, 1", f"%k = launch @init(%a, {arg})",
                         "wait %k", "release %a")
             d, = reject(path, text + "\n; trailing comment\n")
             check("rank-dependent worker input" in d["message"] and
@@ -217,14 +224,14 @@ def cases(path):
 
     d, = reject(path, boot(SPAWN, "%s = reduce.add i64 %g"))
     check("pending ticket" in d["message"] and "= wait %g" in d["suggestion"], d)
-    d, = reject(path, boot(ALLOC, "%j = launch @fill(i64 1) write %a", "print i64 %j"))
+    d, = reject(path, boot(ALLOC, "%j = launch @init(%a, 1)", "print i64 %j"))
     check("wait %j" in d["suggestion"] and "= wait" not in d["suggestion"], d)
     d, = reject(path, boot("print i64 %unknown"))
     check(d["message"] == "expected a live field, got %unknown", d)
     for op in ["wait %w", "print i64 %w", "release %w", "close %w",
-               "%s = window.sum i64 %w", "window.put i64 1 to %w", "window.add i64 1 to %w"]:
+               "%s = reduce.add i64 %w", "window.put i64 1 to %w", "window.add i64 1 to %w"]:
         d, = reject(path, boot(ALLOC, "%w = borrow.window read %a on 0", "close %w", op))
-        check(d["code"] == "consumed-name" and "%w was closed on line 5" in d["message"], d)
+        check(d["code"] == "consumed-name" and "%w was closed on line 6" in d["message"], d)
         check(("open window" in d["message"]) == ("window." in op or op == "close %w"), d)
 
     epoch = [ALLOC, "%d = borrow.window add %a from 0 count 4 on 0",
@@ -232,7 +239,7 @@ def cases(path):
     read = "%w = borrow.window read %a from 0 count 4 on 1"
     d, = reject(path, boot(*epoch, "close %d", read))
     check((d["code"], d["line"], d["names"], d["first"]) ==
-          ("uncommitted-epoch", 7, ["%e"], "close %e"), d)
+          ("uncommitted-epoch", 8, ["%e"], "close %e"), d)
     d, = reject(path, boot(*epoch, "%f = borrow.window add %a on 2",
                            "%b = alloc i64 8 across all", "%other = borrow.window add %b on 0",
                            "close %d", read))
@@ -240,42 +247,42 @@ def cases(path):
     items = reject(path, boot(*epoch, "close %d"))
     deferred, = [d for d in items if d["code"] == "uncommitted-epoch"]
     check((deferred["line"], deferred["names"], deferred["first"]) ==
-          (4, ["%d", "%e"], "close %e"), items)
+          (5, ["%d", "%e"], "close %e"), items)
 
     # A stencil reserves both regions at the same line. The user can
     # return both loans with one wait on the public job.
-    stencil = [ALLOC, "%b = alloc i64 8 across all", "%j = launch @fill(i64 neighbors %a) write %b"]
+    stencil = [ALLOC, "%b = alloc i64 8 across all", "%j = launch @pair(%a, %b)"]
     items = reject(path, boot(*stencil))
     check([(d["line"], d["names"], d.get("first")) for d in items] ==
-          [(5, ["%j"], "wait %j"), (4, ["%b"], None), (3, ["%a"], None)], items)
+          [(6, ["%j"], "wait %j"), (5, ["%b"], None), (4, ["%a"], None)], items)
     d, = reject(path, boot(*stencil, "release %a"))
     check((d["code"], d["names"], d["first"]) == ("loan-conflict", ["%j"], "wait %j"), d)
 
-    d, = reject(path, boot(ALLOC, "%j = launch @fill(i64 %index) write %a", read))
+    d, = reject(path, boot(ALLOC, "%j = launch @init(%a, 1)", read))
     check((d["code"], d["line"], d["names"], d["first"]) ==
-          ("loan-conflict", 5, ["%j"], "wait %j"), d)
+          ("loan-conflict", 6, ["%j"], "wait %j"), d)
     out, err = run([CLI, "--check", path], success=False, expected_exit=1)
-    check(not out and err == f"llvos: {path}: line 5: {d['message']}\n", (out, err))
+    check(not out and err == f"llvos: {path}: line 6: {d['message']}\n", (out, err))
 
     items = reject(path, boot(ALLOC, "%b = alloc i64 8 across all",
                               "%w = borrow.window read %b on 0", SPAWN))
     check(sorted((d["line"], d["code"], d["names"], d.get("first")) for d in items) == [
-        (3, "unreleased-allocation", ["%a"], "release %a"),
-        (4, "unreleased-allocation", ["%b"], None),
-        (5, "unclosed-window", ["%w"], "close %w"),
-        (6, "unjoined-operation", ["%g"], "wait %g"),
+        (4, "unreleased-allocation", ["%a"], "release %a"),
+        (5, "unreleased-allocation", ["%b"], None),
+        (6, "unclosed-window", ["%w"], "close %w"),
+        (7, "unjoined-operation", ["%g"], "wait %g"),
     ], items)
     out, err = run([CLI, "--check", path], success=False, expected_exit=1)
-    check(not out and err == f"llvos: {path}: line 6: {items[0]['message']}\n", (out, err))
+    check(not out and err == f"llvos: {path}: line 7: {items[0]['message']}\n", (out, err))
 
     # All four tickets refer to the single source line, even after expansion.
     grid = boot(*FIELD, "%n, %s, %w, %e = iexchange i64 %v to neighbors").replace("ring 4", "grid 2 2")
     items = reject(path, grid)
     tickets = [d for d in items if d["code"] == "unjoined-operation"]
     check(sorted((d["line"], d["first"]) for d in tickets) ==
-          [(5, "wait %" + name) for name in "ensw"], items)
+          [(6, "wait %" + name) for name in "ensw"], items)
     field, = [d for d in items if d["code"] == "loan-conflict"]
-    check(field["line"] == 4 and field["names"][0] == "%v" and "first" not in field, items)
+    check(field["line"] == 5 and field["names"][0] == "%v" and "first" not in field, items)
 
     path.write_text(boot(*FIELD, "print i64 %v"), encoding="utf-8")
     report("accepted", path)
@@ -305,7 +312,7 @@ def parameters(path):
     check(d["code"] == "duplicate-name", d)
     for old, new, line, reason in [
             ("i64 %length)", "f16 %length)", 2, "type-mismatch"),
-            ("i64 %length)", "f64 %length)", 3, "type-mismatch"),
+            ("i64 %length)", "double %length)", 3, "type-mismatch"),
             ("%length)", "%length, i64 %length)", 2, "duplicate-name"),
             ("%length)", "%length, i64 %other,)", 2, "syntax"),
             ("%length)", "%size)", 2, "duplicate-name"),
@@ -315,10 +322,9 @@ def parameters(path):
             ("alloc i64", "alloc.shared i64", 3, "invalid-argument"),
             ("release %a", "%length = add i64 1, 2\nrelease %a", 4, "duplicate-name"),
             ("release %a", "%x = add i32 %length, 1\nrelease %a", 4, "type-mismatch"),
-            ("release %a", "%x = spawn @identity(i64 %length) on all\nrelease %a", 4, "invalid-argument"),
-            ("release %a", "%w = borrow.window read %a from 0 count %length on 0", 4, "invalid-argument")]:
+            ("release %a", "%w = borrow.window read %a from 0 count %length on 0", 4, "invalid-number")]:
         d, = reject(path, src.replace(old, new))
-        check((d["line"], d["code"]) == (line, reason), (old, new, d))
+        check((d["line"], d["code"]) == (line + 1, reason), (old, new, d))
     path.write_text(boot(ALLOC, "release %a"))
     d, = report("rejected", path, "--llvos-arg=N=8")
     check(d["code"] == "invalid-argument", d)

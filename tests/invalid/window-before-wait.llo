@@ -1,10 +1,17 @@
+llo 1
 system @clients = ring 2
+
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
 
 define llo @boot() {
   %data = alloc i64 8 across all
   %left, %right = split %data at 4
-  %a = launch @fill(i64 2) write %left
-  %b = launch @fill(i64 5) write %right
+  %a = launch @fill.each(%left, 2)
+  %b = launch @fill.each(%right, 5)
   wait %b
   %early = borrow.window read %left on 1
   close %early

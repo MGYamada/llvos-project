@@ -1,3 +1,4 @@
+llo 1
 ; Ranks 0 and 1 need 64 bytes each, possibly at the same time.
 ; Other ranks execute no private allocations. No MPI synchronization
 ; is needed to release either buffer.

@@ -13,7 +13,8 @@ from native import ROOT, check, rows, run
 # This fixture has exactly one shared allocation, no tasks or spawn/wait,
 # and a single reduction for the additive epoch. Only the first and last
 # shared allocation operations fall outside the Window protocol.
-SOURCE = """system @cells = ring 3
+SOURCE = """llo 1
+system @cells = ring 3
 define llo @boot() {
   %mapped = alloc.shared i64 10 across all
   %data = alloc i64 10 across all
@@ -24,18 +25,18 @@ define llo @boot() {
   window.add i64 %pid to %changes
   close %changes
   %src = borrow.window read %data on 0 via messages
-  %x = window.sum i64 %src
+  %x = reduce.add i64 %src
   close %src
   print i64 %x
   %rma = borrow.window read %data on 2 via rma
-  %y = window.sum i64 %rma
+  %y = reduce.add i64 %rma
   close %rma
   print i64 %y
   %put = borrow.window write %mapped on 0
   window.put i64 11 to %put
   close %put
   %view = borrow.window read %mapped on 1
-  %z = window.sum i64 %view
+  %z = reduce.add i64 %view
   close %view
   print i64 %z
   release %data

@@ -1,3 +1,4 @@
+llo 1
 ; Two overlapping groups, each with its own owner. Rank 1 only needs
 ; the second notification. Rank 0 uses the first result to decide it.
 protocol %first = choice i1 from 3 to [0, 2]

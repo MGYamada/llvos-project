@@ -1,14 +1,11 @@
 # LLVOS
 
 LLVOS is an experimental Lean, LLVM and MPI runtime for distributed memory.
-The long-term goal is to pool the memory of many GPUs. **v0.1.4 runs on
-CPUs.** All v0.1.x development and qualification stay on CPUs. The
-[offline device tools](docs/device-codegen.md) can generate and check
-PTX and CUDA Tile IR without discovering or initializing a GPU. Real A100
-execution is a [v0.2.0 release gate](https://github.com/MGYamada/llvos-project/issues/42).
-The [LLO 2 policy for v0.2.0 (in Japanese)](docs/llo-2.ja.md) sets a
-compatibility boundary for distributed source, saved programs, the runtime
-ABI and traces. The v0.1.x tools continue to use [LLO 1](docs/llo.md).
+The current development tree runs [LLO 1](docs/llo.md) on CPUs.
+Distributed sources start with `llo 1`. Ordinary LLVM modules and worker
+libraries keep their LLVM syntax. The [offline device tools](docs/device-codegen.md)
+generate and check PTX and CUDA Tile IR without initializing a GPU.
+A100 execution is tracked in [#42](https://github.com/MGYamada/llvos-project/issues/42).
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/MGYamada/llvos-project/blob/main/notebooks/ptx-smoke-test.ipynb)
 For v0.2.0 development, try the [standalone PTX smoke test](docs/device-codegen.md#v020-colab-smoke-test)
@@ -30,17 +27,16 @@ The examples include [separate neighbors](examples/ssh.llo),
 [a size chosen at launch](examples/profile.llo) and
 [independent extents with typed controls](examples/parameters.llo).
 Try [gradient descent](examples/gradient-descent.llo) for a shared
-`f64` coefficient and ordered gradient accumulation. [Matrix multiplication](examples/matmul.llo)
+`double` coefficient and ordered gradient accumulation. [Matrix multiplication](examples/matmul.llo)
 and [tensor contraction](examples/tensor-contract.llo) use
 [slice kernels](docs/slice-kernels.md) with a separate borrow mode per argument.
 The [Richardson solver](examples/richardson.llo) combines all three features.
 
-**Rebuild the compiler and runtime together and relink distributed
-programs.** The native adapter changed from ABI 8 in
-[v0.1.3](docs/v0.1.3-release-notes.md) to ABI 12. Saved images use
-ABI 9 for fixed programs, ABI 10 for one `i64` argument, and ABI 11 for
-other typed parameter lists. The reader also rechecks ABI 8 bitcode.
-Use the exact Git revision when comparing test results.
+**Migrating from v0.1.x** requires updating distributed source, rebuilding
+the toolchain and regenerating bitcode, executables and traces. Generation 1
+has three independent versions, Runtime 1, Image 1 and Trace 1. The
+[compatibility rules in Japanese](docs/llo-1.ja.md) and
+[Lean definitions](LLVOS/ABI.lean) describe when each changes.
 
 Plain LLVM IR can use either `.ll` or `.llo`. LLVOS checks it with LLVM
 23.1.7 and can link a host executable using the module's own `@main`.
@@ -63,6 +59,10 @@ the source file or a directory of generated modules.
 
 The [LLVM compatibility roadmap (in Japanese)](docs/llvm-compatibility-design.ja.md)
 describes the current limits, proposed changes and acceptance tests.
+The [LLO language design review (in Japanese)](docs/llo-language-design.ja.md)
+covers scalar syntax, argument loans and the changes since v0.1.4.
+Try [index-based initialization and a maximum](examples/scale-max.llo)
+or [row-major matrix multiplication](examples/matmul-2d.llo).
 
 Start with the [v0.1.0 design](docs/v0.1.0.md), the
 [release review](docs/v0.1.0-release-review.md), the
@@ -114,14 +114,14 @@ Two identical readers and two independent additive epochs exercise the
 [source and numeric invariants](docs/ownership.md). Its sums are 20 and 82.
 
 The [mixed-precision dot product](examples/floating.llo) multiplies two
-`f32` fields and sums the widened products in `f64`. It prints
+`float` fields and sums the widened products in `double`. It prints
 `f0x4044000000000000` (40) and, after shifting the second field,
 `f0x4041000000000000` (34). The [floating-point rules](docs/llo.md#floating-point-values)
 fix rounding, NaN handling and the reduction order by logical PID.
 
 The gradient example approaches the mean of `[0, 1, 2, 3, 4]`. Each
 iteration uses a floating additive window, then broadcasts the gradient
-with `window.sum f64 %r on all`. Even a rank with no logical processes
+with `%field, %value = reduce.fadd double %r on all`. Even a rank with no logical processes
 can compute its next coefficient and make the same stopping decision.
 The matrix and tensor examples print checksums of 163 and (172, 198).
 
@@ -318,7 +318,7 @@ elements. Output line order across ranks is unspecified.
 
 To [check the actual Window protocol](docs/window-traces.md), capture a
 small job in a new private directory. The files contain the checked program
-and complete Window data. Use a matching version of the compiler and binary.
+and complete Window data. Replay requires matching generation and Trace versions.
 
 ```sh
 trace=$(mktemp -d)
@@ -329,7 +329,7 @@ llvos --check-window-trace examples/memory.llo 3 "$trace"
 For [exchange and reduction](docs/protocol-traces.md), capture two
 overlapping exchanges that share tag 0 and wait in reverse order. Lean
 checks all 14 deliveries and both sums, including intermediate values.
-Rebuild existing distributed executables for adapter ABI 12.
+Relink distributed executables for Runtime 1.
 
 ```sh
 llvos examples/protocol.llo -o build/protocol

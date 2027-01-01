@@ -1,8 +1,15 @@
+llo 1
 ; Keep one outstanding write on every entry to %loop.
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
 entry:
   %buf = alloc i64 8 across all
-  %first = launch @fill(i64 2) write %buf
+  %first = launch @fill.each(%buf, 2)
   br label %loop
 loop:
   %i = phi i64 [ 1, %entry ], [ %next, %body ]
@@ -11,13 +18,13 @@ loop:
   br i1 %more, label %body, label %done
 body:
   wait %job
-  %again = launch @fill(i64 5) write %buf
+  %again = launch @fill.each(%buf, 5)
   %next = add i64 %i, 1
   br label %loop
 done:
   wait %job
   %w = borrow.window read %buf on 0
-  %sum = window.sum i64 %w
+  %sum = reduce.add i64 %w
   close %w
   print i64 %sum
   release %buf

@@ -1,4 +1,5 @@
 #include "RankTrace.hpp"
+#include "LLVOSABI.h"
 
 #include <cerrno>
 #include <cinttypes>
@@ -34,7 +35,7 @@ void RankTrace::open(Kind kind, const char *directory, int size, int rank, uint6
         ::close(fd);
         throw std::system_error(code, std::generic_category(), path);
     }
-    if (std::fprintf(stream, "%s 1 %d %d %" PRIu64 "\n%s\n%s\n",
+    if (std::fprintf(stream, "%s " LLVOS_TRACE_HEADER " %d %d %" PRIu64 "\n%s\n%s\n",
                      header,
                      size, rank, run, domains.c_str(), image) < 0 || std::fflush(stream) != 0) {
         std::fclose(stream);

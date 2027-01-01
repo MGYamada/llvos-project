@@ -266,8 +266,8 @@ def check_trace_rejection(compiler, directory, traces):
     trial("epochs", 1, lambda lines: lines[:-1], "finalization")
     trial("epochs", 1, lambda lines: lines + ["incomplete"], "finalization")
     trial("epochs", 1, event("LLVOS_WINDOW_TRACE ", (1, 2)), "version")
-    trial("epochs", 1, event("LLVOS_WINDOW_TRACE ", (3, 0)), "rank or world size")
-    trial("epochs", 1, event("LLVOS_WINDOW_TRACE ", (4, 1)), "different run")
+    trial("epochs", 1, event("LLVOS_WINDOW_TRACE ", (6, 0)), "rank or world size")
+    trial("epochs", 1, event("LLVOS_WINDOW_TRACE ", (7, 1)), "different run")
     trial("epochs", 1, lambda lines: lines[:2] + ["{}"] + lines[3:], "program image")
     trial("shared", 1, lambda lines: lines[:1] + ["[0,1,2]"] + lines[2:], "domain map")
     for files in (2, 4):
@@ -302,7 +302,7 @@ def check_trace_rejection(compiler, directory, traces):
     trial("protocol", 7, event("reduce 11 ", (6, 1)), n=8, protocol=True)
     trial("protocol", 7, lambda lines: lines[:-1] + ["root 10 4 0 21", "end"], n=8, protocol=True)
     trial("protocol", 0, event("copy 4 ", "drop"), n=1, protocol=True)
-    trial("protocol", 1, event("LLVOS_PROTOCOL_TRACE ", (4, 1)), "different run", protocol=True)
+    trial("protocol", 1, event("LLVOS_PROTOCOL_TRACE ", (7, 1)), "different run", protocol=True)
     trial("protocol", 1, lambda lines: lines[:-1], "finalization", protocol=True)
     trial("protocol", 1, event("LLVOS_PROTOCOL_TRACE ", (0, "LLVOS_WINDOW_TRACE")),
           "wrong trace kind", protocol=True)
@@ -340,7 +340,7 @@ def check_trace_rejection(compiler, directory, traces):
         trial("protocol", 0, event("retired 6 ", edit), reason, n=2, lifetime=True)
     trial("lifetime", 6, event("rma-free ", "drop"), n=7, lifetime=True)
     trial("lifetime", 1, event("init ", (5, 0)), "thread mismatch", lifetime=True)
-    trial("lifetime", 1, event("LLVOS_LIFETIME_TRACE ", (4, 1)), "different run", lifetime=True)
+    trial("lifetime", 1, event("LLVOS_LIFETIME_TRACE ", (7, 1)), "different run", lifetime=True)
     trial("lifetime", 2, lambda lines: lines[:-1], "finalization", lifetime=True)
     trial("lifetime", 2, lambda lines: lines[:2] + ["{}"] + lines[3:],
           "program image", lifetime=True)
@@ -402,9 +402,9 @@ def main():
     mpi_env.pop("LLVOS_HOST_TRACE", None)
     # Frozen bytes from the release, independent of the current encoder.
     fixture = ROOT / "tests/fixtures/v0.1.0"
-    report, _ = run([compiler, "--check-traces", ROOT / "examples/mixed.llo", 2,
-                     fixture, "--lifetime"], env=mpi_env)
-    check("verified both protocols and lifetimes on 2 ranks" in report, report)
+    _, error = run([compiler, "--check-traces", ROOT / "examples/mixed.llo", 2,
+                     fixture, "--lifetime"], env=mpi_env, success=False)
+    check("trace format or version" in error, error)
     count = 0
     totals = [0] * 4
     protocols = [0] * 7
@@ -585,7 +585,8 @@ def main():
         program("mixed-root", mixed_root, [1, 2, 3, 7], [10, 120])
         # Same-valued inputs on both labeled edges. The first exchange is
         # discarded, the second is reduced without printing the result.
-        equal = """system @cells = ring %size
+        equal = """llo 1
+system @cells = ring %size
 define llo @boot() {
   %a = spawn @identity(i64 18446744073709551615) on all
   %x = wait %a
@@ -604,11 +605,18 @@ define llo @boot() {
         # Hundreds of same-tag requests per peer. The CPU task may drive
         # Testall on any pending group. A dependent exchange is issued
         # before all three original tickets have been consumed.
-        pipeline = """system @links = ring 257
+        pipeline = """llo 1
+system @links = ring 257
 define i64 @shift(i64 %v) {
   %r = add i64 %v, 100
   ret i64 %r
 }
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
   %a = spawn @identity(i64 %pid) on all
   %b = spawn @shift(i64 %pid) on all
@@ -618,7 +626,7 @@ define llo @boot() {
   %second = iexchange i64 %y to prev
   %third = iexchange i64 %y to next
   %scratch = alloc i64 131072 across all
-  %fill = launch @fill(i64 3) write %scratch
+  %fill = launch @fill.each(%scratch, 3)
   wait %fill
   release %scratch
   %back = wait %second
@@ -641,7 +649,8 @@ define llo @boot() {
         program("pipeline", pipeline, [2, 3], [32896, 58596, 58596])
         # Both reductions have identical MPI signatures. Reversing their
         # logical operands on one rank used to produce two silent 11s.
-        order_a = """define llo @boot() {
+        order_a = """llo 1
+define llo @boot() {
   %a = spawn @identity(i64 1) on all
   %b = spawn @identity(i64 10) on all
   %x = wait %a
@@ -660,7 +669,8 @@ define llo @boot() {
         program("memory", memory, [1, 2, 3], [8, 14, 72], ["local", "messages"], 8)
         # A wait without a destination prints and releases its result. A
         # stored field may be printed twice, including after another wait.
-        program("prints", """system @clients = ring 3
+        program("prints", """llo 1
+system @clients = ring 3
 define llo @boot() {
   %a = spawn @identity(i64 %pid) on all
   %x = wait %a
@@ -713,7 +723,7 @@ define llo @boot() {
         padding = "".join(f"  %p{i} = add i64 %x, 0\n" for i in range(512))
         for value in [1, 2]:
             worker = "define i64 @long(i64 %x) {\n" + padding + f"  ret i64 {value}\n}}\n"
-            source = worker + order_a.replace("@identity(i64 1)", "@long(i64 1)")
+            source = "llo 1\n" + worker + order_a.removeprefix("llo 1\n").replace("@identity(i64 1)", "@long(i64 1)")
             program(f"long-{value}", source, [2], [2 * value, 20])
         disagree("long-1", "long-2")
         print("Coordinated image and collective-order rejection passed", flush=True)
@@ -736,7 +746,7 @@ define llo @boot() {
         # Observe each element separately to catch correct sums at wrong owners.
         reads = "".join(
             f"  %w{i} = borrow.window read %dx from {i} count 1 on 0 via messages\n"
-            f"  %v{i} = window.sum i64 %w{i}\n  close %w{i}\n  print i64 %v{i}\n"
+            f"  %v{i} = reduce.add i64 %w{i}\n  close %w{i}\n  print i64 %v{i}\n"
             for i in range(7))
         per_word = epochs.replace("  release %dx", reads + "  release %dx")
         expected_sites = {8: 391, 10: 194}
@@ -751,13 +761,21 @@ define llo @boot() {
             stencil = read("examples/stencil.llo").replace("ring 7", f"ring {m}")
             program(f"stencil-{m}", stencil, [1, 2, 3])
         # A single remote shard crosses the native 65,536-element chunk limit.
-        large = """system @cells = ring 3
+        large = """llo 1
+system @cells = ring 3
+define kernel @square.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @square(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
   %data = alloc i64 210001 across all
-  %task = launch @square(i64 %index) write %data
+  %task = launch @square.each(%data)
   wait %task
   %w = borrow.window read %data on 0
-  %sum = window.sum i64 %w
+  %sum = reduce.add i64 %w
   print i64 %sum
   close %w
   release %data
@@ -768,15 +786,16 @@ define llo @boot() {
         program("chunked", large, [2, 3], [expected], ["rma"], 210001)
         # A nonzero exposure base, two chunks, two reads and an unprinted result.
         for route in ["rma", "messages"]:
-            sliced = f"""system @cells = ring 2
+            sliced = f"""llo 1
+system @cells = ring 2
 define llo @boot() {{
   %data = alloc i64 131082 across all
   %w = borrow.window write %data from 2 count 65537 on 1 via {route}
   window.put i64 3 to %w
   close %w
   %v = borrow.window read %data from 2 count 65537 on 1 via {route}
-  %a = window.sum i64 %v
-  %b = window.sum i64 %v
+  %a = reduce.add i64 %v
+  %b = reduce.add i64 %v
   print i64 %b
   close %v
   release %data
@@ -789,7 +808,8 @@ define llo @boot() {{
         program("sparse", sparse, [3], [1], ["messages"], 2)
         # No reads or prints. Verification must still observe the last put,
         # an untouched write window and rank-dependent additive snapshots.
-        silent = """system @users = ring 5
+        silent = """llo 1
+system @users = ring 5
 define llo @boot() {
   %data = alloc i64 23 across all
   %dst = borrow.window write %data from 1 count 19 on 2
@@ -869,46 +889,17 @@ define llo @boot() {
             check(rows(out) == rows(baseline) and not any(empty.iterdir()), "untraced control failed")
             count += 3
 
-        # The Window format predates ABI 3. Allow a complete legacy family
-        # offline, reject mixed generations and reject legacy protocol images.
-        legacy = directory / "legacy"
-        legacy.mkdir()
-        for name, suffix in (("epochs", ".llvtrace"), ("protocol", ".llvproto")):
-            for path in (traces / f"{name}-3").glob(f"*{suffix}"):
-                lines = path.read_text().splitlines()
-                image = json.loads(lines[2])
-                check(image["version"] == 9, "expected ABI 9")
-                # Reconstruct exactly the three fields of adapter 2 even if
-                # the current Program schema acquires more optional fields.
-                old = {k: image["program"][k] for k in ("layout", "workers", "ops")}
-                lines[2] = json.dumps({"version": 2, "program": old}, sort_keys=True,
-                                      separators=(",", ":"))
-                (legacy / path.name).write_text("\n".join(lines) + "\n")
-        old = [compiler, "--check-window-trace", directory / "epochs.llo", 3, legacy]
-        run(old)
-        _, error = run(old, env=dict(env, LLVOS_PLACEMENT="0,1,2,0,1"), success=False)
-        check("different program image" in error, error)
-        shutil.copyfile(traces / "epochs-3/rank-2.llvtrace", legacy / "rank-2.llvtrace")
-        _, error = run(old, success=False)
-        check("different image version" in error, error)
-        _, error = run([compiler, "--check-protocol-trace", directory / "protocol.llo", 3, legacy],
-                       success=False)
-        check("different program image" in error, error)
-
-        # A full pre-grid run can be replayed. Keeping the run identifier
-        # while changing only one family to ABI 9 must fail. lifetime.llo
-        # forces RMA so its routes also match the older policy.
-        archived = directory / "abi3"
-        archived.mkdir()
-        for path in (traces / "lifetime-3").glob("*.llv*"):
-            payload = path.read_text().replace('"version":9}', '"version":3}')
-            (archived / path.name).write_text(payload)
+        # Runtime and Image stamps are provenance. Generation and Trace
+        # revisions are required on every rank and in every family.
+        archived = directory / "archived"
+        shutil.copytree(traces / "lifetime-3", archived)
         replay = [compiler, "--check-traces", directory / "lifetime.llo", 3, archived, "--lifetime"]
-        run(replay)
-        for path in (traces / "lifetime-3").glob("*.llvtrace"):
-            shutil.copyfile(path, archived / path.name)
-        _, error = run(replay, success=False)
-        check("different runs" in error, error)
+        path = archived / "rank-0.llvtrace"
+        text = path.read_text()
+        for stamp, accepted in [("G1 T1 R7 I8", True), ("G2 T1 R1 I1", False),
+                                ("G1 T2 R1 I1", False), ("1", False)]:
+            path.write_text(text.replace("G1 T1 R1 I1", stamp))
+            run(replay, success=accepted)
 
         # The allocation needs 64 bytes in total. Each rank may hold only 32.
         def check_rejection(name, n, capture, expected_votes, failure="local votes"):

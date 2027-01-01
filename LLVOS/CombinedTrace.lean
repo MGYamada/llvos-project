@@ -24,11 +24,11 @@ structure Use where
 private def source (field : Nat) : Op → Option String
   | .broadcast id .. | .fieldAdd id .. | .fpField id .. | .exchange id .. | .spawn id ..
   | .memory (.shardSum _ id) => if id == field then some "published" else none
-  | .reduce id _ | .fpReduce id .. => if id == field then some "root" else none
+  | .reduce id _ | .fpReduce id .. | .reduceMax id .. => if id == field then some "root" else none
   | _ => none
 
 /-- Only values crossing from a process field into the Window protocol.
-    Literals, builtins and window.sum are internal to Window replay. -/
+    Literals, builtins and read-window reductions are internal to Window replay. -/
 def uses (p : CheckedProgram) : List Use :=
   (List.range p.program.ops.size).flatMap fun step =>
     match (p.program.ops[step]? : Option Op) with
@@ -123,7 +123,7 @@ def combine (protocol : Protocol.Native.Run p n) (windows : Window.Native.Run p 
 
 def readRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO (Run p n) := do
   combine (← Protocol.Native.readRun p n directory)
-    (← Window.Native.readRun p n directory (allowLegacy := false))
+    (← Window.Native.readRun p n directory)
 
 def verifyDirectory (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO String := do
   let run ← readRun p n directory

@@ -1,4 +1,5 @@
-; The prefix is ordinary LLVM. Both %i and %sum take their old values
+llo 1
+; The functions before the first kernel are ordinary LLVM. Both %i and %sum take their old values
 ; on the back edge. No orchestration calls appear inside the worker.
 define i64 @triangular(i64 %n) {
 entry:
@@ -27,14 +28,21 @@ define i32 @main() {
   ret i32 %status
 }
 
+define kernel @triangular.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @triangular(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
   %g = spawn @triangular(i64 %pid) on all
   wait %g
   %buf = alloc i64 5 across all
-  %task = launch @triangular(i64 %index) write %buf
+  %task = launch @triangular.each(%buf)
   wait %task
   %view = borrow.window read %buf on 0 via messages
-  %sum = window.sum i64 %view
+  %sum = reduce.add i64 %view
   print i64 %sum
   close %view
   release %buf

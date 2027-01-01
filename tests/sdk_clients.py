@@ -134,7 +134,7 @@ def plugin(cwd, prefix, llvm, mpi, env, invoke):
     after = invoke(*apply, "-passes=llvos-kernels,verify", rank, "-S", "-o", "-")[0]
 
     def entry(text):
-        return re.search(r"define void @llvos_entry.*?\n}", text, re.S)[0]
+        return re.search(r"define i64 @llvos_entry_v1_1.*?\n}", text, re.S)[0]
 
     check(entry(before) == entry(after) and before != after, "kernel pass changed control or did no work")
     for path, stage in [(rank, "llvos-jit-o2"), (bc, "llvos-kernels")]:
@@ -143,12 +143,12 @@ def plugin(cwd, prefix, llvm, mpi, env, invoke):
     matrix_ir = invoke("llvos", "--emit-llvm", ROOT / "examples/matmul.llo", 3, 1)[0]
     rank.write_text(matrix_ir)
     optimized = invoke(*apply, "-passes=llvos-kernels,verify", rank, "-S", "-o", "-")[0]
-    check("define internal void @slice" in optimized and "define void @llvos_entry" in optimized, optimized[-750:])
-    for old, new in [('!"12"', '!"11"'), ('!"23.1.7"', '!"99.0.1"')]:
+    check("define internal void @slice" in optimized and "define i64 @llvos_entry_v1_1" in optimized, optimized[-750:])
+    for old, new in [('!"65537"', '!"11"'), ('!"23.1.7"', '!"99.0.1"')]:
         rank.write_text(ir.replace(old, new))
         _, err = invoke(*apply, "-passes=llvos-kernels", rank, "-disable-output", success=False)
-        check("expected rank ABI 12 and LLVM 23.1.7" in err, err)
-    malformed = invoke(llvm / "llvm-dis", bc, "-o", "-")[0].replace("|P|0|", "|P|9|")
+        check("expected rank ABI 65537 and LLVM 23.1.7" in err, err)
+    malformed = invoke(llvm / "llvm-dis", bc, "-o", "-")[0].replace("|IMAGE|1|1|0|", "|IMAGE|1|1|9|")
     rank.write_text(malformed)
     _, err = invoke(*apply, "-passes=llvos-jit-o2", rank, "-disable-output", success=False)
     check("unknown JIT policy" in err, err)

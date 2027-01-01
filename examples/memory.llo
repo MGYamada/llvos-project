@@ -1,16 +1,23 @@
+llo 1
 ; The same program runs locally at -np 1 and across two owners at -np 2.
 system @clients = ring 2
+
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
 
 define llo @boot() {
   %data = alloc i64 8 across all
   %left, %right = split %data at 4
-  %a = launch @fill(i64 2) write %left
-  %b = launch @fill(i64 5) write %right
+  %a = launch @fill.each(%left, 2)
+  %b = launch @fill.each(%right, 5)
 
   ; Waiting for %a permits a window on %left while %b still owns %right.
   wait %a
   %first = borrow.window read %left on 1
-  %subtotal = window.sum i64 %first
+  %subtotal = reduce.add i64 %first
   print i64 %subtotal
   close %first
   wait %b
@@ -18,7 +25,7 @@ define llo @boot() {
 
   ; This window intersects both logical owners.
   %crossing = borrow.window read %whole from 2 count 4 on 1
-  %before = window.sum i64 %crossing
+  %before = reduce.add i64 %crossing
   close %crossing
   print i64 %before
 
@@ -29,7 +36,7 @@ define llo @boot() {
   close %updates
 
   %view = borrow.window read %whole on 0
-  %total = window.sum i64 %view
+  %total = reduce.add i64 %view
   print i64 %total
   close %view
   release %whole

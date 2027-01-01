@@ -106,7 +106,8 @@ def main(launcher, config, probe):
         # Idle ranks must neither read a missing PID nor enter a membership
         # collective. The second job owns its snapshot after source release.
         sources["single"] = directory / "single.llo"
-        sources["single"].write_text("""system @s = ring 2
+        sources["single"].write_text("""llo 1
+system @s = ring 2
 define llo @boot() {
   %g = spawn @identity(i64 %pid) on 1
   %v = wait %g

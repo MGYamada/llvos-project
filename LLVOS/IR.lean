@@ -18,10 +18,6 @@ namespace LLVOS
 
 open Lean
 
-/-- The rank callback ABI is distinct from the persisted image version.
-    Match native/Program.hpp before executing any rank-local IR. -/
-def adapterVersion : Nat := 12
-
 inductive Count where
   | world | fixed (n : Nat)
   deriving DecidableEq, Repr, FromJson, ToJson
@@ -78,31 +74,8 @@ def Layout.directions : Layout → List Direction
   | .grid .. => [.north, .south, .west, .east]
 
 inductive Binary where
-  | add | sub | mul | and | or | xor | lshr | eq | ult
+  | add | sub | mul | and | or | xor | lshr | eq | ult | udiv | urem
   deriving DecidableEq, Repr, FromJson, ToJson
-
-def Binary.mnemonic : Binary → String
-  | .add => "add"
-  | .sub => "sub"
-  | .mul => "mul"
-  | .and => "and"
-  | .or => "or"
-  | .xor => "xor"
-  | .lshr => "lshr"
-  | .eq => "icmp eq"
-  | .ult => "icmp ult"
-
-def Binary.eval (op : Binary) (x y : UInt64) : UInt64 :=
-  match op with
-  | .add => x + y
-  | .sub => x - y
-  | .mul => x * y
-  | .and => x &&& y
-  | .or => x ||| y
-  | .xor => x ^^^ y
-  | .lshr => x >>> y
-  | .eq => if x == y then 1 else 0
-  | .ult => if x < y then 1 else 0
 
 inductive Operand where
   | reg (id : Nat)
@@ -148,9 +121,13 @@ instance : FromJson Calculation where
         (← j.getObjValAs? Operand "lhs") (← j.getObjValAs? Operand "rhs")
     | _, _, _ => throw "expected exactly one worker instruction"
 
-/-- LLVM shifts by the operand width or more yield poison. Check both
-    source and decoded instructions before any worker can execute. -/
-def Calculation.checkShift (step : Calculation) : Except String Unit := do
+/-- Exclude invalid LLVM shifts and zero divisors from both source
+    and decoded workers before any worker can execute. -/
+def Calculation.checkImmediate (step : Calculation) : Except String Unit := do
+  if let .binary op _ rhs := step then
+    if op == .udiv || op == .urem then
+      unless (match rhs with | .lit n => n != 0 | _ => false) do
+        throw "division requires a nonzero i64 literal divisor"
   if let .binary .lshr _ rhs := step then
     let .lit n := rhs | throw "lshr requires a literal shift count in 0..63"
     if n ≥ 64 then throw s!"lshr shift count {n} is outside 0..63"
@@ -167,6 +144,46 @@ structure Worker where
 
 def Worker.params (w : Worker) : Array ScalarType := #[w.input] ++ w.extra
 
+/-- The legacy wire format numbers a comparison's i64 result directly.
+    Use fresh high registers for the i1 predicates, preserving every
+    operand number and the canonical bytes of the original worker. -/
+def Operand.ssa : Operand → SSA.Value
+  | .lit x => .lit x
+  | .reg i => .reg i
+
+def Calculation.ssa : Calculation → SSA.Expr
+  | .binary op x y =>
+    let binary := fun f => SSA.Expr.binary f 64 x.ssa y.ssa
+    match op with
+    | .eq => .cmp .eq 64 x.ssa y.ssa
+    | .ult => .cmp .ult 64 x.ssa y.ssa
+    | .add => binary .add
+    | .sub => binary .sub
+    | .mul => binary .mul
+    | .and => binary .band
+    | .or => binary .bor
+    | .xor => binary .bxor
+    | .udiv => binary .udiv
+    | .urem => binary .urem
+    | .lshr => binary .lshr
+  | .fp op t x y => .fp op t x.ssa y.ssa
+  | .olt t x y => .fcmp .olt t x.ssa y.ssa
+  | .sqrt t x => .sqrt t x.ssa
+  | .cast s t x => .fpCast s t x.ssa
+
+def Worker.scalarGraph (w : Worker) : SSA.Graph := Id.run do
+  if let some g := w.graph? then return g
+  let mut body := #[]
+  let mut temp := w.params.size + w.body.size
+  for step in w.body, dst in [w.params.size:w.params.size+w.body.size] do
+    let e := step.ssa
+    if e matches .cmp .. | .fcmp .. then
+      body := body.push (temp, e)
+      body := body.push (dst, .cast .zext 1 64 (.reg temp))
+      temp := temp + 1
+    else body := body.push (dst, e)
+  return #[⟨#[], body, .ret (some w.result.ssa)⟩]
+
 def Worker.legacyPair (w : Worker) : Bool :=
   w.extra == #[w.input] && w.output == w.input
 
@@ -175,9 +192,8 @@ def SSA.Graph.usesFloat (g : SSA.Graph) : Bool :=
     b.phis.any (fun p => p.ty matches .fp ..) ||
     b.body.any fun (_, e) => e matches .fp .. | .sqrt .. | .fpCast .. | .fcmp .. | .fpSelect ..
 
-def Worker.needsV9 (w : Worker) : Bool :=
-  (!w.extra.isEmpty && !w.legacyPair) || w.body.any (· matches .sqrt ..) ||
-  w.graph?.any fun g => w.input.isFloat || w.output.isFloat || g.usesFloat
+def SSA.Graph.usesDivision (g : SSA.Graph) : Bool :=
+  g.any fun b => b.body.any fun (_, e) => e matches .binary .udiv .. | .binary .urem ..
 
 def Worker.usesSqrt (w : Worker) (t : ScalarType) : Bool :=
   w.body.any (fun c => match c with | .sqrt ty _ => ty == t | _ => false) ||
@@ -295,7 +311,7 @@ def Window.param (w : Window) : SliceParam :=
     | .read => SliceMode.read
     | .write => SliceMode.write
     | .accumulate _ => SliceMode.add
-  ⟨mode, w.view.ty⟩
+  ⟨mode, w.view.ty, none⟩
 
 /-- A stencil has at most one halo source. Each element argument uses
     another read loan, in argument order. The output can supply its own
@@ -340,13 +356,14 @@ instance : FromJson Stencil where
     used by executable operations survive in the image. -/
 inductive MemoryOp where
   | alloc (view : Slice)
-  | launch (ticket : Nat) (view : Slice) (worker : Nat) (value : Option UInt64)
+  | launch (ticket : Nat) (view : Slice) (worker : Stencil) (value : Option UInt64)
   | startRead (id : Nat) (view : Slice)
   | stencil (ticket : Nat) (dst : Slice) (source : Nat) (worker : Stencil)
   | finishRead (id region : Nat)
   | awaitTask (ticket : Nat)
   | borrow (id : Nat) (window : Window)
   | sum (id dest : Nat)
+  | maximum (id dest : Nat)
   | put (id : Nat) (value : UInt64)
   | add (id : Nat) (contributors : Target) (value : Arg)
   | close (id : Nat) (commit : Bool)
@@ -354,9 +371,20 @@ inductive MemoryOp where
   | shardSum (view : Slice) (dest : Nat)
   | shardFill (view : Slice) (field : Nat)
   | lend (id : Nat) (window : Window)
-  | dispatch (first : Nat) (kernel : SliceKernel) (uniform : Option UInt64)
+  | dispatch (first : Nat) (kernel : SliceKernel) (uniform : Array UInt64)
   | reclaim (id : Nat) (commit : Bool)
   deriving DecidableEq, Repr, FromJson, ToJson
+
+/-- Explicit argument vectors share one range-function generator. The empty
+    launch descriptor keeps the original unary encoding and stride ABI. -/
+def MemoryOp.rangeArgs? : MemoryOp → Option Stencil
+  | .launch _ _ s _ => if s.args.isEmpty then none else some s
+  | .stencil _ _ _ s => some s
+  | _ => none
+
+def MemoryOp.readDest? : MemoryOp → Option Nat
+  | .sum _ dest | .maximum _ dest => some dest
+  | _ => none
 
 inductive Op where
   | spawn (ticket worker : Nat) (arg : Arg) (target : Target)
@@ -365,6 +393,7 @@ inductive Op where
   | fieldAdd (dest left right : Nat)
   | fpField (dest left right : Nat) (ty : ScalarType) (op : FieldOp)
   | fpReduce (dest src : Nat) (ty : ScalarType)
+  | reduceMax (dest src : Nat) (ty : ScalarType)
   | reduce (dest src : Nat)
   | broadcast (dest src : Nat)
   | print (field : Nat)

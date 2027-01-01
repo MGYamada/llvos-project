@@ -1,4 +1,5 @@
 #include "Jit.hpp"
+#include "LLVOSABI.h"
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/IRReader.h>
@@ -284,8 +285,12 @@ Entry Jit::prepare(const std::string &ir, const Program &program, const World &w
         check(LLVMOrcLLJITAddLLVMIRModule(engine, LLVMOrcLLJITGetMainJITDylib(engine), owned));
     }
     LLVMOrcExecutorAddress address;
-    check(LLVMOrcLLJITLookup(engine, &address, "llvos_entry"));
+    check(LLVMOrcLLJITLookup(engine, &address, LLVOS_ENTRY_NAME));
     const auto compiled = Clock::now();
+    auto entry = reinterpret_cast<Entry>(address);
+    if (!entry || entry(llvos_supports, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr) != 1)
+        throw std::runtime_error("unsupported rank ABI or operation/type requirement");
     if (!hit) cache.commit(world.rank);
     const auto timing = std::getenv("LLVOS_TIMING");
     if ((cache.enabled() && world.trace) || (timing && std::string_view(timing) == "1")) {
@@ -295,7 +300,7 @@ Entry Jit::prepare(const std::string &ir, const Program &program, const World &w
                      hit ? "load" : "compile", Millis(compiled - lookedUp).count(),
                      Millis(Clock::now() - compiled).count());
     }
-    return reinterpret_cast<Entry>(address);
+    return entry;
 }
 
 } // namespace llvos

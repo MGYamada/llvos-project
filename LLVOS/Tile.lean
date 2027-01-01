@@ -156,6 +156,7 @@ private def expression (elem ty mask : Nat) (regs : Array (Option Nat)) (e : SSA
       | .band => op [0x04, ty, x, y]
       | .bor => op [0x52, ty, x, y]
       | .bxor => op [0x6c, ty, x, y]
+      | .udiv | .urem => throw "Tile IR does not support integer division"
       | .shl => op [0x60, ty, 0, x, y]
       | .lshr => op [0x61, ty, 0, x, y]
       | .ashr => do op [0x61, ty, 1, ← signed elem ty bits x, y]
@@ -176,39 +177,15 @@ private def expression (elem ty mask : Nat) (regs : Array (Option Nat)) (e : SSA
     op [0x5f, ty, bit, ← get a, ← get b]
   | _ => throw "Tile IR requires integer arithmetic"
 
-private def value : Operand → SSA.Value
-  | .reg n => .reg n
-  | .lit x => .lit x
-
-private def binary (f : Binary) (a b : Operand) : SSA.Expr :=
-  let x := value a
-  let y := value b
-  match f with
-  | .eq => .cmp .eq 64 x y
-  | .ult => .cmp .ult 64 x y
-  | .add => .binary .add 64 x y
-  | .sub => .binary .sub 64 x y
-  | .mul => .binary .mul 64 x y
-  | .and => .binary .band 64 x y
-  | .or => .binary .bor 64 x y
-  | .xor => .binary .bxor 64 x y
-  | .lshr => .binary .lshr 64 x y
-
 private def arithmetic (w : Worker) (input elem ty mask : Nat) : Emit Nat := do
-  if let some graph := w.graph? then
-    let #[block] := graph | throw "Tile IR requires a straight-line i64 worker"
-    unless block.phis.isEmpty do throw "Tile IR does not support phi nodes"
-    let .ret (some result) := block.exit | throw "Tile IR requires a single return"
-    let mut regs := #[some input] ++ Array.replicate block.body.size none
-    for (dst, e) in block.body do
-      unless dst < regs.size do throw "invalid Tile IR destination"
-      regs := regs.set! dst (some (← expression elem ty mask regs e))
-    return ← operand regs elem result
-  let mut regs := #[some input]
-  for step in w.body do
-    let .binary f a b := step | throw "Tile IR requires integer arithmetic"
-    regs := regs.push (some (← expression elem ty mask regs (binary f a b)))
-  operand regs elem (value w.result)
+  let #[block] := w.scalarGraph | throw "Tile IR requires a straight-line i64 worker"
+  unless block.phis.isEmpty do throw "Tile IR does not support phi nodes"
+  let .ret (some result) := block.exit | throw "Tile IR requires a single return"
+  let mut regs := #[some input] ++ Array.replicate block.body.size none
+  for (dst, e) in block.body do
+    unless dst < regs.size do throw "invalid Tile IR destination"
+    regs := regs.set! dst (some (← expression elem ty mask regs e))
+  operand regs elem result
 
 private def kernel (k : Device.Kernel) : Emit Unit := do
   let elem ← intern #[4] -- i64

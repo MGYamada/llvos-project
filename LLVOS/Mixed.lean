@@ -3,7 +3,7 @@ module
 public import LLVOS.Reader
 public import LLVOS.Boot
 public import LLVOS.SSA.Inline
-public import LLVOS.Kernel.Parse
+public import LLVOS.Source
 
 public section
 
@@ -29,7 +29,7 @@ private def bootParameters (head : Line) : Except Diagnostic (Array Control.Para
     let [ty, arg] := words | throw bad
     Parser.parameterName arg
     if names.contains arg then throw <| diagnostic .duplicateName s!"duplicate @boot parameter {arg}" [arg]
-    let p : Control.Parameter := { name := (arg.drop 1).toString, type := ty }
+    let p : Control.Parameter := { name := (arg.drop 1).toString, type := Parser.lloToken ty }
     p.check
     parameters := parameters.push p
     names := names.insert arg
@@ -113,18 +113,14 @@ private def importUsed (base : Parser.Source) (ir : String) : Except Diagnostic 
 /-- Keep functions with LLO-only instructions in the original checker
     even when their neighbors use standard LLVM syntax. The legacy result
     of eq/ult is an i64. LLVM icmp produces an i1. -/
-private def dialectLines (lines boot : List Line) : Std.HashSet Nat := Id.run do
-  let paired := boot.filterMap fun l => match l.words with
-    | _ :: "=" :: "launch" :: fn :: _ => if l.words.contains "," then some fn else none
-    | _ => none
+private def dialectLines (lines : List Line) : Std.HashSet Nat := Id.run do
   let mut begin := none
   let mut dialect := false
   let mut result : Std.HashSet Nat := {}
   for l in lines do
     if l.words.head? == some "define" then
       begin := some l.number
-      dialect := l.words[1]? == some "kernel" ||
-        (l.words[2]?.any (paired.contains ·) && l.words.contains ",")
+      dialect := l.words[1]? == some "kernel"
     let some fromLine := begin | continue
     if l.words.contains "f32" || l.words.contains "f64" ||
         (l.words[1]? == some "=" && l.words[2]?.any (["eq", "ult"].contains ·)) then dialect := true
@@ -146,9 +142,9 @@ def linkParts (text : String) : Except String (String × String × String) := do
   if rest.any isBoot then throw "multiple definitions of @boot"
   let (body, endLines) := rest.span (fun l => l.words != ["}"])
   let last :: after := endLines | throw "unterminated @boot"
-  let mut keep := dialectLines (before ++ after) body
+  let mut keep := dialectLines (before ++ after)
   for l in before do
-    if ["system", "protocol"].contains (l.words.headD "") then keep := keep.insert l.number
+    if ["llo", "system", "protocol"].contains (l.words.headD "") then keep := keep.insert l.number
   let mut entry := #[]
   let mut ir := #[]
   for (line, i) in (text.splitOn "\n").zipIdx 1 do
@@ -186,7 +182,7 @@ private def parseModule (text : String) (nativeBin : Option System.FilePath) : I
   let directives := before.filter (fun l => ["protocol", "system"].contains (l.words.headD ""))
   let protocol := directives.filter (·.words.head? == some "protocol")
   let system := directives.filter (·.words.head? == some "system")
-  let dialect := dialectLines (before ++ after) boot
+  let dialect := dialectLines (before ++ after)
   -- Preserve the precise shift diagnostic only for an LLO definition or
   -- a worker that boot uses. Unrelated LLVM helpers may shift by a register.
   if let .error d := legacy then
@@ -209,13 +205,13 @@ private def parseModule (text : String) (nativeBin : Option System.FilePath) : I
     layout := layout.push (if system.any (·.number == i) || dialect.contains i then line else "")
   let stub := "\ndefine llo @boot() {\nret void\n}\n"
   let body := Parser.bootLines boot
-  let fallback ← match Parser.parse (String.intercalate "\n" simple.toList ++ stub) with
+  let fallback ← match Parser.parseCore (String.intercalate "\n" simple.toList ++ stub) with
     | .ok base =>
       if parameters.isEmpty && protocol.isEmpty && !(body.any fun l => ["br", "switch"].contains (l.words.headD "")) then
         return legacy.map (fun s => { source := s })
       return .ok ⟨{ base with boot := body }, protocol, parameters, []⟩
     | .error d => pure (workerError? d lines)
-  let parsed := Parser.parse (String.intercalate "\n" layout.toList ++ stub)
+  let parsed := Parser.parseCore (String.intercalate "\n" layout.toList ++ stub)
   let .ok base := parsed | return parsed.map (fun s => { source := s })
   let ir ← Reader.canonical (String.intercalate "\n" llvm.toList) fallback nativeBin
   return do
@@ -223,6 +219,9 @@ private def parseModule (text : String) (nativeBin : Option System.FilePath) : I
     return ⟨imported, protocol, parameters, []⟩
 
 def parse (text : String) (nativeBin : Option System.FilePath := none) : IO (Except Diagnostic Source) := do
+  let text ← match Parser.sourceBody text with
+    | .error d => return .error d
+    | .ok body => pure body
   let (rest, kernels) ← match SliceKernel.extract text with
     | .error d => return .error d
     | .ok pair => pure pair

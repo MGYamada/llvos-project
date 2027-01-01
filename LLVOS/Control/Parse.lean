@@ -60,7 +60,7 @@ def linearKind (t : String) : Bool :=
 private def result (ws : List String) : List (String × Bool) :=
   match ws with
   | a :: "," :: b :: "=" :: "split" :: _ => [(a, false), (b, false)]
-  | ["broadcast root", dst, _, _] => [(dst, true)]
+  | ["broadcast root", dst, _, _, scalar] => [(dst, false), (scalar, true)]
   | dst :: "=" :: "phi" :: ty :: _ => [(dst, !linearKind ty)]
   | dst :: "=" :: op :: _ =>
     [(dst, SSA.Text.scalar op || ["decide", "receive", "extract", "local.load"].contains op)]
@@ -147,13 +147,14 @@ private def body (b : SSA.Text.Block) (regs labels choices buffers : Names) (pre
           throw <| SSA.Text.syntaxAt l s!"phi for {dst} does not cover the predecessor edges"
         transfers := transfers.push (Transfer.mk dst (ty.dropPrefix "llo.").toString inputs l.number)
       else phis := phis.push (← l.check (SSA.Text.phi regs labels dst (numericToken ty) args))
-    | ["broadcast root", dst, _, t] =>
+    | ["broadcast root", dst, _, t, scalar] =>
       steps := steps.push (l.number, Step.resource l)
       let ty ← l.check (Parser.scalarType t)
-      code := code.push (← SSA.Text.lookup regs dst, readExpr ty)
+      code := code.push (← SSA.Text.lookup regs scalar, readExpr ty)
       steps := steps.push (l.number, .read dst none ty)
     | dst :: "=" :: rhs =>
       if regs.contains dst then
+        l.check (SSA.Text.checkShift dst rhs)
         let (e, step) ← l.check <| expression regs choices rhs
         code := code.push (← SSA.Text.lookup regs dst, e)
         steps := steps.push (l.number, step)
@@ -180,11 +181,9 @@ private def body (b : SSA.Text.Block) (regs labels choices buffers : Names) (pre
   return (⟨phis, code, term⟩, steps, transfers)
 
 /-- Assign immutable SSA registers in signature order. Template.capture
-    removes the placeholders before storing the unbound graph. ABI 10
-    keeps its original restriction on direct uses in resource operations. -/
+    removes the placeholders before storing the unbound graph. -/
 private def parameterize (bs : Array SSA.Text.Block) (params : Array Parameter) :
     Except Diagnostic (Array SSA.Text.Block) := do
-  let legacy := Parameter.legacy params
   for p in params do
     let name := "%" ++ p.name
     for b in bs do
@@ -199,8 +198,8 @@ private def parameterize (bs : Array SSA.Text.Block) (params : Array Parameter) 
         | _ :: "=" :: op :: _ =>
           if SSA.Text.scalar op || op == "phi" then continue
           if op == "launch" && l.words.getLast? == some ")" then continue
-          if !legacy && ["spawn", "launch", "borrow.window", "decide"].contains op then continue
-        | "local.store" :: _ | "window.add" :: _ => if !legacy then continue
+          if ["spawn", "launch", "borrow.window", "decide"].contains op then continue
+        | "local.store" :: _ | "window.add" :: _ => continue
         | _ => pure ()
         throw <| (diagnostic .invalidArgument s!"unsupported use of @boot parameter {name}" [name]
           (some s!"Use '{name}' in scalar arithmetic or an i64 parameter for an allocation length")).onLine l.number
@@ -233,7 +232,7 @@ def parse (s : Mixed.Source) : Except Diagnostic Syntax := do
   for b in bs, i in [:bs.size] do
     for l in b.body do
       if let [dst, "=", op, ty, src] := l.words then
-        if op == "reduce.add" || op == "window.sum" then
+        if op.startsWith "reduce." then
           roots := roots.insert dst (op, ty, src)
       for (dst, scalar) in result l.words do
         if origins.contains dst || regs.contains dst || labels.contains dst || decisions.contains dst ||
@@ -248,10 +247,10 @@ def parse (s : Mixed.Source) : Except Diagnostic Syntax := do
     if d.code matches .invalidReference then
       if let some name := d.names.head? then
         if let some (op, ty, src) := roots[name]? then
-          let owner := if op == "reduce.add" then "PID 0" else "the window's borrower"
+          let owner := if op.startsWith "reduce." then "PID 0" else "the window's borrower"
           return { d with
             reason := s!"{name} is a field on {owner}"
-            suggestion := some s!"Use '{name} = {op} {ty} {src} on all' for a shared register" }
+            suggestion := some s!"Use '{name}, %scalar = {op} {ty} {src} on all' for a shared register" }
     return d
   let mut preds : Array (List Nat) := Array.replicate bs.size []
   for b in bs, i in [:bs.size] do

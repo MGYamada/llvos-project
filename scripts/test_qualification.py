@@ -13,7 +13,7 @@ from check_ctest import check_ctest, REQUIRED
 from verify_vm import compare_archive, summarize
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from multihost import Campaign, SUITE, check_cache, check_short_windows
+from multihost import Campaign, SUITE, check_cache, check_short_windows, source, split_worker
 
 
 class QualificationTests(unittest.TestCase):
@@ -23,14 +23,17 @@ class QualificationTests(unittest.TestCase):
             common = dict(partials=1 + writes, updates=4 * (1 + writes))
             rma = Counter(get=3, put=writes, **common)
             messages = Counter(messages=3 + writes, **common)
-            for revision in (3, 4, 5, 6, 7, 8):
-                good, wrong = (rma, messages) if revision < 5 else (messages, rma)
-                check_short_windows(name, good, revision, None)
-                check_short_windows(name, messages, revision, "rma")
-                with self.assertRaises(AssertionError):
-                    check_short_windows(name, wrong, revision, None)
-                with self.assertRaises(AssertionError):
-                    check_short_windows(name, rma, revision, "rma")
+            check_short_windows(name, messages)
+            with self.assertRaises(AssertionError):
+                check_short_windows(name, rma)
+
+    def test_linked_worker(self):
+        lib, entry = split_worker(source("llvm-worker"))
+        self.assertIn("define i64 @triangular", lib)
+        self.assertNotIn("llo 1", lib)
+        self.assertNotIn("define kernel", lib)
+        self.assertTrue(entry.startswith("llo 1\ndefine kernel"))
+        self.assertIn("define llo @boot", entry)
 
     def test_vm_schedule(self):
         original = Campaign.schedule(1)

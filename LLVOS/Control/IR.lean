@@ -42,6 +42,7 @@ inductive Action where
   /-- One scalar input to a launch, spawn or window addition. The
       template carries literal zero so the normal resource checker applies. -/
   | apply (op : Op) (arg : SSA.Value)
+  | invoke (first : Nat) (kernel : SliceKernel) (args : Array SSA.Value)
   /-- The checked loan covers the whole slice. Only the concrete read
       interval is projected on a particular visit to this instruction. -/
   | readRange (site : Nat) (window : Window) (offset : SSA.Value) (count line : Nat)
@@ -55,25 +56,29 @@ inductive Action where
 
 def Action.op? : Action → Option Op
   | .resource op | .apply op _ => some op
+  | .invoke id k args => some (.memory (.dispatch id k (Array.replicate args.size 0)))
   | .readRange id w .. => some (.memory (.borrow id w))
   | _ => none
 
 def Action.scalar : Action → Bool
   | .scratch op => (op matches .load ..)
-  | .observe .. | .resource .. | .apply .. | .readRange .. => false
+  | .invoke .. | .observe .. | .resource .. | .apply .. | .readRange .. => false
   | _ => true
+
+def bindUniform (s : Stencil) (value : UInt64) : Option Stencil := do
+  guard (s.uniform? == some 0)
+  let args := s.args.map fun a => if a == .uniform 0 then .uniform value else a
+  return { s with args }
 
 def setArgument (op : Op) (value : UInt64) : Option Op :=
   match op with
   | .spawn i k (.lit 0) t => some (.spawn i k (.lit value) t)
   | .memory (.add id users (.lit 0)) => some (.memory (.add id users (.lit value)))
-  | .memory (.dispatch id k (some 0)) => some (.memory (.dispatch id k (some value)))
   | .memory (.launch i v k (some 0)) => some (.memory (.launch i v k (some value)))
-  | .memory (.stencil i v src s) =>
-    if s.uniform? == some 0 then
-      let args := s.args.map fun a => if a == .uniform 0 then .uniform value else a
-      some (.memory (.stencil i v src { s with args }))
-    else none
+  | .memory (.launch i v s none) => do
+    return .memory (.launch i v (← bindUniform s value) none)
+  | .memory (.stencil i v src s) => do
+    return .memory (.stencil i v src (← bindUniform s value))
   | _ => none
 
 /-- All occurrences of the uniform slot share one word. siteTypes also
@@ -81,9 +86,9 @@ def setArgument (op : Op) (value : UInt64) : Option Op :=
 def argumentType? (workers : Array Worker) (types : Array ScalarType) (op : Op) : Option ScalarType := do
   match op with
   | .memory (.add id ..) => types[id]?
-  | .memory (.dispatch _ k _) => k.uniform
-  | .spawn _ k .. | .memory (.launch _ _ k _) => return (← workers[k]?).input
-  | .memory (.stencil _ _ _ s) =>
+  | .spawn _ k .. => return (← workers[k]?).input
+  | .memory (.launch _ _ s (some _)) => return (← workers[s.worker]?).input
+  | .memory (.launch _ _ s none) | .memory (.stencil _ _ _ s) =>
     let w ← workers[s.worker]?
     let i ← (s.inputs w).findIdx? (· matches .uniform _)
     w.params[i]?
@@ -122,10 +127,8 @@ def Code.usesShared (c : Code) : Bool :=
     | .resource (.memory (.alloc v)) => v.shared
     | _ => false
 
-def Code.encodeAt (c : Code) (version : Nat) : String :=
-  (Json.mkObj [("control", toJson c), ("version", toJson version)]).compress
-
-def Code.encode (c : Code) : String := c.encodeAt CheckedProgram.imageVersion
+def Code.encode (c : Code) : String :=
+  (Json.mkObj [("control", toJson c)]).compress
 
 def Code.configure (c : Code) (placement limit disabled : Option String) : Except String Code := do
   let policy ← Launch.parse placement limit disabled
@@ -133,12 +136,12 @@ def Code.configure (c : Code) (placement limit disabled : Option String) : Excep
 
 def fresh : Op → Option Nat
   | .spawn i .. | .exchange i .. | .fieldAdd i .. | .fpField i ..
-  | .reduce i .. | .fpReduce i .. | .broadcast i .. => some i
+  | .reduce i .. | .fpReduce i .. | .reduceMax i .. | .broadcast i .. => some i
   | .memory op =>
     match op with
     | .alloc v => some v.region
     | .startRead i .. | .stencil i .. | .launch i .. | .borrow i .. | .lend i ..
-    | .sum _ i | .shardSum _ i => some i
+    | .sum _ i | .maximum _ i | .shardSum _ i => some i
     | _ => none
   | _ => none
 
@@ -159,6 +162,7 @@ def rename (f : Nat → Nat) (op : Op) : Op :=
   | .fieldAdd i a b => .fieldAdd (f i) (f a) (f b)
   | .fpField i a b ty op => .fpField (f i) (f a) (f b) ty op
   | .reduce i a => .reduce (f i) (f a)
+  | .reduceMax i a ty => .reduceMax (f i) (f a) ty
   | .fpReduce i a ty => .fpReduce (f i) (f a) ty
   | .broadcast i a => .broadcast (f i) (f a)
   | .print i => .print (f i)
@@ -182,6 +186,7 @@ def rename (f : Nat → Nat) (op : Op) : Op :=
       .lend (f i) { w with view := view w.view, right }
     | .dispatch i k x => .dispatch (f i) k x
     | .reclaim i commit => .reclaim (f i) commit
+    | .maximum i d => .maximum (f i) (f d)
     | .sum i d => .sum (f i) (f d)
     | .put i x => .put (f i) x
     | .add i u x => .add (f i) u (arg x)

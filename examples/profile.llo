@@ -1,3 +1,4 @@
+llo 1
 ; Set --llvos-arg=N=512 for two complete blocks of 256 square roots.
 declare double @llvm.sqrt.f64(double)
 
@@ -8,18 +9,25 @@ entry:
   ret double %y
 }
 
+define kernel @sample.each(write double %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call double @sample(i64 %absolute)
+  store double %result to %dst
+  ret void
+}
+
 define llo @boot(i64 %N) {
 entry:
-  %f = alloc f64 %N across all
-  %t = launch @sample(i64 %index) write %f
+  %f = alloc double %N across all
+  %t = launch @sample.each(%f)
   wait %t
   br label %read
 read:
   %first = phi i64 [ 0, %entry ], [ %next, %read ]
   %w = borrow.window read %f from %first count 256 on 0
-  %s = window.sum f64 %w
+  %s = reduce.fadd double %w
   close %w
-  print f64 %s
+  print double %s
   release %s
   %next = add i64 %first, 256
   %more = icmp ult i64 %next, %N

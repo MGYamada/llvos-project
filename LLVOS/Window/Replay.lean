@@ -236,11 +236,29 @@ private def dispatch (d : Protocol.Direct S n) (inputs : Reference.WindowInputs)
     (r : Fin n) (i first : Nat) (k : SliceKernel) (events : Trace) : Except String Trace := do
   let mut out := events
   let mut outputs := #[]
+  let some main := k.params.findIdx? (·.mode != .read) | throw "missing kernel output"
+  let some (dst, _) := inputs.kernel[first+main]? | throw "missing kernel snapshot"
+  let primary := Storage.parts d.placement.toHom dst.view
   for j in [:k.params.size] do
     let id := first+j
     let some (w, xs) := inputs.kernel[id]? | throw "missing kernel snapshot"
     let parts := Storage.parts d.placement.toHom w.view
-    if w.right == .read then out ← kernelData out "slice-input" i id parts xs r.val true
+    if w.right == .read && k.relative j then
+      let mut pos := 0
+      for dest in primary do
+        let stop := pos + dest.bytes.length / 8
+        let mut offset := 0
+        for src in parts do
+          let last := offset + src.bytes.length / 8
+          let lo := max offset (pos - (k.halo j false).toNat)
+          let hi := min last (stop + (k.halo j true).toNat)
+          if lo < hi && (src.device == r.val || dest.device == r.val) then
+            for (start, count) in chunks 0 (hi-lo) do
+              out := out.push ⟨"slice-input", i, id, #[src.device, dest.device, lo+start, count]⟩
+              out := out.push ⟨"data", i, id, ← words xs none (lo+start) count⟩
+          offset := last
+        pos := stop
+    else if w.right == .read then out ← kernelData out "slice-input" i id parts xs r.val true
     else outputs := outputs.push (id, parts, xs)
   let some (_, primary, _) := outputs[0]? | throw "missing primary output"
   let owners := fun ps : List (Memory.Shard S) => ps.map fun p => (p.device, p.bytes.length)
@@ -288,15 +306,16 @@ private def project (ix : Index d) (program : Array Op) (inputs : Reference.Wind
       let some first := b.plan.ranks.head? | throw "empty window"
       events := events.push ⟨"open", i, id, #[w.view.region, b.plan.borrower, first.val,
         rightCode w.right, w.right.group?.getD 0, b.plan.ranks.length, b.plan.rows.length]⟩
-    | .sum id _ | .put id _ =>
+    | .sum id _ | .maximum id _ | .put id _ =>
       let b ← ix.batch id
       let write := match action with | .put _ v => some v | _ => none
       let prior := inputs.before.getD i #[]
-      if let .sum _ dest := action then
-        events := events.push ⟨"read", i, id, #[dest]⟩
+      if let some dest := action.readDest? then
+        let isMax := action matches .maximum ..
+        events := events.push ⟨if isMax then "read-max" else "read", i, id, #[dest]⟩
         if b.plan.ranks.head? == some r then
           let v := b.window.view
-          let sum := Reference.windowSum v prior
+          let sum := Reference.windowSum v prior isMax
           result := some ⟨"result", i, id, #[sum.toNat]⟩
       else
         events := events.push ⟨"write", i, id, #[(write.getD 0).toNat]⟩

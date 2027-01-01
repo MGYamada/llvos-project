@@ -1,7 +1,15 @@
+llo 1
 ; Place ranks 0 and 1 together and rank 2 on a second host.
 ; A shared region uses local accesses, peer mappings and messages.
 ; The ordinary region uses remote Put, owner-side accumulation and Get.
 system @nodes = ring 5
+
+define kernel @identity.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @identity(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
 
 define llo @boot() {
   %init = spawn @identity(i64 %pid) on all
@@ -10,13 +18,13 @@ define llo @boot() {
   %second = iexchange i64 %x to prev
 
   %buffer = alloc.shared i64 17 across all
-  %work = launch @identity(i64 %index) write %buffer
+  %work = launch @identity.each(%buffer)
   wait %work
   %dst = borrow.window write %buffer from 2 count 12 on 1
   window.put i64 9 to %dst
   close %dst
   %src = borrow.window read %buffer on 4
-  %base = window.sum i64 %src
+  %base = reduce.add i64 %src
   close %src
   release %buffer
 
@@ -37,7 +45,7 @@ define llo @boot() {
 
   ; Each word received 10 from the exchange and 10 from the reduction.
   %reader = borrow.window read %data on 0 via rma
-  %total = window.sum i64 %reader
+  %total = reduce.add i64 %reader
   close %reader
   release %data
   print i64 %base

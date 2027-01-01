@@ -18,23 +18,15 @@ inductive Input where
 def distributedSource (bytes : ByteArray) : Option String :=
   (String.fromUTF8? bytes).filter Reader.markers
 
-/-- Every boot, including an implicit single block, passes the same SSA,
-    resource and rank-protocol checks. Replay can request the original graph
-    for ABI 8 captures made before single-block lowering. -/
-def Mixed.Source.compile (s : Mixed.Source) (keepGraph := false) : Except Diagnostics Input := do
-  if !s.parameters.isEmpty then
-    let (t, source) ← Control.Source.compileTemplate s
-    return .template t source
-  let p ← Control.Source.compile s
-  if !keepGraph then
-    if let some program := p.straightLine? then
-      let checked ← program.check.mapError fun msg => (diagnostic .resourceState msg).single
-      return .llo checked
-  return .control p
+/-- Every source has one checked graph, including a zero-argument boot.
+    Lowering to a linear execution plan happens only after binding. -/
+def Mixed.Source.compile (s : Mixed.Source) : Except Diagnostics Input := do
+  let (t, source) ← Control.Source.compileTemplate s
+  return .template t source
 
-def parseDistributed (text : String) (keepGraph := false) : IO (Except Diagnostics Input) := do
+def parseDistributed (text : String) : IO (Except Diagnostics Input) := do
   let src ← Mixed.parse text
-  return (src.mapError Diagnostic.single).bind (·.compile keepGraph)
+  return (src.mapError Diagnostic.single).bind (·.compile)
 
 /-- LLVM comments and quoted byte strings need not be UTF-8. Preserve the
     input verbatim through verification, code generation and IR output. -/
@@ -49,8 +41,8 @@ def checkHost (bytes : ByteArray) : IO (Except Diagnostics Input) := do
         if err.reason.startsWith "missing 'ret " then return .error err.single
     return .error d.single
 
-def parseBytes (bytes : ByteArray) (keepGraph := false) : IO (Except Diagnostics Input) := do
-  if let some text := distributedSource bytes then return ← parseDistributed text keepGraph
+def parseBytes (bytes : ByteArray) : IO (Except Diagnostics Input) := do
+  if let some text := distributedSource bytes then return ← parseDistributed text
   checkHost bytes
 
 def parseInput (text : String) : IO (Except Diagnostics Input) := parseBytes text.toUTF8
@@ -78,6 +70,9 @@ def Input.prepare (input : Input) (args : Array String) (placement limit disable
     return .control { configured with source := p.source } none
   | .template t source =>
     let (invocation, p) ← Control.Invocation.prepare t args placement limit disabled
+    if t.parameters.isEmpty then
+      if let some program := p.straightLine? then return .llo (← program.check)
+      return .control { p with source } none
     return .control { p with source } (some invocation)
 
 def Input.configure (input : Input) (placement limit disabled : Option String) : Except String Input := do

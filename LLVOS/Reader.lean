@@ -57,7 +57,7 @@ def markers (text : String) : Bool := Id.run do
     let (start, inside) := unquoted line quoted
     quoted := inside
     match (start.splitToList Char.isWhitespace).filter (· != "") with
-    | "system" :: _ | "protocol" :: _ | "define" :: "llo" :: _ => return true
+    | "llo" :: _ | "system" :: _ | "protocol" :: _ | "define" :: "llo" :: _ => return true
     | _ => pure ()
   return false
 
@@ -81,7 +81,7 @@ def tools (nativeBin : Option FilePath := none) : IO Tools := do
     ["llvm-config-23", "llvm-config", "/opt/homebrew/opt/llvm/bin/llvm-config"]
   for cmd in candidates do
     try
-      let result ← IO.Process.output { cmd, args := #["--version", "--bindir"] }
+      let result ← IO.Process.output { cmd, env := #[("DYLD_LIBRARY_PATH", none)], args := #["--version", "--bindir"] }
       if result.exitCode == 0 then
         if let "23.1.7" :: bin :: _ := result.stdout.splitOn "\n" then
           return ⟨bin, cc⟩
@@ -92,7 +92,8 @@ private def invoke (exe : FilePath) (args : Array String) (cwd : Option FilePath
     IO IO.Process.Output := do
   unless ← exe.pathExists do
     throw <| IO.userError s!"missing LLVM tool {exe}. Check LLVM_CONFIG"
-  IO.Process.output { cmd := exe.toString, args, cwd }
+  -- Lake can prepend its private LLVM dylib, incompatible with the host tools.
+  IO.Process.output { cmd := exe.toString, args, cwd, env := #[("DYLD_LIBRARY_PATH", none)] }
 
 /-- The assembler verifies SSA, metadata, types and all LLVM instructions.
     Use a private file so '-' and leading dashes in user paths are literal. -/

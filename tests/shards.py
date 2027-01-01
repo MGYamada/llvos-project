@@ -8,7 +8,8 @@ from launch import Campaign
 from native import check, run
 
 
-ALLOC = """system @s = ring 100000
+ALLOC = """llo 1
+system @s = ring 100000
 define llo @boot() {
   %a = alloc i64 100000 across all
 """
@@ -22,7 +23,7 @@ WINDOW = """  %last = borrow.window write %a from 99999 count 1 on 1 via local
   window.put i64 7 to %last
   close %last
   %w = borrow.window read %a on 0 via messages
-  %sum = window.sum i64 %w
+  %sum = reduce.add i64 %w
   close %w
   print i64 %sum
 """

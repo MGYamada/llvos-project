@@ -18,7 +18,7 @@ inductive Value where
   deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
 
 inductive Binary where
-  | add | sub | mul | band | bor | bxor | shl | lshr | ashr
+  | add | sub | mul | band | bor | bxor | shl | lshr | ashr | udiv | urem
   deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
 
 inductive Predicate where
@@ -170,6 +170,8 @@ def Binary.eval (op : Binary) (b : Nat) (x y : UInt64) : UInt64 :=
     | .band => x &&& y
     | .bor => x ||| y
     | .bxor => x ^^^ y
+    | .udiv => x / y
+    | .urem => x % y
     | .shl => x <<< y
     | .lshr => x >>> y
     | .ashr =>
@@ -258,7 +260,10 @@ def run.go (g : Graph) (s : State) : Nat → Except String UInt64
 
 /-- A reference run is bounded independently of verification. Native code
     retains the LLVM loop and does not impose this interpreter limit. -/
+def runArgs (g : Graph) (args : Array UInt64) (fuel : Nat := 1000000) : Except String UInt64 :=
+  run.go g { regs := args ++ Array.replicate (registers g 0) 0 } fuel
+
 def run (g : Graph) (arg : UInt64) (fuel : Nat := 1000000) : Except String UInt64 :=
-  run.go g { regs := (Array.replicate (registers g 1) (0 : UInt64)).set! 0 arg } fuel
+  runArgs g #[arg] fuel
 
 end LLVOS.SSA

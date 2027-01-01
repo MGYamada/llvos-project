@@ -7,20 +7,22 @@ FinSystem projection and the Window schedule. It also checks what was
 still alive when the initializing thread entered `MPI_Finalize`.
 
 ## Capture a successful job
+Use a [native build](../README.md#build-the-native-compiler-and-runtime)
+and a fresh private directory visible to all ranks. Rebuild and relink
+applications from v0.1.x. Repeat the same [boot arguments](toolchain.md#binding-a-boot-parameter)
+for replay. Their order on the command line can change.
 
-Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
-and **relink the program** for adapter ABI 12. Repeat the same
-[boot arguments](toolchain.md#binding-a-boot-parameter) for ABI 10 and 11
-captures, including preparation vetoes. Replay accepts complete fixed
-integer captures from versions 9, 8, 7, 6 and 5, the version 4 subset, and the version 3
-subset for Flat and ring jobs. Floating fields require at least version 6.
-Floating regions and `reduce.add … on all` require at least version 7.
-[Control graphs](control.md#inspection-and-replay) require at least version 8.
+Generation 1 and Trace 1 must match. Runtime and Image are recorded as
+provenance. Replay checks the logical program, all argument values, rank
+placement, launch ID, topology and expected events. Use the current source
+or newly assembled bitcode. Earlier trace headers are rejected even for
+a one-rank job. See [the compatibility rules](llo-1.ja.md).
+
 Use the combined check to correlate private allocations, branch choices and
 receipts with the distributed lifetimes. The
 image version determines the [Window schedule](window-traces.md) and its
 RMA resource lifetimes. Use a fresh private directory visible to the ranks.
-The files contain the full checked image and the shared-domain map.
+The files contain the logical program identity and the shared-domain map.
 
 ```sh
 llvos examples/lifetime.llo -o build/lifetime
@@ -80,8 +82,8 @@ and dependent Window schedule. `ResourceLinks` relates, for each rank,
   pairs, frees, owner acknowledgements and logical closes.
 
 The `fp-field` event records both source sites, the type and the operation
-(0 for add, 1 for multiply). A reduction starts with `fp-begin` (input
-and type). At each `fp-stage` (stride, receives, sends), `fp-request`
+(0 for add, 1 for multiply). A floating sum starts with `fp-begin` and a maximum
+with `max-begin`. Both carry the input and type. At each `fp-stage` (stride, receives, sends), `fp-request`
 records the stride, slot, direction (0 receive, 1 send) and peer. A
 nonempty batch produces `fp-retired` with stride, count and number of null
 requests. Every stage closes with `fp-end` and its stride. The final
@@ -205,8 +207,8 @@ physical inventory is empty.
 
 [RankTrace](../native/RankTrace.cpp) creates `rank-R.llvlife` exclusively
 with requested mode `0600`. The first line is
-`LLVOS_LIFETIME_TRACE 1 N R RUN_ID`. The next two lines contain the domain
-array and checked image. Each subsequent event has a name, zero-based
+`LLVOS_LIFETIME_TRACE G1 T1 R1 I1 N R RUN_ID`. The next two lines contain the domain
+array and logical program identity. Each subsequent event has a name, zero-based
 instruction index, resource ID and any numeric arguments. Launch records
 use zero for both index and ID. For example, rank 0 may report
 

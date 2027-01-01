@@ -19,48 +19,9 @@ structure LLVM.Module where
 
 namespace LLVM
 
-private abbrev scalar := ScalarType.llvm
-
-private def operand (ty : ScalarType) : Operand → String
-  | .reg i => s!"%v{i}"
-  | .lit x => ty.format x
-
-/-- Straight-line workers cannot observe the payload of intermediate NaNs.
-    Normalize only arithmetic that supplies the returned register. The
-    neighbor sum is a separate boundary since the worker can copy it. -/
-private def instruction (i : Nat) (returned : Bool) : Calculation → String
-  | .binary op a b =>
-    let rhs := s!"{op.mnemonic} i64 {operand .i64 a}, {operand .i64 b}"
-    match op with
-    | .eq | .ult =>
-      s!"  %cmp{i} = {rhs}\n  %v{i} = zext i1 %cmp{i} to i64\n"
-    | _ => s!"  %v{i} = {rhs}\n"
-  | .olt ty a b =>
-    s!"  %cmp{i} = fcmp olt {scalar ty} {operand ty a}, {operand ty b}\n  %v{i} = zext i1 %cmp{i} to i64\n"
-  | .sqrt ty a =>
-    SSA.fpResult i ty s!"call {ty.llvm} @llvm.sqrt.{ty}({ty.llvm} {operand ty a})" returned
-  | .fp op ty a b =>
-    SSA.fpResult i ty s!"{op.mnemonic} {scalar ty} {operand ty a}, {operand ty b}" returned
-  | .cast src dst a =>
-    if src == .i64 then
-      s!"  %v{i} = uitofp i64 {operand src a} to {scalar dst}\n"
-    else
-      let op := if src == .f32 then "fpext" else "fptrunc"
-      SSA.fpResult i dst s!"{op} {scalar src} {operand src a} to {scalar dst}" returned
-
-/-- Each argument and the result occupy one word. Arithmetic runs at its
-    declared precision. No fast-math, reassociation or contraction flags. -/
-def kernel (id : Nat) (w : Worker) : String := Id.run do
-  if let some graph := w.graph? then return SSA.kernel id graph w.input w.output
-  let params := w.params
-  let signature := String.intercalate ", " (params.toList.zipIdx.map fun (t, i) => SSA.parameter i t)
-  let mut text := s!"define internal i64 @worker{id}({signature}) alwaysinline " ++ "{\n"
-  for ty in params, i in [:params.size] do text := text ++ SSA.unpack i ty
-  let first := params.size
-  for step in w.body, i in [first:w.body.size+first] do
-    text := text ++ instruction i (w.result == .reg i) step
-  let result := operand w.output w.result
-  return text ++ SSA.returnWord w.output result ++ "}\n\n"
+/-- Archive and source workers use the same typed scalar graph. -/
+def kernel (id : Nat) (w : Worker) : String :=
+  SSA.kernel id w.scalarGraph w.params w.output
 
 /-- C++ only supplies nonempty spans. The output is disjoint from all
     read loans. A worker reading its old output does so through %dst. -/
@@ -164,6 +125,34 @@ private def table (site : Nat) (rows : List Protocol.Channel) : String :=
 def params := "(ptr %ctx, ptr %spawn, ptr %wait, ptr %exchange, ptr %reduce, " ++
   "ptr %print, ptr %release, ptr %memory, ptr %fieldAdd, ptr %broadcast, ptr %control)"
 
+/-- Direct hosts and the JIT use the same entry. A null context is a
+    probe, so even a cached object can be checked before the MPI vote. -/
+private def entryIR (required : List Nat) : String :=
+  let ids := String.intercalate ", " (required.map fun id => s!"i64 {id}")
+  s!"@required = private constant [{required.length} x i64] [{ids}]\n" ++
+  s!"define i64 @{ABI.entry}(ptr %supports, " ++ (params.drop 1).toString ++ " {\n" ++
+  "  %missing = icmp eq ptr %supports, null\n  br i1 %missing, label %reject, label %probe\n" ++
+  "reject:\n  ret i64 0\nprobe:\n" ++
+  s!"  %ok = call i64 %supports(i64 {ABI.packed}, ptr @required, i64 {required.length})\n" ++
+  "  %accepted = icmp eq i64 %ok, 1\n  %run = icmp ne ptr %ctx, null\n" ++
+  "  %ready = and i1 %accepted, %run\n  br i1 %ready, label %execute, label %done\nexecute:\n" ++
+  "  call void @llvos_execute" ++ params ++ "\n  br label %done\ndone:\n  ret i64 %ok\n}\n"
+
+private def opRequirement (ty : Nat → ScalarType) (op : Protocol.LocalStep) : Nat :=
+  let (kind, site) := match op with
+    | .spawn i .. => (ABI.operation.spawn, i)
+    | .world (.join i ..) => (ABI.operation.wait, i)
+    | .exchange i .. => (ABI.operation.exchange, i)
+    | .world (.sum i ..) | .fpReduce i .. => (ABI.operation.sum, i)
+    | .reduceMax i .. => (ABI.operation.maximum, i)
+    | .print i => (ABI.operation.print, i)
+    | .release i => (ABI.operation.release, i)
+    | .world (.broadcast i ..) => (ABI.operation.broadcast, i)
+    | .fieldAdd i .. | .fpField i _ _ _ .add => (ABI.operation.fieldAdd, i)
+    | .fpField i _ _ _ .mul => (ABI.operation.fieldMul, i)
+    | .memory _ => (ABI.operation.control, 0)
+  ABI.requirement kind (ty site).code
+
 structure Parts where
   globals : String
   calls : Array String
@@ -180,7 +169,7 @@ def usesSqrt (p : Program) (ty : ScalarType) :=
 /-- Use the same projected endpoints, descriptors, worker kernels and
     callback ABI for linear and control-flow code generation. -/
 def parts (p : Program) {n : Nat} (r : Fin n)
-    (projection : Protocol.Projection) (commands : Array Storage.Command) : Parts := Id.run do
+    (projection : Protocol.Projection) (commands : Array Storage.Command) (controls : List Nat := []) : Parts := Id.run do
   let m := p.layout.size n
   let mut globals := s!"; LLVOS world={n} rank={r.val} nodes={m}\n" ++
     "!llvos.rank = !{!0}\n!0 = !{!\"" ++ toString adapterVersion ++ "\", !\"23.1.7\"}\n"
@@ -192,12 +181,32 @@ def parts (p : Program) {n : Nat} (r : Fin n)
   let localCount := projection.pids.length
   let mut needPids := false
   let mut used : List Nat := []
+  let mut required := controls.map fun op => ABI.requirement (ABI.controlBase + op) ABI.scalar.i64
+  if !controls.isEmpty || hasDispatch p then
+    required := ABI.requirement ABI.operation.control ABI.scalar.i64 :: required
+  if hasDispatch p then
+    required := ABI.requirement (ABI.controlBase + ABI.control.rejected) ABI.scalar.i64 :: required
   let mut command := 0
   let mut reservations : List (Nat × Nat) := []
   let mut live := 0
   let mut peak := 0
   for op in projection.steps, step in [:size] do
     let mut body := ""
+    if let .memory action := op then
+      let desc := commands[command]!.args r.val
+      let ty := projection.ty (desc[1]?.getD 0)
+      let key := ABI.requirement (ABI.memoryBase + desc.headD 0) ty.code
+      if !required.contains key then required := key :: required
+      if action matches .maximum .. then
+        let key := ABI.requirement ABI.operation.maximum ty.code
+        if !required.contains key then required := key :: required
+      if let .dispatch _ k _ := action then
+        for t in k.params.map (·.ty) ++ k.uniform do
+          let key := ABI.requirement (ABI.memoryBase + ABI.memory.dispatch) t.code
+          if !required.contains key then required := key :: required
+    else
+      let key := opRequirement projection.ty op
+      if !required.contains key then required := key :: required
     match op with
     | .spawn site worker a target =>
       -- One projected PID table for all groups. A single-PID target uses
@@ -241,10 +250,11 @@ def parts (p : Program) {n : Nat} (r : Fin n)
     | .world (.sum site src root) =>
       body := body ++ s!"  call void %reduce(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, " ++
         s!"i64 {root}, i64 0, ptr null, i64 0)\n"
-    | .fpReduce site src ty =>
+    | .fpReduce site src ty | .reduceMax site src ty =>
+      let code := if op matches .reduceMax .. then ty.code + ABI.maximumBase else ty.code
       let ptr := if projection.rounds.isEmpty then "null" else "@pairs"
       body := body ++ s!"  call void %reduce(ptr %ctx, i64 {step}, i64 {site}, i64 {src}, " ++
-        s!"i64 {projection.root}, i64 {ty.code}, ptr {ptr}, i64 {projection.rounds.size})\n"
+        s!"i64 {projection.root}, i64 {code}, ptr {ptr}, i64 {projection.rounds.size})\n"
     | .print site =>
       body := body ++ s!"  call void %print(ptr %ctx, i64 {site}, i64 {(projection.ty site).code})\n"
     | .release site => body := body ++ s!"  call void %release(ptr %ctx, i64 {site})\n"
@@ -261,9 +271,10 @@ def parts (p : Program) {n : Nat} (r : Fin n)
         reservations := reservations.eraseP (·.1 == id)
       | _ => pure ()
       let mut args := cmd.args r.val
-      if let .sum _ dest := action then
+      if let some dest := action.readDest? then
         let ty := projection.ty dest
-        if ty.isFloat then args := args ++ [ty.code]
+        if action matches .maximum .. then args := args ++ [ty.code + ABI.maximumBase]
+        else if ty.isFloat then args := args ++ [ty.code]
       let mut fn := "null"
       let mut rangeFn := "null"
       if let .dispatch first k _ := action then
@@ -272,14 +283,15 @@ def parts (p : Program) {n : Nat} (r : Fin n)
       if let some k := cmd.worker then
         if !used.contains k then used := k :: used
         if let some w := p.workers[k]? then
-          if let .stencil _ _ _ s := action then
+          if let some s := action.rangeArgs? then
             let i := stencils.idxOf s
             if i == stencils.size then stencils := stencils.push s
             let inputs := s.inputs w
             let halo := inputs.any Element.halo
             if halo then fn := s!"@edge{i}"
             rangeFn := s!"@stencil{i}"
-            args := args ++ [Stencil.readCount inputs, halo.toNat, (s.uniform?.getD 0).toNat]
+            if action matches .stencil .. then
+              args := args ++ [Stencil.readCount inputs, halo.toNat, (s.uniform?.getD 0).toNat]
           else
             if !ranges.contains k then ranges := k :: ranges
             rangeFn := s!"@range{k}"
@@ -289,7 +301,7 @@ def parts (p : Program) {n : Nat} (r : Fin n)
       body := body ++ s!"  call void %memory(ptr %ctx, i64 {step}, ptr @mem{command}, " ++
         s!"i64 {args.length}, ptr {fn}, ptr {rangeFn})\n"
       if action matches .dispatch .. then
-        body := body ++ s!"  %sliceResult{command} = call i64 %control(ptr %ctx, i64 13, i64 0, i64 0, ptr null, i64 0)\n" ++
+        body := body ++ s!"  %sliceResult{command} = call i64 %control(ptr %ctx, i64 {ABI.control.rejected}, i64 0, i64 0, ptr null, i64 0)\n" ++
           s!"  %sliceOk{command} = icmp eq i64 %sliceResult{command}, 0\n" ++
           s!"  br i1 %sliceOk{command}, label %sliceNext{command}, label %sliceFailed{command}\n" ++
           s!"sliceFailed{command}:\n  ret void\nsliceNext{command}:\n"
@@ -306,12 +318,12 @@ def parts (p : Program) {n : Nat} (r : Fin n)
     if ranges.contains i then globals := globals ++ rangeKernel i w
   for s in stencils, i in [:stencils.size] do
     if let some w := p.workers[s.worker]? then globals := globals ++ stencilKernel i s w
-  return ⟨globals, calls, peak⟩
+  return ⟨globals ++ entryIR required.reverse, calls, peak⟩
 
 private def lower (checked : CheckedProgram) {n : Nat} (r : Fin n)
     (projection : Protocol.Projection) (commands : Array Storage.Command) : Module := Id.run do
   let result := parts checked.program r projection commands
-  let entry := "define void @llvos_entry" ++ params ++ " {\n"
+  let entry := "define internal void @llvos_execute" ++ params ++ " {\n"
   let finish := "  ret void\n}\n"
   -- A failed kernel guard must return directly to the adapter.
   let chunk := if hasDispatch checked.program then max 1 result.calls.size else chunkSize

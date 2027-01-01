@@ -1,7 +1,7 @@
 module
 
 public import LLVOS.Control.Specialize
-public import LLVOS.Control.Template
+public import LLVOS.Input
 
 public section
 
@@ -13,15 +13,12 @@ namespace LLVOS.Launcher
 @[export llvos_configure_args]
 def configure (image : String) (placement hostLimit disabled : Option String) (args : Array String) : String :=
   let result : Except String String := do
-    if image.startsWith "{\"template\":" then
-      let t ← Control.Template.decode image
-      let (i, _) ← Control.Invocation.prepare t args placement hostLimit disabled
-      return i.encode
-    unless args.isEmpty do throw "unexpected --llvos-arg, this program has no @boot parameters"
-    if !image.startsWith "{\"control\":" then return configureImage image placement hostLimit disabled
-    let p ← Control.Checked.decode image
-    let code ← p.code.configure placement hostLimit disabled
-    return code.encode
+    let t ← Control.Template.decode image
+    match ← (Input.template t {}).prepare args placement hostLimit disabled with
+    | .llo p => return p.encode
+    | .control p none => return p.code.encode
+    | .control _ (some i) => return i.encode
+    | .llvm _ => throw "expected a distributed program"
   match result with
   | .ok s => s
   | .error e => "error: " ++ e

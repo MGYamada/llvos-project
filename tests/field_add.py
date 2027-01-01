@@ -72,16 +72,12 @@ def pulse(c, periodic):
                 check(sum(s.startswith(kind) for s in protocol) == 4 * remote, (rank, kind))
 
         if n == 1:
-            # Integer field.add existed in adapter 5 and was absent from 4.
-            sources = {p: p.read_text() for p in capture.glob("rank-0.llv*")}
-            for version in (5, 4):
-                for trace, text in sources.items():
-                    check('"version":9}' in text, text)
-                    trace.write_text(text.replace('"version":9}', '"version":%d}' % version))
-                _, err = run([c.compiler, "--check-traces", image[0], n, capture, "--lifetime"],
-                             env=c.settings(**options), success=version == 5)
-                if version == 4:
-                    check("different program image" in err, err)
+            path = capture / "rank-0.llvproto"
+            text = path.read_text()
+            for stamp, ok in [("G1 T1 R3 I5", True), ("1", False)]:
+                path.write_text(text.replace("G1 T1 R1 I1", stamp))
+                run([c.compiler, "--check-traces", image[0], n, capture, "--lifetime"],
+                    env=c.settings(**options), success=ok)
         if n == 6:
             # Change one final component while preserving its logical PID.
             trace = capture / "rank-5.llvproto"
@@ -96,7 +92,8 @@ def pulse(c, periodic):
 
 
 def wrap(c):
-    image = c.build("wrap", """system @s = ring 3
+    image = c.build("wrap", """llo 1
+system @s = ring 3
 define llo @boot() {
   %job = spawn @identity(i64 18446744073709551615) on all
   %a = wait %job

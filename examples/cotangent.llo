@@ -1,3 +1,4 @@
+llo 1
 ; Five logical writers contribute their own i64 values. The destination
 ; receives the sum once per element, regardless of rank placement.
 system @uses = ring 5
@@ -16,11 +17,11 @@ define llo @boot() {
 
   ; The cotangent is now [10, 10, 12, 12, 2, 2].
   %middle = borrow.window read %dx from 2 count 2 on 1
-  %overlap = window.sum i64 %middle
+  %overlap = reduce.add i64 %middle
   print i64 %overlap
   close %middle
   %whole = borrow.window read %dx on 0
-  %total = window.sum i64 %whole
+  %total = reduce.add i64 %whole
   print i64 %total
   close %whole
   release %dx

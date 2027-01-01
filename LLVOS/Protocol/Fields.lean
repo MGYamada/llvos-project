@@ -153,7 +153,7 @@ def fpTerms (t : Trace) (dest : Nat) : List (Nat × Element) :=
 
 def fpAdds (t : Trace) (dest : Nat) : List FPAddition :=
   t.toList.filterMap fun e => do
-    guard (e.kind == "fp-add" && e.handle == dest)
+    guard ((e.kind == "fp-add" || e.kind == "max-pair") && e.handle == dest)
     let [stride, left, right, x, y, result] := e.args.toList | none
     return ⟨stride, left, right, x.toUInt64, y.toUInt64, result.toUInt64⟩
 
@@ -208,18 +208,19 @@ instance (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
   infer_instance
 
 def fpReduced (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
-    (dest src : Nat) (ty : ScalarType) : Prop :=
+    (dest src : Nat) (ty : ScalarType) (isMax := false) : Prop :=
   let ordered := fpByPID actual src
   let leaves := (ordered.map Prod.snd).toArray
-  let tree := fpTree (FPOp.eval .add ty) leaves
+  let combine := if isMax then maxWord ty else FPOp.eval .add ty
+  let tree := fpTree combine leaves
   let root := (S.nodes.list ()).find? fun x => plan.transport.index x == 0
   let result := valueAt inputs dest 0
-  ty ≠ .i64 ∧ plan.ty src = ty ∧ plan.ty dest = ty ∧
+  (if isMax then True else ty ≠ .i64) ∧ plan.ty src = ty ∧ plan.ty dest = ty ∧
   fpLocal plan inputs actual dest src ty tree ∧
   (S.nodes.list ()).all (fun x => (plan.owner (plan.transport.index x)).val == plan.transport.rank x) ∧
   ordered.map Prod.fst = List.range (ids plan).length ∧
   root.isSome ∧
-  Butterfly.reduce (FPOp.eval .add ty) leaves = some result ∧
+  Butterfly.reduce combine leaves = some result ∧
   located actual "root" dest = root.toList.map (fun x => (plan.transport.rank x, 0, result)) ∧
   inputs.lookup dest 0 = some result ∧ ty.valid result
 
@@ -231,7 +232,7 @@ def replicated (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace)
   let pid := plan.transport.index root
   let bits := valueAt inputs src pid
   let window := plan.steps.findSome? fun step => match step with
-    | .memory (.sum handle id) => if id == src then some handle else none
+    | .memory (.sum handle id) | .memory (.maximum handle id) => if id == src then some handle else none
     | _ => none
   let correctRoot := match window with
     | none => pid == 0
@@ -251,6 +252,7 @@ def accountsFor (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace) :
   | .world (.join ticket members _) => joined plan inputs actual ticket members
   | .fieldAdd dest a b => added plan inputs actual dest a b
   | .fpField dest a b ty op => fpMapped plan inputs actual dest a b ty op
+  | .reduceMax dest src ty => fpReduced plan inputs actual dest src ty true
   | .fpReduce dest src ty => fpReduced plan inputs actual dest src ty
   | .world (.broadcast dest src root) => replicated plan inputs actual dest src root
   | .world (.sum dest src root) => reduced plan inputs actual dest src root
@@ -266,7 +268,7 @@ instance (plan : Plan S n) (inputs : Inputs) (actual : Fin n → Trace) (step : 
     | broadcast => unfold accountsFor replicated; infer_instance
   | fieldAdd => unfold accountsFor added; infer_instance
   | fpField => unfold accountsFor fpMapped; infer_instance
-  | fpReduce => unfold accountsFor fpReduced; infer_instance
+  | fpReduce | reduceMax => unfold accountsFor fpReduced; infer_instance
   | exchange => unfold accountsFor delivered; infer_instance
   | _ => unfold accountsFor; infer_instance
 

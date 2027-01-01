@@ -65,7 +65,7 @@ def main(cmake, build, llvm, mpi):
         text, _ = invoke("llvos", "doctor", "--help")
         check("--profile" in text and "application" in text, text)
         invoke("llvos", "doctor", "--profile", "unknown", success=False, expected_exit=1)
-        check(report["adapter"]["detail"] == "ABI 12" and report["LLVM library"]["detail"] == "23.1.7"
+        check(report["adapter"]["detail"] == "ABI 65537" and report["LLVM library"]["detail"] == "23.1.7"
               and report["MPI library"]["detail"].startswith("MPI 5.0"), report)
         check(all(Path(report[name]["path"]).is_relative_to(prefix)
                   for name in ("llvos", "llvos-lli", "llvos-as", "llvos-link", "llvos-tool", "libllvos_runtime.a")), report)
@@ -94,8 +94,8 @@ def main(cmake, build, llvm, mpi):
         doctor("source", env=source_env, failure="llvm-dis")
 
         src = prefix / "share/llvos/examples/profile.llo"
-        ir, marker, entry = src.read_text().partition("define llo")
-        (cwd / "entry.llo").write_text(marker + entry)
+        ir, marker, entry = src.read_text().removeprefix("llo 1\n").partition("define kernel")
+        (cwd / "entry.llo").write_text("llo 1\n" + marker + entry)
         (cwd / "worker.ll").write_text(ir)
         invoke("llvos-link", "entry.llo", "worker.ll", "-o", "linked.bc")
         invoke("llvos", "--check", "linked.bc", "--llvos-arg=N=256")
@@ -104,7 +104,7 @@ def main(cmake, build, llvm, mpi):
         invoke("llvos-as", src, "-o", bc)
         invoke("llvos-opt", "-O2", bc, "-o", fast)
         ir, _ = invoke("llvos-dis", fast, "-o", "-")
-        check("LLVOS|1|T|2|" in ir, ir[:200])
+        check("LLVOS|IMAGE|1|1|2|" in ir, ir[:200])
         invoke("llvos", "--check", fast, flag)
         ref, _ = invoke("llvos", "--run-ref", fast, 3, flag)
         check([v for _, v in rows(ref)[0, 0]] == ["f0x40a544ec3a9a7344", "f0x40b37d82b2245ead"], ref)

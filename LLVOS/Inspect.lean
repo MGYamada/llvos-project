@@ -53,7 +53,7 @@ private structure Loan where
 private structure Signature where
   name : Option String
   params : Array SliceParam
-  uniform : Option ScalarType
+  uniform : Array ScalarType
   deriving ToJson
 
 private structure Call where
@@ -65,7 +65,14 @@ private structure Call where
   functions : Array String
   pids : Option (List Nat)
   kernel : Option Signature := none
+  indexOrigin : Option String := none
+  argumentSources : Array String := #[]
   deriving ToJson
+
+private def argumentSource : Element → String
+  | .neighbors => "neighbors" | .left => "left" | .right => "right"
+  | .element => "element" | .output => "output" | .index => "index"
+  | .literal _ => "literal" | .uniform _ => "uniform"
 
 private structure Function where
   id : Nat
@@ -99,6 +106,9 @@ private structure Report where
   locations : String
   kind : String
   abi : Nat
+  generation : Nat := ABI.generation
+  runtime : Nat := ABI.runtime
+  trace : Nat := ABI.trace
   policy : String
   layout : Layout
   parameter : Option Parameter
@@ -133,8 +143,8 @@ private def graph (d : Toolchain.Document) (args : Array String)
   -- Never expose the shape checker's internal extent in the report.
   -- Use the tags on the template, even when a fixed size equals the limit.
   if let .template t _ := d.input then
-    if args.isEmpty && rank?.isNone then
-      let p ← IO.ofExcept (t.instantiate t.maximums none).check
+    if !t.parameters.isEmpty && args.isEmpty && rank?.isNone then
+      let p ← IO.ofExcept ((t.instantiate t.maximums none).check false)
       return {
         kind := "template", program := p.program, blocks := p.code.blocks
         parameters := parametersOf t, extents := extentsOf t }
@@ -155,7 +165,7 @@ private def graph (d : Toolchain.Document) (args : Array String)
         return (plan.project ⟨rank, h⟩).pids
       throw s!"rank {rank} outside MPI world of size {n}"
     let block : Control.Block := { actions := p.program.ops.map Control.Action.resource }
-    let images := fun _ => p.encode :: (if p.program.needsV9 then [] else [p.imageV8])
+    let images := fun _ => [p.encode]
     return { kind := "straight-line", program := p.program, blocks := #[block], prediction, images }
   | .control p invocation =>
     let prediction ← predict p.code.layout fun n r => do return (← Control.project p n r domains).rank.pids
@@ -164,7 +174,7 @@ private def graph (d : Toolchain.Document) (args : Array String)
     let kind := if invocation.isSome then "template" else "control"
     let images := fun _ => match invocation with
       | some i => [i.encode]
-      | none => p.code.encode :: (if p.needsV9 then [] else [p.code.encodeAt 8])
+      | none => [p.code.encode]
     return { kind, program := p.program, blocks := p.code.blocks, parameters, extents, prediction, images }
 
 /-- Reconstruct the logical part of a bulk launch for this predicted
@@ -176,8 +186,8 @@ private def bulkPids (q : Prediction) (v : Slice) : List Nat :=
 
 private def workerCall (op : Op) : Option (Nat × Nat) :=
   match op with
-  | .spawn i k .. | .memory (.launch i _ k _) => some (i, k)
-  | .memory (.stencil i _ _ s) => some (i, s.worker)
+  | .spawn i k .. => some (i, k)
+  | .memory (.launch i _ s _) | .memory (.stencil i _ _ s) => some (i, s.worker)
   | _ => none
 
 /-- Match by textual block order, independently of the first-visit order
@@ -202,7 +212,7 @@ private def callNames (g : Graph) (notes : Toolchain.CallNotes) : Option (Std.Ha
 private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
   let policy := d.policy.name
   let names := callNames g d.calls
-  let containerVersion := if d.format == "source" then none else some 1
+  let containerVersion := if d.format == "source" then none else some ABI.image
   let locations := if names.isNone || d.calls.isEmpty then "unknown"
     else if d.format == "source" then "source" else "metadata"
   let mut r : Report := {
@@ -213,8 +223,9 @@ private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
   -- LLVM.parts numbers distinct stencils in first-visit order.
   let mut stencils : Array Stencil := #[]
   for op in g.program.ops do
-    if let .memory (.stencil _ _ _ s) := op then
-      if !stencils.contains s then stencils := stencils.push s
+    if let .memory action := op then
+      if let some s := action.rangeArgs? then
+        if !stencils.contains s then stencils := stencils.push s
   let mut used : Std.HashSet Nat := {}
   let symbolic := if g.parameters.any (·.value.isNone) then
       g.extents.foldl (init := ({} : Std.HashSet Nat)) (fun s e => s.insert e.1)
@@ -248,7 +259,8 @@ private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
         let signature : Signature := ⟨note.map Prod.fst, k.params, k.uniform⟩
         let pids := g.prediction.bind fun q => primary.map (bulkPids q)
         let call : Call := ⟨block, first, "kernel", none, note.map Prod.snd, #[s!"@slice{first}"],
-          pids, some signature⟩
+          pids, some signature, some "relative", (k.params.map (toString ·.mode)) ++
+            (Array.replicate k.uniform.size "scalar")⟩
         r := { r with calls := r.calls.push call }
         primary := none
       | _ => pure ()
@@ -256,15 +268,20 @@ private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
       let mut functions := #[s!"@worker{k}"]
       let mut pids := none
       let mut operation := "launch"
+      let mut sources := #[]
       match op with
       | .spawn _ _ _ target =>
         operation := "spawn"
         pids := g.prediction.map fun q => q.pids.filter target.includes
         if pids == some [] then functions := #[]
-      | .memory (.launch _ v ..) =>
-        functions := functions.push s!"@range{k}"
+      | .memory (.launch _ v s value) =>
+        sources := if !s.args.isEmpty then s.args.map argumentSource
+          else if a matches .apply .. then #["uniform"]
+          else if value.isSome then #["literal"] else #["index"]
+        functions := functions.push (if s.args.isEmpty then s!"@range{k}" else s!"@stencil{stencils.idxOf s}")
         pids := g.prediction.map (bulkPids · v)
       | .memory (.stencil _ v _ s) =>
+        if let some w := g.program.workers[k]? then sources := (s.inputs w).map argumentSource
         let i := stencils.idxOf s
         functions := functions.push s!"@stencil{i}"
         if g.program.workers[k]?.any (fun w => (s.inputs w).any Element.halo) then
@@ -273,7 +290,9 @@ private def report (d : Toolchain.Document) (g : Graph) : Report := Id.run do
       | _ => pure ()
       let line := names.bind fun _ => d.calls[r.calls.size]?.map Prod.snd
       used := used.insert k
-      r := { r with calls := r.calls.push ⟨block, site, operation, some k, line, functions, pids, none⟩ }
+      let origin := if operation == "launch" then some "absolute" else none
+      let call : Call := ⟨block, site, operation, some k, line, functions, pids, none, origin, sources⟩
+      r := { r with calls := r.calls.push call }
   for w in g.program.workers, k in [:g.program.workers.size] do
     if used.contains k then
       let name := names.bind (·[k]?)
@@ -337,11 +356,14 @@ private def text (r : Report) : String := Id.run do
     let line := (c.line.map toString).getD "unknown"
     let callee := match c.kernel with
       | some k =>
-        let params := k.params.toList.map fun (p : SliceParam) => s!"{p.mode} {p.ty}"
+        let params := k.params.toList.map fun (p : SliceParam) =>
+          s!"{p.mode} {p.ty}" ++ p.shape?.elim "" fun (rows, cols) => s!" shape [{rows}, {cols}]"
         let all := params ++ k.uniform.toList.map toString
         s!"{k.name.getD "unknown"}({String.intercalate ", " all})"
       | none => s!"worker {c.worker.getD 0}"
-    lines := lines.push s!"  block {c.block}  site {c.site}  line {line}  {c.operation} {callee} -> {fn}{localPids}"
+    let origin := c.indexOrigin.elim "" fun base =>
+      s!"  %index {base}  arguments [{String.intercalate ", " c.argumentSources.toList}]"
+    lines := lines.push s!"  block {c.block}  site {c.site}  line {line}  {c.operation} {callee} -> {fn}{localPids}{origin}"
   for v in r.regions do
     let storage := if v.shared then "shared" else "distributed"
     lines := lines.push s!"  block {v.block}  region {v.id}  {storage} {v.element}[{(v.count.map toString).getD (endName v.id)}]"

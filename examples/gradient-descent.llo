@@ -1,45 +1,52 @@
+llo 1
 ; Minimize sum_i (theta - i)^2 / 2 over five logical observations.
 ; Each PID contributes one derivative. One shared coefficient survives
 ; the back edge, even on physical ranks that own no observations.
 system @observations = ring 5
 
-define f64 @negative(i64 %pid) {
-  %x = uitofp i64 %pid to f64
-  %y = fsub f64 0.0, %x
-  ret f64 %y
+define double @negative(i64 %pid) {
+  %x = uitofp i64 %pid to double
+  %y = fsub double 0.0, %x
+  ret double %y
 }
-define f64 @copy(f64 %x) {
-  ret f64 %x
+define double @copy(double %x) {
+  ret double %x
 }
+define kernel @copy.each(write double %dst, double %value) {
+  %result = call double @copy(double %value)
+  store double %result to %dst
+  ret void
+}
+
 define llo @boot() {
 entry:
-  %buf = alloc f64 1 across all
-  %n = uitofp i64 %nodes to f64
-  %rate = fdiv f64 0.5, %n
+  %buf = alloc double 1 across all
+  %n = uitofp i64 %nodes to double
+  %rate = fdiv double 0.5, %n
   %job = spawn @negative(i64 %pid) on all
   %offset = wait %job
   br label %loop
 loop:
-  %theta = phi f64 [ 0.0, %entry ], [ %next, %loop ]
-  %reset = launch @copy(f64 0.0) write %buf
-  %j = spawn @copy(f64 %theta) on all
+  %theta = phi double [ 0.0, %entry ], [ %next, %loop ]
+  %reset = launch @copy.each(%buf, 0.0)
+  %j = spawn @copy(double %theta) on all
   %x = wait %j
-  %d = field.add f64 %x, %offset
+  %d = field.add double %x, %offset
   wait %reset
   %w = borrow.window add %buf on all
-  window.add f64 %d to %w
+  window.add double %d to %w
   release %d
   close %w
   %r = borrow.window read %buf on 0
-  %grad = window.sum f64 %r on all
+  %grad.field, %grad = reduce.fadd double %r on all
   close %r
-  %step = fmul f64 %grad, %rate
-  %next = fsub f64 %theta, %step
-  %square = fmul f64 %step, %step
-  %stop = fcmp olt f64 %square, 1.0e-8
+  %step = fmul double %grad, %rate
+  %next = fsub double %theta, %step
+  %square = fmul double %step, %step
+  %stop = fcmp olt double %square, 1.0e-8
   br i1 %stop, label %done, label %loop
 done:
-  %answer = spawn @copy(f64 %next) on 0
+  %answer = spawn @copy(double %next) on 0
   wait %answer
   release %buf
   ret void

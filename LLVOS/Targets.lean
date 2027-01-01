@@ -74,7 +74,7 @@ def emitObject (e : Execution) (src : String) (size rank : Nat) (triple output :
   let bytes ← codegen ir #["-filetype=obj", "-relocation-model=pic", "-mtriple=" ++ target]
   let args := ["context", "spawn", "wait", "exchange", "reduce", "print", "release", "memory",
     "fieldAdd", "broadcast", "control"]
-  save src output bytes [("target", .str target), ("format", .str format), ("entry", .str "llvos_entry"),
+  save src output bytes [("target", .str target), ("format", .str format), ("entry", .str ABI.entry),
     ("arguments", toJson args), ("size", toJson size), ("rank", toJson rank),
     ("requires", .str "matching 64-bit LLVOS host callbacks and MPI 5.0")]
 

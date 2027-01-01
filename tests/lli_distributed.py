@@ -113,7 +113,7 @@ def main(tools, stock, mpi):
         twice = root / "twice.llo"
         plain, fast = root / "twice.bc", root / "twice-o2.bc"
         for ir in ("linux.ll", "macos-o0.ll"):
-            twice.write_text((fixture / ir).read_text() + (fixture / "boot.llo").read_text())
+            twice.write_text("llo 1\n" + (fixture / ir).read_text() + (fixture / "boot.llo").read_text().removeprefix("llo 1\n"))
             run([assembler, twice, "-o", plain], env=env)
             run([opt, "-O2", plain, "-o", fast], env=env)
             for program, o2 in [(twice, False), (plain, False), (fast, True)]:
@@ -163,8 +163,8 @@ def main(tools, stock, mpi):
         # The pinned O2 pipeline closes the triangular sum using i65.
         # Importing that artifact as a source worker would reject it.
         check("i65" not in before and "i65" in after, after[:1600])
-        check(before.split("define void @llvos_entry")[1] ==
-              after.split("define void @llvos_entry")[1], "orchestration changed")
+        check(before.split("define i64 @llvos_entry_v1_1")[1] ==
+              after.split("define i64 @llvos_entry_v1_1")[1], "orchestration changed")
 
         text = root / "optimized.ll"
         run([stock / "llvm-dis", optimized, "-o", text])
@@ -183,8 +183,8 @@ def main(tools, stock, mpi):
 
         # Explicit and implicit single-block entry labels lower identically.
         fixture = ROOT / "tests/fixtures/abi8-control"
-        replica = fixture / "replica.llo"
-        run([cli, "--check-traces", replica, 1, fixture, "--lifetime"], env=env)
+        replica = fixture.parent / "replica.llo"
+        run([cli, "--check-traces", replica, 1, fixture, "--lifetime"], env=env, success=False)
         for label in ("entry:\n", ""):
             one = root / "one.llo"
             one.write_text(replica.read_text().replace("entry:\n", label))
@@ -209,7 +209,7 @@ def main(tools, stock, mpi):
         # cannot open the file or find LLVM. Its launcher is relocated.
         many = root / "many.llo"
         tasks = [f"%g{i} = spawn @identity(i64 {i}) on 0\nwait %g{i}" for i in range(300)]
-        many.write_text("define llo @boot() {\n" + "\n".join(tasks) + "\nret void\n}\n")
+        many.write_text("llo 1\ndefine llo @boot() {\n" + "\n".join(tasks) + "\nret void\n}\n")
         large = root / "large.bc"
         run([assembler, many, "-o", large], env=env)
         check(large.stat().st_size > 16384, large.stat())
@@ -261,13 +261,13 @@ def main(tools, stock, mpi):
         host.write_text("define i32 @main() { ret i32 0 }\n")
         refuse(["-n", 3, lli, "--llvos-broadcast", host], "expected distributed")
         malformed = root / "malformed.ll"
-        malformed.write_text(text.read_text().replace("|P|2|", "|P|9|") + host.read_text())
+        malformed.write_text(text.read_text().replace("|IMAGE|1|1|2|", "|IMAGE|1|1|9|") + host.read_text())
         broken = root / "broken.bc"
         run([stock / "llvm-as", malformed, "-o", broken])
         # Bound JSON nesting before the native main thread enters Lean.
         deep = root / "deep.ll"
         for start in ("[", "{"):
-            payload = "LLVOS|1|P|0|60000|" + start * 60000
+            payload = "LLVOS|IMAGE|1|1|0|60000|" + start * 60000
             deep.write_text(f'@__llvos_program = private constant [{len(payload)} x i8] c"{payload}", '
                             'section "__DATA,__llvos"\n'
                             '@llvm.used = appending global [1 x ptr] [ptr @__llvos_program], '

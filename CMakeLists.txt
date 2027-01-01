@@ -70,6 +70,14 @@ add_custom_target(llvos ALL
   BYPRODUCTS ${lean_archives}
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" VERBATIM)
 
+set(abi_header "${CMAKE_BINARY_DIR}/generated/LLVOSABI.h")
+add_custom_command(OUTPUT "${abi_header}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/generated"
+  COMMAND "${LAKE}" env lean --run scripts/EmitABI.lean "${abi_header}"
+  DEPENDS llvos LLVOS/ABI.lean scripts/EmitABI.lean
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" VERBATIM)
+add_custom_target(llvos_abi DEPENDS "${abi_header}")
+
 add_library(llvos_runtime STATIC
   native/EmbeddedMain.cpp native/DefaultPolicy.c native/Launch.cpp native/Jit.cpp native/ObjectCache.cpp
   native/Runtime.cpp native/Control.cpp native/Memory.cpp native/Slice.cpp native/Mpi.cpp native/RankTrace.cpp)
@@ -225,6 +233,11 @@ if(NOT LLVOS_STATIC_LLVM)
 elseif(APPLE)
   target_link_options(LLVOSPass PRIVATE "LINKER:-undefined,dynamic_lookup")
 endif()
+foreach(target llvos_runtime llvos_input llvos_command llvos-driver llvos_tool llvos_run LLVOSPass)
+  add_dependencies(${target} llvos_abi)
+  target_include_directories(${target} PRIVATE "${CMAKE_BINARY_DIR}/generated")
+endforeach()
+install(FILES "${abi_header}" DESTINATION include/llvos COMPONENT SDK)
 install(TARGETS LLVOSPass LIBRARY DESTINATION "${llvos_home}" COMPONENT SDK)
 
 install(FILES LICENSE NOTICE DESTINATION share/licenses/llvos COMPONENT Runtime)
@@ -311,7 +324,7 @@ if(BUILD_TESTING)
   add_test(NAME launch COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/launch.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
   set_tests_properties(launch PROPERTIES TIMEOUT 180)
-  foreach(suite IN ITEMS shards stdout field_add life shard_ops stencil slices)
+  foreach(suite IN ITEMS shards stdout field_add life shard_ops stencil slices language abi)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
     set_tests_properties(${suite} PROPERTIES TIMEOUT 240)
@@ -348,7 +361,8 @@ if(BUILD_TESTING)
   add_executable(llvos_progress tests/progress.cpp)
   target_compile_features(llvos_progress PRIVATE cxx_std_17)
   target_compile_options(llvos_progress PRIVATE -Wall -Wextra)
-  target_include_directories(llvos_progress PRIVATE native)
+  target_include_directories(llvos_progress PRIVATE native "${CMAKE_BINARY_DIR}/generated")
+  add_dependencies(llvos_progress llvos_abi)
   target_link_libraries(llvos_progress PRIVATE llvos_runtime MPI::MPI_C)
   add_test(NAME protocol_progress COMMAND "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} 2
     ${MPIEXEC_PREFLAGS} "$<TARGET_FILE:llvos_progress>" ${MPIEXEC_POSTFLAGS})

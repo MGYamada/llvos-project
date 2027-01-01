@@ -1,6 +1,14 @@
+llo 1
 ; Two read loans survive MPI progress while a shared allocation is in use.
 ; The first additive handle stays borrowed until the second one commits.
 system @nodes = ring 5
+
+define kernel @identity.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @identity(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
 
 define llo @boot() {
   %init = spawn @identity(i64 %pid) on all
@@ -9,10 +17,10 @@ define llo @boot() {
   %second = iexchange i64 %x to prev
 
   %shared = alloc.shared i64 10 across all
-  %work = launch @identity(i64 %index) write %shared
+  %work = launch @identity.each(%shared)
   wait %work
   %src = borrow.window read %shared on 1
-  %base = window.sum i64 %src
+  %base = reduce.add i64 %src
   close %src
   release %shared
 
@@ -29,7 +37,7 @@ define llo @boot() {
   release %x
 
   %reader = borrow.window read %data on 0 via rma
-  %total = window.sum i64 %reader
+  %total = reduce.add i64 %reader
   close %reader
   release %data
   print i64 %base

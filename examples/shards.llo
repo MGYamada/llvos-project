@@ -1,3 +1,4 @@
+llo 1
 ; Shift the previous cell's value into each local shard on a periodic ring.
 system @cells = ring 4
 

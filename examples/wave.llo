@@ -1,31 +1,57 @@
+llo 1
 ; One wave step with Courant number 1/2, so r = 1/4.
 system @sites = ring 7
 
-define f64 @seed(f64 %i) {
-  %v = fadd f64 %i, 1.0
-  ret f64 %v
+define double @seed(double %i) {
+  %v = fadd double %i, 1.0
+  ret double %v
 }
-define f64 @step(f64 %sum, f64 %here, f64 %previous) {
-  %s = fmul f64 %sum, 0.25
-  %c = fmul f64 %here, 1.5
-  %v = fadd f64 %s, %c
-  %next = fsub f64 %v, %previous
-  ret f64 %next
+define double @step(double %sum, double %here, double %previous) {
+  %s = fmul double %sum, 0.25
+  %c = fmul double %here, 1.5
+  %v = fadd double %s, %c
+  %next = fsub double %v, %previous
+  ret double %next
 }
+define kernel @seed.each(write double %dst) {
+  %absolute = add i64 %dst.base, %index
+  %i = uitofp i64 %absolute to double
+  %result = call double @seed(double %i)
+  store double %result to %dst
+  ret void
+}
+
+define kernel @seed.eachX(write double %dst, double %value) {
+  %result = call double @seed(double %value)
+  store double %result to %dst
+  ret void
+}
+
+define kernel @step.each(read double %src, read double %src1, write double %dst) {
+  %left = load.offset double %src, -1
+  %right = load.offset double %src, 1
+  %sum = fadd double %left, %right
+  %v1 = load double %src, %index
+  %v2 = load double %src1, %index
+  %result = call double @step(double %sum, double %v1, double %v2)
+  store double %result to %dst
+  ret void
+}
+
 define llo @boot() {
-  %x = alloc f64 23 across all
-  %w = alloc f64 23 across all
-  %y = alloc f64 23 across all
-  %a = launch @seed(f64 %index) write %x
-  %b = launch @seed(f64 0.5) write %w
+  %x = alloc double 23 across all
+  %w = alloc double 23 across all
+  %y = alloc double 23 across all
+  %a = launch @seed.each(%x)
+  %b = launch @seed.eachX(%w, 0.5)
   wait %a
   wait %b
-  %j = launch @step(f64 neighbors %x, f64 %x, f64 %w) write %y
+  %j = launch @step.each(%x, %w, %y)
   wait %j
   %r = borrow.window read %y on 0
-  %sum = window.sum f64 %r
+  %sum = reduce.fadd double %r
   close %r
-  print f64 %sum
+  print double %sum
   release %x
   release %w
   release %y

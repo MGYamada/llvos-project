@@ -5,7 +5,8 @@
 
 2026-12-28 時点の [main 57cc43c](https://github.com/MGYamada/llvos-project/commit/57cc43cef1856b9a82f54ab699753d14e896fa06) を基準とする。
 [公開済みの v0.1.3](v0.1.3-release-notes.md) に続き、[PR #69](https://github.com/MGYamada/llvos-project/pull/69) で当初の P0 の再現例を修正した。
-以下の「現行」は基準コミットでの挙動を指す。現在使える構文は [ツールチェーンガイド](toolchain.md) に従う。
+以下の「現行」と ABI 9〜11 の記述は過去の実装を指す。現在の構文と互換性は
+[LLO 1 の仕様](llo-1.ja.md)と[ツールチェーンガイド](toolchain.md)に従う。
 
 **ABI 9 での進捗**　[固定長の実行例](../examples/window-blocks.llo) では、LLVM の平方根と動的な読み取り窓を組み合わせて下記の計算を実行できる。
 [浮動小数点ワーカー](control.md#llvm-workers)、[複数入力と上書き](../examples/leapfrog.llo)、[領域の残差による停止](../examples/region-converge.llo) も利用できる。
@@ -19,7 +20,9 @@
 保存形式は引数なしが ABI 9、単一の `i64` が ABI 10、それ以外の型付き引数列が ABI 11。
 ABI 8 の入力も読み込んで再検査する。保存済みプログラムの版と起動アダプタの版は独立している。
 
-**反復解法とスライスカーネル**　全ランクの起動アダプタを ABI 12 に揃えて分散実行ファイルを再リンクする。
+**LLO 1 への移行**　[要素ワーカーの引数、最大値、2次元の添字](llo-language-design.ja.md)に対応した。
+全ランクを Runtime 1 に揃え、Image 1 でビットコードを再生成して分散実行ファイルを再リンクする。
+旧形式のトレースは Trace 1 で記録し直す。
 
 | 機能 | 実装した契約 | 確認用のプログラム |
 | --- | --- | --- |
@@ -525,8 +528,8 @@ CUDA 13.4.92 の `ptxas`、`tileirdisasm`、`tileiras` を使用し、`sm_80` �
 
 ### v0.2.0 のリリース必須条件
 
-[LLO 2 と ABI の移行方針](llo-2.ja.md)に従い、分散ソース、保存形式、実行時 ABI、トレースを第2世代に切り替える。
-移植後の CPU 参照実行と NVPTX 実行で、分割後の絶対添字と借用の完了条件を照合する。
+[LLO 1 の仕様](llo-1.ja.md)に従い、同じプログラムの CPU 参照実行と NVPTX 実行で、
+分割後の絶対添字と借用の完了条件を照合する。
 
 [Issue #42](https://github.com/MGYamada/llvos-project/issues/42) で未完了の条件を管理する。
 A100 1台で整数計算、空でない端数ブロック、分割と完了を確認する。A100 2台で境界が移動する Window、
@@ -543,7 +546,7 @@ CPU への切り替え、シミュレーション、オフラインの生成、�
   明示した `llvos` 実行ファイルの診断 JSON を返す。C はハンドルを解放し、C++ は所有オブジェクトの寿命内で参照する。
 - **エディタ**　`llvos-lsp` は標準入出力で未保存の文書も検査する。CLI と同じ診断コード、位置、修正候補を返し、列を UTF-16 単位に変換する。
 - **LLVM 23.1.7 用プラグイン**　`llvos-jit-o2` は分散イメージを再検査して JIT 方針を更新する。
-  `llvos-kernels` は ABI 12 のランク別 IR でスライスを含む計算関数だけを変換し、`llvos_entry` の MPI 制御を保つ。
+  `llvos-kernels` は Runtime 1 のランク別 IR でスライスを含む計算関数だけを変換し、`llvos_entry_v1_1` の MPI 制御を保つ。
 
 [インストール試験](../tests/sdk_clients.py)は SDK だけを使って C/C++ のクライアントをビルドする。
 CLI・API・エディタの診断を比較し、プラグインの適用段階と版の不一致、変換後の LLVM 検証と実行記録の再生を検査する。

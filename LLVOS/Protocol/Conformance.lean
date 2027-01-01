@@ -61,7 +61,8 @@ def direction? : Nat → Option Direction
 /-- Only the original integer exchange omits the type suffix. -/
 def exchangeType? : List Nat → Option ScalarType
   | [] => some .i64
-  | [code] => floatType? code
+  | [0] => none
+  | [code] => pairType? code
   | _ => none
 
 /-- Compare types against the checked sites even if both endpoints
@@ -79,14 +80,15 @@ def wireFits (q : Projection) (e : Record) : Bool := Id.run do
     typed src tail && fits v
   | "copy", [src, _, _, _, v] => q.types[src]? == some ty && fits v
   | "published", [_, v] | "root", [_, v] => fits v
-  | "fp-term", [src, _, v] => ty.isFloat && q.types[src]? == some ty && fits v
+  | "fp-term", [src, _, v] => q.types[src]? == some ty && fits v
   | "fp-isend", [_, _, _, _, 4, 1, code, _, v]
   | "fp-received", [_, _, _, _, 4, 1, code, _, v] =>
-    floatType? code == some ty && fits v
-  | "fp-irecv", [_, _, _, _, 4, 1, code, _] => floatType? code == some ty
+    pairType? code == some ty && fits v
+  | "fp-irecv", [_, _, _, _, 4, 1, code, _] => pairType? code == some ty
+  | "max-pair", [_, _, _, x, y, z] => fits x && fits y && fits z
   | "fp-add", [_, _, _, x, y, z] => ty.isFloat && fits x && fits y && fits z
   | "exchange", _ | "irecv", _ | "isend", _ | "received", _ | "copy", _
-  | "published", _ | "root", _ | "fp-term", _ | "fp-add", _
+  | "published", _ | "root", _ | "fp-term", _ | "fp-add", _ | "max-pair", _
   | "fp-irecv", _ | "fp-isend", _ | "fp-received", _ => false
   | _, _ => true
 
@@ -207,7 +209,7 @@ theorem Aligned.wireFits (h : Aligned plan actual) (r : Fin n) {e : Record}
 theorem Aligned.fpReceiveFits (h : Aligned plan actual) (r : Fin n)
     {step dest stride left right peer code slot bits : Nat}
     (seen : ⟨"fp-received", step, dest, #[stride, left, right, peer, 4, 1, code, slot, bits]⟩ ∈ actual r) :
-    ∃ ty, (plan.project r).types[dest]? = some ty ∧ floatType? code = some ty ∧
+    ∃ ty, (plan.project r).types[dest]? = some ty ∧ pairType? code = some ty ∧
       bits < 2 ^ (8 * ty.bytes) := by
   have ok := h.wireFits r seen
   cases ty : (plan.project r).types[dest]? with

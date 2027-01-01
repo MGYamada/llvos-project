@@ -133,10 +133,10 @@ private def transfer (syn : Syntax) (idx : SSA.Index) (pred dest : Nat)
   return (result, ⟨dest, moves, drops⟩)
 
 private def launchKernel (s : Verify.State) (kernels : List (String × SliceKernel))
-    (job fn : String) (args : SliceKernel.Arguments) (dynamic : Bool) :
+    (shape : Shape) (job fn : String) (args : SliceKernel.Arguments) :
     Except Diagnostic Verify.State := do
   let some k := kernels.lookup fn | throw <| diagnostic .unknownWorker s!"unknown slice kernel {fn}" [fn]
-  unless k.params.size == args.params.size && k.uniform == args.scalar.map Prod.fst do
+  unless k.params.size == args.params.size && k.uniform == args.scalars.map Prod.fst do
     throw <| diagnostic .typeMismatch s!"incorrect argument list for kernel {fn}" [fn]
   let mut c := s.context
   c.fresh job
@@ -144,32 +144,38 @@ private def launchKernel (s : Verify.State) (kernels : List (String × SliceKern
   let mut code := s.code
   let mut count := none
   for p in k.params, actual in args.params, src in args.names, i in [:k.params.size] do
-    unless actual == p do
+    unless actual == {p with shape? := none} do
       throw <| diagnostic .typeMismatch
         s!"{fn} argument {i+1} requires {p.mode} {p.ty}, got {actual.mode} {actual.ty}" [src]
     let v ← c.view src
     Parser.requireType p.ty v.ty src [src]
+    if let some (rows, cols) := p.shape? then
+      let suffix := shape.regions.contains v.region && v.stop == Parameter.maximum
+      unless suffix || p.fits v.count do
+        throw <| diagnostic .invalidRange
+          s!"{fn} argument {i+1} has length {v.count}, expected shape [{rows}, {cols}]" [src]
     if p.mode != .read then
       if let some len := count then
         if len != v.count then throw <| diagnostic .invalidRange "kernel outputs must have equal lengths" [src]
       count := some v.count
     let right : Right := match p.mode with
       | .read => .read
-      | .write => .write
+      | .write | .inout => .write
       | .add => .accumulate (c.epoch v.region true)
+    for j in [:i] do
+      if let some (.window _ prev) := c.env.lookup (Verify.kernelKey j job) then
+        unless (Loan.mk v right).compatible ⟨prev.view, prev.right⟩ do
+          throw <| diagnostic .loanConflict
+            s!"{fn} arguments {j+1} and {i+1} conflict on [{max v.first prev.view.first},{min v.stop prev.view.stop})"
+            [args.names[j]!, src] (some "Pass disjoint slices for conflicting arguments of the same launch")
     c.available ⟨v, right⟩
     let w : Window := ⟨v, .all, right, .kernel⟩
     c ← c.event .start
     code := code.push (.memory (.lend c.next w))
     c := (c.withType v.ty).set (Verify.kernelKey i job) (.window c.next w)
     c := { c with next := c.next + 1 }
-  let mut scalar := none
-  if let some (ty, x) := args.scalar then
-    if dynamic then scalar := some 0
-    else
-      if x.startsWith "%" then throw <| diagnostic .invalidReference s!"expected a uniform {ty} register, got {x}" [x]
-      scalar := some (← Parser.typedLiteral ty x)
-  return {s with context := c, code := code.push (.memory (.dispatch first k scalar))}
+  let values := Array.replicate k.uniform.size 0
+  return {s with context := c, code := code.push (.memory (.dispatch first k values))}
 
 /-- A wait returns every named argument in declaration order. An earlier
     additive return retains its loan until the last contributor waits. -/
@@ -185,7 +191,7 @@ private def waitKernel (s : Verify.State) (job : String) : Except Diagnostic Ver
     code := code.push (.memory (.reclaim id commit))
   return {s with context := c, code}
 
-private def visit (source : Parser.Source) (kernels : List (String × SliceKernel))
+private def visit (regs : SSA.Text.Names) (source : Parser.Source) (kernels : List (String × SliceKernel))
     (steps : Array (Nat × Step)) (ctx : Context)
     (parameters : Array Parameter) (initialShape : Shape) :
     Except Diagnostic (Verify.State × Array Action × Shape) := do
@@ -203,6 +209,7 @@ private def visit (source : Parser.Source) (kernels : List (String × SliceKerne
       actions := actions.push (.read id pid)
     | .resource l arg =>
       let mut l := l
+      let mut uniforms := #[]
       if let [dst, "=", "alloc", ty, len, "across", "all"] := l.words then
         if len.startsWith "%" then
           let some idx := parameters.findIdx? (fun p => "%" ++ p.name == len) |
@@ -234,7 +241,10 @@ private def visit (source : Parser.Source) (kernels : List (String × SliceKerne
       if let job :: "=" :: "launch" :: fn :: "(" :: rest := l.words then
         if let ")" :: rev := rest.reverse then
           let args ← l.check (SliceKernel.arguments rev.reverse)
-          state ← l.check (launchKernel state kernels job fn args arg.isSome)
+          state ← l.check (launchKernel state kernels shape job fn args)
+          for (ty, x) in args.scalars do
+            if x.startsWith "%" then uniforms := uniforms.push (SSA.Value.reg (← l.check (SSA.Text.lookup regs x)))
+            else uniforms := uniforms.push (.lit (← l.check (Parser.typedLiteral ty x)))
         else state ← Verify.step source state l
       else if let ["wait", job] := l.words then
         if state.context.env.lookup (Verify.kernelKey 0 job) matches some (.window ..) then
@@ -258,6 +268,9 @@ private def visit (source : Parser.Source) (kernels : List (String × SliceKerne
       for h : k in [emitted:state.code.size] do
         if let .print id := state.code[k] then actions := actions.push (.observe id)
         else if state.code[k] matches .memory (.lend ..) then actions := actions.push (.resource state.code[k])
+        else if let .memory (.dispatch id kernel _) := state.code[k] then
+          if uniforms.isEmpty then actions := actions.push (.resource state.code[k])
+          else actions := actions.push (.invoke id kernel uniforms)
         else if let some x := arg then actions := actions.push (.apply state.code[k] x)
         else actions := actions.push (.resource state.code[k])
       emitted := state.code.size
@@ -399,7 +412,7 @@ private def compileShape (s : Mixed.Source) : Except Diagnostics (Checked × Sha
   let mut shape := Shape.start s.parameters
   for i in idx.order do
     let some ctx := entries[i]! | throw (diagnostic .resourceState "missing block state").single
-    let (s', actions, updated) ← (visit s.source s.kernels syn.steps[i]! {ctx with next} s.parameters shape).mapError fun d => Id.run do
+    let (s', actions, updated) ← (visit syn.registers s.source s.kernels syn.steps[i]! {ctx with next} s.parameters shape).mapError fun d => Id.run do
       if let some l := syn.locations[i]!.body.find? (fun l => d.line == some l.number) then
         if let ["print", "i64", name] := l.words then
           if syn.registers.contains name && ctx.env.lookup name == none then
@@ -421,7 +434,7 @@ private def compileShape (s : Mixed.Source) : Except Diagnostics (Checked × Sha
       if prev.isNone then entries := entries.set! dest (some ctx)
     blocks := blocks.set! i ⟨actions, edges⟩
   let code : Code := ⟨s.source.system, s.source.workers.map Prod.snd, syn.choices, syn.graph, blocks, none⟩
-  let p ← code.check.mapError (locate syn idx code)
+  let p ← (code.check s.parameters.isEmpty).mapError (locate syn idx code)
   Protocol.validate p.code s.parameters.size |>.mapError (locate syn idx code)
   -- Explicit extracts retain their order even when a resource step
   -- emits several actions. Implicit reads of reduction results have no PID.
@@ -441,7 +454,6 @@ def compile (s : Mixed.Source) : Except Diagnostics Checked := do
   return (← compileShape s).1
 
 def compileTemplate (s : Mixed.Source) : Except Diagnostics (Template × SourceMap) := do
-  if s.parameters.isEmpty then throw (diagnostic .invalidArgument "missing @boot parameter").single
   let (p, shape) ← compileShape s
   return (Template.capture s.parameters shape p.code, p.source)
 

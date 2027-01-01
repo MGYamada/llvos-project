@@ -14,6 +14,7 @@ CLI = ROOT / ".lake/build/bin/llvos"
 
 
 def program(kind, lines):
+    yield "llo 1"
     yield "system @s = ring 4"
     yield "define llo @boot() {"
     if kind == "exchange":
@@ -26,7 +27,7 @@ def program(kind, lines):
         yield "%data = alloc i64 8 across all"
         for i in range(lines // 5):
             yield f"%w{i} = borrow.window read %data on 0"
-            yield f"%v{i} = window.sum i64 %w{i}"
+            yield f"%v{i} = reduce.add i64 %w{i}"
             yield f"close %w{i}"
             yield f"%t{i} = spawn @identity(i64 %v{i}) on 0"
             yield f"wait %t{i}"
@@ -39,7 +40,7 @@ def outstanding(root, samples):
     for kind in ("read", "add", "unjoined"):
         path = root / f"{kind}.llo"
         for n in (2000, 4000):
-            lines = ["system @s = ring 4", "define llo @boot() {"]
+            lines = ["llo 1", "system @s = ring 4", "define llo @boot() {"]
             if kind == "unjoined":
                 for i in range(n):
                     lines.extend([f"%g{i} = spawn @fill(i64 1) on all", f"%v{i} = wait %g{i}",
@@ -62,19 +63,20 @@ def outstanding(root, samples):
                     for i in range(n):
                         ticket, field = items[2*(n-i-1):2*(n-i)]
                         check((ticket["names"], ticket["line"], field["names"], field["line"]) ==
-                              ([f"%t{i}"], 5+3*i, [f"%v{i}", f"%t{i}"], 4+3*i), (ticket, field))
+                              ([f"%t{i}"], 6+3*i, [f"%v{i}", f"%t{i}"], 5+3*i), (ticket, field))
             print(f"{kind} {n} outstanding, median {median(times):.3f} s", flush=True)
 
 
 def control_loop(root, samples):
-    source = """define llo @boot() {
+    source = """llo 1
+define llo @boot() {
 entry:
   br label %loop
 loop:
   %i = phi i64 [ 0, %entry ], [ %j, %loop ]
   %t = spawn @identity(i64 %pid) on all
   %v = wait %t
-  %s = reduce.add i64 %v on all
+  %field, %s = reduce.add i64 %v on all
   %j = add i64 %i, 1
   %c = icmp ult i64 %j, ITERATIONS
   br i1 %c, label %loop, label %done
@@ -102,7 +104,7 @@ def labeled_block(root, samples):
         body = "".join(f"%t{i} = spawn @identity(i64 {i}) on all\n%v{i} = wait %t{i}\nrelease %v{i}\n"
                        for i in range(n))
         for label in ("", "entry:\n"):
-            path.write_text("define llo @boot() {\n" + label + body + "ret void\n}\n")
+            path.write_text("llo 1\ndefine llo @boot() {\n" + label + body + "ret void\n}\n")
             times = []
             for _ in range(samples):
                 start = perf_counter()

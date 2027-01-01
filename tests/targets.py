@@ -66,7 +66,7 @@ def main(tools, llvm, mpi):
             header = output.read_bytes()[:32]
             meta = json.loads(Path(str(output) + ".json").read_text())
             check(meta["target"].startswith(target) and meta["rank"] == 1 and meta["size"] == 3 and
-                  meta["entry"] == "llvos_entry" and meta["bytes"] == output.stat().st_size, meta)
+                  meta["entry"] == "llvos_entry_v1_1" and meta["bytes"] == output.stat().st_size, meta)
             if target.startswith("arm64-"):
                 check(header[:8] == b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" and meta["format"] == "Mach-O", header)
             else:
@@ -75,7 +75,7 @@ def main(tools, llvm, mpi):
             if target == local:
                 exe = root / "run-object"
                 cc = "/usr/bin/cc" if system == "Darwin" else shutil.which("cc")
-                _, err = call(cc, ROOT / "tests/rank_object.c", output, "-o", exe)
+                _, err = call(cc, "-I", tools.parent / "generated", ROOT / "tests/rank_object.c", output, "-o", exe)
                 check("warning:" not in err, err)
                 call(exe)
 
@@ -117,7 +117,7 @@ def main(tools, llvm, mpi):
             out, err = call(mpi, "-n", 1, lli, "--llvos-broadcast", "--llvos-arg=N=513", job, ":",
                             "-n", 1, lli, "--llvos-broadcast", f"--llvos-backend={backend}", "--llvos-arg=N=513", job,
                             success=False, expected_exit=2, limit=20)
-            check(not out and "v0.1.x is CPU-only" in err and "inconsistent" in err, err)
+            check(not out and "is CPU-only" in err and "inconsistent" in err, err)
 
         def emit(path, *flags):
             ir = call(cli, "--emit-device-llvm", path, *flags)[0]
@@ -164,26 +164,36 @@ def main(tools, llvm, mpi):
         _, err = call(cli, "--emit-tile", graph, "-o", untouched, success=False)
         check("straight-line" in err and untouched.read_bytes() == b"ok", err)
         arith = root / "arith.llo"
-        arith.write_text("""define i64 @bits(i64 %i) {
+        arith.write_text("""llo 1
+define i64 @bits(i64 %i) {
   %a = sub i64 %i, 5
   %b = mul i64 %a, 37
   %c = lshr i64 %b, 9
   %d = xor i64 %c, 123
   %e = and i64 %d, 127
   %f = or i64 %e, 64
-  %g = eq i64 %i, 0
-  %h = ult i64 %b, 256
+  %g.bit = icmp eq i64 %i, 0
+  %g = zext i1 %g.bit to i64
+  %h.bit = icmp ult i64 %b, 256
+  %h = zext i1 %h.bit to i64
   %j = add i64 %f, %g
   %k = add i64 %j, %h
   ret i64 %k
 }
 
+define kernel @bits.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @bits(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
   %x = alloc i64 513 across all
-  %w = launch @bits(i64 %index) write %x
+  %w = launch @bits.each(%x)
   wait %w
   %b = borrow.window read %x on 0 via messages
-  %sum = window.sum i64 %b
+  %sum = reduce.add i64 %b
   close %b
   print i64 %sum
   release %x

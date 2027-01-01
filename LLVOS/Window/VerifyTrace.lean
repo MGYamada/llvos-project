@@ -61,9 +61,8 @@ structure Run (p : CheckedProgram) (n : Nat) where
   evidence : CheckedTrace p domains events id.version
 
 /-- Replay a successful MPI run from an explicitly selected directory. -/
-def readRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath)
-    (allowLegacy := true) : IO (Run p n) := do
-  let family ← RankTrace.readFamily p n .window directory allowLegacy
+def readRun (p : CheckedProgram) (n : Nat) (directory : System.FilePath) : IO (Run p n) := do
+  let family ← RankTrace.readFamily p n .window directory
   let cert ← IO.ofExcept (certify p family.domains family.events family.id.version)
   return ⟨family.id, family.domains, family.events, cert⟩
 

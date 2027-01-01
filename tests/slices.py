@@ -23,7 +23,7 @@ def fp(x, fmt="d"):
     return "f0x" + struct.pack(">" + fmt, x).hex()
 
 
-def show(array, count, ty="f64"):
+def show(array, count, ty="double"):
     return "".join(f"""  %r{array}{j} = borrow.window read %{array} from {j} count 1 on 0
   %v{array}{j} = window.load {ty} %r{array}{j}
   close %r{array}{j}
@@ -80,7 +80,7 @@ def matrix(c, tools):
     report = json.loads(result)
     call = report["calls"][-1]
     check(report["locations"] == "metadata" and call["kernel"]["name"] == "@gemm" and
-          call["pids"] == [2] and call["kernel"]["uniform"] == "i64" and
+          call["pids"] == [2] and call["kernel"]["uniform"] == ["i64"] and
           [p["mode"] for p in call["kernel"]["params"]] == ["read", "read", "write"], report)
     check(any(f["name"] in call["functions"] and f["pipelineApplied"]
               for f in report["observation"]["functions"]), report)
@@ -97,7 +97,7 @@ def tensor(c):
     grad = [x + i + 5 for i, x in enumerate(y)]
     expected = [fp(x) for x in [sum(y), sum(grad), *y, *grad]]
     for mode in ("alloc", "alloc.shared"):
-        source = text.replace("alloc f64", mode + " f64")
+        source = text.replace("alloc double", mode + " double")
         image = c.build("tensor-" + mode, source)
         for n, options in [(1, {}), (4, PLACEMENT)]:
             out, _, _ = c.launch(image, n, **options)
@@ -105,24 +105,25 @@ def tensor(c):
     print("Strided contraction, split views and redistribution of write/add outputs passed", flush=True)
 
 
-ACCUMULATE = """system @s = ring 5
-define kernel @contribute(add f32 %a, f32 %delta) {
-  accumulate f32 %delta to %a
+ACCUMULATE = """llo 1
+system @s = ring 5
+define kernel @contribute(add float %a, float %delta) {
+  accumulate float %delta to %a
   ret void
 }
 define llo @boot() {
-  %a = alloc f32 3 across all
-  %unit = fptrunc f64 1.0 to f32
-  %x = launch @contribute(add f32 %a, f32 33554432.0)
-  %y = launch @contribute(add f32 %a, f32 -33554432.0)
-  %z = launch @contribute(add f32 %a, f32 %unit)
+  %a = alloc float 3 across all
+  %unit = fptrunc double 1.0 to float
+  %x = launch @contribute(%a, 33554432.0)
+  %y = launch @contribute(%a, -33554432.0)
+  %z = launch @contribute(%a, %unit)
   wait %z
   wait %y
   wait %x
   %read = borrow.window read %a on 0
-  %r = window.sum f32 %read on all
+  %r.field, %r = reduce.fadd float %read on all
   close %read
-  print f32 %r
+  print float %r.field
   release %a
   ret void
 }
@@ -132,40 +133,41 @@ define llo @boot() {
 def special_values(c, tools):
     # The copied signaling NaN keeps every bit. A narrowing conversion
     # canonicalizes it. Both paths preserve the sign of a negative zero.
-    text = """system @s = ring 5
-define kernel @seed(write f64 %a, f64 %payload) {
+    text = """llo 1
+system @s = ring 5
+define kernel @seed(write double %a, double %payload) {
   %first = icmp eq i64 %index, 0
-  %x = select i1 %first, f64 %payload, f64 -0.0
-  store f64 %x to %a
+  %x = select i1 %first, double %payload, double -0.0
+  store double %x to %a
   ret void
 }
-define kernel @classify(read f64 %a, write f64 %copy, write f32 %small, write i64 %flag) {
+define kernel @classify(read double %a, write double %copy, write float %small, write i64 %flag) {
 entry:
-  %x = load f64 %a, %index
-  %y = fptrunc f64 %x to f32
-  %nan = fcmp uno f64 %x, %x
+  %x = load double %a, %index
+  %y = fptrunc double %x to float
+  %nan = fcmp uno double %x, %x
   br i1 %nan, label %unordered, label %ordered
 unordered:
   store i64 1 to %flag
-  store f32 %y to %small
-  store f64 %x to %copy
+  store float %y to %small
+  store double %x to %copy
   ret void
 ordered:
-  store f64 %x to %copy
-  store f32 %y to %small
+  store double %x to %copy
+  store float %y to %small
   store i64 0 to %flag
   ret void
 }
 define llo @boot() {
-  %a = alloc f64 2 across all
-  %b = alloc f64 2 across all
-  %c = alloc f32 2 across all
+  %a = alloc double 2 across all
+  %b = alloc double 2 across all
+  %c = alloc float 2 across all
   %d = alloc i64 2 across all
-  %seed = launch @seed(write f64 %a, f64 f0xfff0000000001234)
+  %seed = launch @seed(%a, f0xfff0000000001234)
   wait %seed
-  %k = launch @classify(read f64 %a, write f64 %b, write f32 %c, write i64 %d)
+  %k = launch @classify(%a, %b, %c, %d)
   wait %k
-""" + show("b", 2) + show("c", 2, "f32") + show("d", 2, "i64") + """  release %a
+""" + show("b", 2) + show("c", 2, "float") + show("d", 2, "i64") + """  release %a
   release %b
   release %c
   release %d
@@ -198,7 +200,8 @@ def accumulation(c):
     print("Overlapping additive tickets, delayed visibility and dynamic float scalars passed", flush=True)
 
 
-REVERSE = """system @s = ring 5
+REVERSE = """llo 1
+system @s = ring 5
 define kernel @reverse(read i64 %src, write i64 %dst, i64 %n) {
   %tail = sub i64 %n, 1
   %j = sub i64 %tail, %index
@@ -206,12 +209,19 @@ define kernel @reverse(read i64 %src, write i64 %dst, i64 %n) {
   store i64 %v to %dst
   ret void
 }
+define kernel @identity.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @identity(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot(i64 %N) {
   %src = alloc i64 %N across all
   %dst = alloc i64 %N across all
-  %init = launch @identity(i64 %index) write %src
+  %init = launch @identity.each(%src)
   wait %init
-  %job = launch @reverse(read i64 %src, write i64 %dst, i64 %N)
+  %job = launch @reverse(%src, %dst, %N)
   wait %job
   %w = borrow.window read %dst from 0 count 1 on 0
   %r = window.load i64 %w
@@ -245,7 +255,8 @@ def chunked(c):
     # and receives the second output, while rank 2 has no shards. All
     # transfers cross the adapter's 65,536-word broadcast boundary.
     n = 65539
-    text = f"""system @pair = ring 2
+    text = f"""llo 1
+system @pair = ring 2
 define kernel @both(write i64 %left, read i64 %src, add i64 %right) {{
   %top = sub i64 %src.len, 1
   %j = sub i64 %top, %index
@@ -255,20 +266,27 @@ define kernel @both(write i64 %left, read i64 %src, add i64 %right) {{
   store i64 %x to %left
   ret void
 }}
+define kernel @identity.each(write i64 %dst) {{
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @identity(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}}
+
 define llo @boot() {{
   %a = alloc i64 {2*n} across all
   %b = alloc i64 {2*n} across all
-  %t = launch @identity(i64 %index) write %a
+  %t = launch @identity.each(%a)
   %l, %r = split %b at {n}
   wait %t
-  %s = launch @both(write i64 %l, read i64 %a, add i64 %r)
+  %s = launch @both(%l, %a, %r)
   wait %s
   %p = borrow.window read %l on 0
-  %x = window.sum i64 %p
+  %x = reduce.add i64 %p
   close %p
   print i64 %x
   %q = borrow.window read %r on 0
-  %y = window.sum i64 %q
+  %y = reduce.add i64 %q
   close %q
   print i64 %y
   %b2 = merge %l, %r
@@ -287,37 +305,44 @@ define llo @boot() {{
 def repeated(c):
     # Reuse the same static call sites under a back edge. Uniform values
     # must be refreshed, with new dynamic leases, on each iteration.
-    text = """system @s = ring 5
-define kernel @scaled(read f64 %src, add f64 %dst, f64 %scale) {
-  %x = load f64 %src, %index
-  %v = fmul f64 %x, %scale
-  accumulate f64 %v to %dst
+    text = """llo 1
+system @s = ring 5
+define kernel @scaled(read double %src, add double %dst, double %scale) {
+  %x = load double %src, %index
+  %v = fmul double %x, %scale
+  accumulate double %v to %dst
   ret void
 }
-define f64 @copy(f64 %x) {
-  ret f64 %x
+define double @copy(double %x) {
+  ret double %x
 }
+define kernel @copy.each(write double %dst, double %value) {
+  %result = call double @copy(double %value)
+  store double %result to %dst
+  ret void
+}
+
 define llo @boot() {
 entry:
-  %a = alloc f64 7 across all
-  %b = alloc f64 7 across all
-  %init = launch @copy(f64 4.0) write %a
+  %a = alloc double 7 across all
+  %b = alloc double 7 across all
+  %init = launch @copy.each(%a, 4.0)
   wait %init
   br label %again
 again:
-  %scale = phi f64 [ 1.0, %entry ], [ %next, %again ]
-  %next = fmul f64 %scale, 0.5
-  %first = launch @scaled(read f64 %a, add f64 %b, f64 %scale)
-  %second = launch @scaled(read f64 %a, add f64 %b, f64 %next)
+  %scale = phi double [ 1.0, %entry ], [ %next, %again ]
+  %next = fmul double %scale, 0.5
+  %first = launch @scaled(%a, %b, %scale)
+  %second = launch @scaled(%a, %b, %next)
   wait %second
   wait %first
-  %done = fcmp olt f64 %next, 0.25
+  %done = fcmp olt double %next, 0.25
   br i1 %done, label %end, label %again
 end:
   %w = borrow.window read %b on 0
-  %x = window.sum f64 %w
+  %x = reduce.fadd double %w
   close %w
-  print f64 %x
+  print double %x
   release %a
   release %b
   ret void
@@ -357,26 +382,26 @@ def richardson(c, tools):
 def rejected(c):
     m = example("matmul")
     for old, new, why in [
-            ("write f64 %C,", "write f64 %A,", "conflict"),
-            ("write f64 %C,", "add f64 %C,", "requires write"),
-            ("write f64 %C,", "write f32 %C,", "requires write"),
-            ("i64 3)", "i64 %rank)", "rank-dependent"),
-            ("load f64 %a,", "load f64 %c,", "requires read"),
-            ("store f64 %acc to %c", "store f64 %acc to %a", "requires write"),
-            ("store f64 %acc to %c", "accumulate f64 %acc to %c", "requires add"),
-            ("store f64 %acc to %c", "", "missing kernel output"),
-            ("store f64 %acc to %c", "store f64 %acc to %c\n  store f64 0.0 to %c", "duplicate"),
+            ("%C, 3)", "%A, 3)", "conflict"),
+            ("write double %c,", "add double %c,", "requires write"),
+            ("write double %c,", "write float %c,", "type mismatch"),
+            ("%C, 3)", "%C, %rank)", "rank-dependent"),
+            ("load double %a,", "load double %c,", "requires read"),
+            ("store double %acc to %c", "store double %acc to %a", "requires write"),
+            ("store double %acc to %c", "accumulate double %acc to %c", "requires add"),
+            ("store double %acc to %c", "", "missing kernel output"),
+            ("store double %acc to %c", "store double %acc to %c\n  store double 0.0 to %c", "duplicate"),
             ("  wait %t", "  release %A\n  wait %t", "wait %t"),
             ("  wait %t", "  %w2 = borrow.window read %C on 0\n  wait %t", "wait %t"),
-            ("load f64 %a, %ai", "load f64 %a, %sum", "type or dominance"),
-            ("fmul f64", "fmul fast f64", "fast"),
+            ("load double %a, %ai", "load double %a, %sum", "type or dominance"),
+            ("fmul double", "fmul fast double", "fast"),
             ("  wait %t", "  wait %t\n  wait %t", "no pending operation")]:
         check(old in m, old)
         bad(c, m.replace(old, new), why)
     t = example("tensor-contract")
     bad(c, t.replace("split %outputs at 4", "split %outputs at 3"), "equal lengths")
-    bad(c, t.replace("add f64 %gradient)", "add f64 %result)"), "conflict")
-    bad(c, t.replace("add f64 %gradient)", "add f64 %tensor)"), "equal lengths")
+    bad(c, t.replace("%gradient)", "%result)"), "conflict")
+    bad(c, t.replace("%gradient)", "%tensor)"), "equal lengths")
     print("Slice permissions, output coverage, aliasing and early access rejection passed", flush=True)
 
 

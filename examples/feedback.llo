@@ -1,6 +1,13 @@
+llo 1
 ; Feed a replicated measurement back into the next worker invocation.
 ; The synchronous sum also takes the early exit at 6.
 system @workers = ring 2
+
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
 
 define llo @boot() {
 entry:
@@ -10,9 +17,9 @@ loop:
   %x = phi i64 [ %size, %entry ], [ %next, %continue ]
   %job = spawn @identity(i64 %x) on all
   %values = wait %job
-  %total = reduce.add i64 %values on all
+  %total.field, %total = reduce.add i64 %values on all
   release %values
-  release %total
+  release %total.field
   switch i64 %total, label %test [
     i64 6, label %early
   ]
@@ -28,10 +35,10 @@ early:
   br label %done
 done:
   %final = phi i64 [ %total, %test ], [ %marked, %early ]
-  %fill = launch @fill(i64 %final) write %buffer
+  %fill = launch @fill.each(%buffer, %final)
   wait %fill
   %w = borrow.window read %buffer on 0
-  %sum = window.sum i64 %w
+  %sum = reduce.add i64 %w
   close %w
   print i64 %sum
   release %buffer

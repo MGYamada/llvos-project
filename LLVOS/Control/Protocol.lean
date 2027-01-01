@@ -157,6 +157,9 @@ def splits (c : Code) (results : Results) : Except String (List Region) := do
       if let .readRange _ _ arg .. := a then
         if bit marked arg then
           throw s!"rank-dependent window offset in block {i} requires a uniform i64 register"
+      if let .invoke _ _ args := a then
+        if args.any (bit marked ·) then
+          throw s!"rank-dependent worker input in block {i} requires a field or an agreed value"
       if let .apply _ arg := a then
         if bit marked arg then
           throw s!"rank-dependent worker input in block {i} requires a field or an agreed value"
@@ -435,12 +438,9 @@ end LLVOS.Control.Protocol
 
 namespace LLVOS.Control
 
-def Checked.decodeVersioned (s : String) : Except String (Checked × Nat) := do
-  let (p, version) ← Checked.decodeGraphVersioned s
+def Checked.decode (s : String) : Except String Checked := do
+  let p ← Checked.decodeGraph s
   Protocol.validate p.code
-  return (p, version)
-
-def Checked.decode (s : String) : Except String Checked :=
-  (Checked.decodeVersioned s).map Prod.fst
+  return p
 
 end LLVOS.Control

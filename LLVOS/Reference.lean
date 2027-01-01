@@ -15,27 +15,13 @@ namespace LLVOS
 private def expect (value : Option α) (message : String) : Except String α :=
   value.elim (.error message) .ok
 
-private def Operand.read (env : Array UInt64) : Operand → Except String UInt64
-  | .lit v => .ok v
-  | .reg i => expect env[i]? s!"unknown worker register {i}"
+/-- Normalize once per launch, outside the lane loop. -/
+private def Worker.prepared (w : Worker) : Worker :=
+  { w with graph? := some w.scalarGraph, body := #[], result := .reg 0 }
 
 def Worker.evalArgs (worker : Worker) (args : Array UInt64) : Except String UInt64 := do
-  if let some graph := worker.graph? then return ← SSA.run graph args[0]!
-  let mut env := args
-  for step in worker.body do
-    let result ← match step with
-      | .binary op x y => do pure (op.eval (← x.read env) (← y.read env))
-      | .olt ty x y => do
-        let a ← x.read env
-        let b ← y.read env
-        let less := if ty == .f32 then decide (Float32.ofBits a.toUInt32 < Float32.ofBits b.toUInt32)
-                    else decide (Float.ofBits a < Float.ofBits b)
-        pure (if less then 1 else 0)
-      | .sqrt ty x => do pure (sqrtWord ty (← x.read env))
-      | .fp op ty x y => do pure (op.eval ty (← x.read env) (← y.read env))
-      | .cast src dst x => do pure (castWord src dst (← x.read env))
-    env := env.push result
-  worker.result.read env
+  unless args.size == worker.params.size do throw "wrong number of worker arguments"
+  SSA.runArgs worker.scalarGraph args
 
 def Worker.eval (worker : Worker) (x : UInt64) : Except String UInt64 :=
   worker.evalArgs #[x]
@@ -124,53 +110,62 @@ private def shardBounds (v : Slice) (m pid : Nat) : Nat × Nat :=
 
 /-- Use logical element order, independent of the window fragmentation.
     A singleton performs no arithmetic and preserves its exact bits. -/
-def windowSum (v : Slice) (xs : Array UInt64) : UInt64 := Id.run do
+def windowSum (v : Slice) (xs : Array UInt64) (isMax := false) : UInt64 := Id.run do
+  if isMax then return (Butterfly.reduce (maxWord v.ty) (xs.extract v.first v.stop)).getD 0
   if v.ty.isFloat then
     return (Butterfly.reduce (FieldOp.add.eval v.ty) (xs.extract v.first v.stop)).getD 0
   let mut total := 0
   for i in [v.first:v.stop] do total := total + xs[i]!
   return total
 
+private def Heap.applyRange (h : Heap) (ticket : Nat) (v : Slice) (source : Option Nat)
+    (s : Stencil) (w : Worker) : Except String Heap := do
+  let args := s.inputs w
+  let params := w.params
+  let halo := args.any Element.halo
+  let xs ← match source with
+    | some id => if halo then h.region id else pure #[]
+    | none => pure #[]
+  let mut localInputs := #[]
+  for j in [:args.count .element] do
+    let some id := h.reads.lookup (ticket-1-halo.toNat-j) | throw "missing bulk input"
+    localInputs := localInputs.push (← h.region id)
+  h.update v fun i old => do
+    let left := if i == 0 then 0 else xs[i-1]?.getD 0
+    let right := xs[i+1]?.getD 0
+    let mut values := #[]
+    let mut j := 0
+    for a in args, t in params do
+      let x ← match a with
+        | .neighbors => pure (if t.isFloat then FPOp.add.eval t left right else left + right)
+        | .left => pure left
+        | .right => pure right
+        | .output => pure old
+        | .index => pure (if t.isFloat then castWord .i64 t i.toUInt64 else i.toUInt64)
+        | .literal x | .uniform x => pure x
+        | .element => do
+          let x := localInputs[j]![i]!
+          j := j+1
+          pure x
+      values := values.push x
+    w.evalArgs values
+
 private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin n) (env : Store) (op : MemoryOp) :
     Except String (Heap × Store) := do
   match op with
   | .alloc v =>
     return ({ h with regions := (v.region, Array.replicate v.total 0) :: h.regions }, env)
-  | .launch _ v k value =>
-    let some w := p.workers[k]? | throw s!"unknown worker {k}"
-    return (← h.update v fun i _ =>
-      let index := if w.input.isFloat then castWord .i64 w.input i.toUInt64 else i.toUInt64
-      w.eval (value.getD index), env)
+  | .launch ticket v s value =>
+    let some w := p.workers[s.worker]? | throw s!"unknown worker {s.worker}"
+    let w := w.prepared
+    if s.args.isEmpty then
+      return (← h.update v fun i _ =>
+        let index := if w.input.isFloat then castWord .i64 w.input i.toUInt64 else i.toUInt64
+        w.eval (value.getD index), env)
+    return (← h.applyRange ticket v none s w, env)
   | .stencil ticket v source s =>
     let some w := p.workers[s.worker]? | throw s!"unknown worker {s.worker}"
-    let args := s.inputs w
-    let params := w.params
-    let halo := args.any Element.halo
-    let xs ← if halo then h.region source else pure #[]
-    let mut localInputs := #[]
-    for j in [:args.count .element] do
-      let some id := h.reads.lookup (ticket-1-halo.toNat-j) | throw "missing bulk input"
-      localInputs := localInputs.push (← h.region id)
-    let result ← h.update v fun i old => do
-      let left := if i == 0 then 0 else xs[i-1]?.getD 0
-      let right := xs[i+1]?.getD 0
-      let mut values := #[]
-      let mut j := 0
-      for a in args, t in params do
-        let x ← match a with
-          | .neighbors => pure (if t.isFloat then FPOp.add.eval t left right else left + right)
-          | .left => pure left
-          | .right => pure right
-          | .output => pure old
-          | .index => pure (if t.isFloat then castWord .i64 t i.toUInt64 else i.toUInt64)
-          | .literal x | .uniform x => pure x
-          | .element => do
-            let x := localInputs[j]![i]!
-            j := j+1
-            pure x
-        values := values.push x
-      w.evalArgs values
-    return (result, env)
+    return (← h.applyRange ticket v (some source) s w.prepared, env)
   | .startRead id v => return ({ h with reads := (id, v.region) :: h.reads }, env)
   | .finishRead id _ => return ({ h with reads := h.reads.eraseP (·.1 == id) }, env)
   | .awaitTask _ => return (h, env)
@@ -183,12 +178,17 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
     return ({h with arguments := (id, w, xs) :: h.arguments}, env)
   | .dispatch first k scalar =>
     let mut sizes := #[]
+    let mut bases := #[]
     let mut inputs := #[]
     for i in [:k.params.size] do
       let (w, xs) ← expect (h.arguments.lookup (first+i)) "missing slice loan"
       sizes := sizes.push w.view.count
-      inputs := inputs.push xs
-    let results ← k.run inputs sizes scalar
+      bases := bases.push w.view.first
+      if k.params[i]!.mode == .inout then
+        let region ← h.region w.view.region
+        inputs := inputs.push (region.extract w.view.first w.view.stop)
+      else inputs := inputs.push xs
+    let results ← k.run inputs sizes bases scalar
     let mut args := h.arguments
     let mut j := 0
     for p in k.params, i in [:k.params.size] do
@@ -232,10 +232,10 @@ private def Heap.execute (h : Heap) (p : Program) (n : Nat) (rank : Nat → Fin 
       let (first, stop) := shardBounds v m pid
       for j in [first:stop] do xs := xs.set! j f.values[pid]!
     return ({ h with regions := (v.region, xs) :: others }, env)
-  | .sum id dest =>
+  | .sum id dest | .maximum id dest =>
     let (w, _) ← h.window id
     let xs ← h.region w.view.region
-    let total := windowSum w.view xs
+    let total := windowSum w.view xs (op matches .maximum ..)
     let .one user := w.user | throw "invalid reader"
     let values := (Array.replicate (user+1) 0).set! user total
     return (h, (dest, ⟨w.user, values, w.view.ty⟩) :: env)
@@ -285,7 +285,7 @@ private def observe (inputs : WindowInputs) (op : MemoryOp) (i n m : Nat) (rank 
       if users.includes pid then
         snapshots := snapshots.insert (i, pid) (← argument env n m pid rank value)
     return { inputs with snapshots }
-  | .sum id _ | .close id true =>
+  | .sum id _ | .maximum id _ | .close id true =>
     let (w, _) ← h.window id
     if let .close .. := op then
       if w.right == .read then return inputs
@@ -343,6 +343,7 @@ private def compute (p : Program) {n : Nat} (rank : Nat → Fin n) (capture : Ca
   match op with
   | .spawn site k a t =>
     let some w := p.workers[k]? | throw s!"unknown worker {k}"
+    let w := w.prepared
     let mut values := #[]
     for pid in [:m] do
       if t.includes pid then
@@ -380,9 +381,10 @@ private def compute (p : Program) {n : Nat} (rank : Nat → Fin n) (capture : Ca
     let values := Array.replicate m f.values[user]!
     if capture == .protocol then fields := fields.insert site values
     env := (site, ⟨.all, values, f.ty⟩) :: env
-  | .fpReduce site src ty =>
+  | .fpReduce site src ty | .reduceMax site src ty =>
     let f ← lookup env src
-    let some sum := Butterfly.reduce (FieldOp.add.eval ty) f.values
+    let combine := if op matches .reduceMax .. then maxWord ty else FieldOp.add.eval ty
+    let some sum := Butterfly.reduce combine f.values
       | throw "empty floating-point reduction"
     let values := #[sum]
     if capture == .protocol then fields := fields.insert site values
@@ -401,7 +403,7 @@ private def compute (p : Program) {n : Nat} (rank : Nat → Fin n) (capture : Ca
     env := e
     if capture == .protocol then
       match action with
-      | .shardSum _ dest | .sum _ dest => fields := fields.insert dest (← lookup env dest).values
+      | .shardSum _ dest | .sum _ dest | .maximum _ dest => fields := fields.insert dest (← lookup env dest).values
       | _ => pure ()
     if capture == .window then
       match action with

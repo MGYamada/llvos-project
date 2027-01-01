@@ -49,11 +49,18 @@ def stencil(c):
 def clipped(c):
     # The first original shard straddles the split. A live writer on the
     # prefix is legal. An overlapping reader is compatible with shard.sum.
-    image = c.build("clipped", """system @cells = ring 4
+    image = c.build("clipped", """llo 1
+system @cells = ring 4
+define kernel @fill.each(write i64 %dst, i64 %value) {
+  %result = call i64 @fill(i64 %value)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
   %a = alloc.shared i64 10 across all
   %l, %r = split %a at 2
-  %task = launch @fill(i64 7) write %l
+  %task = launch @fill.each(%l, 7)
   %g = spawn @identity(i64 18446744073709551615) on all
   %v = wait %g
   shard.fill i64 %v to %r
@@ -85,7 +92,12 @@ define llo @boot() {
 
 
 def invalid(c):
-    start = """system @cells = ring 4
+    start = """llo 1
+system @cells = ring 4
+define kernel @init(write i64 %dst) {
+  store i64 1 to %dst
+  ret void
+}
 define llo @boot() {
   %a = alloc i64 8 across all
   %g = spawn @identity(i64 %pid) on all
@@ -96,7 +108,7 @@ define llo @boot() {
         ("release %v\nshard.fill i64 %v to %a", "released field"),
         ("%t = reduce.add i64 %v\nshard.fill i64 %t to %a", "one value per logical node"),
         ("release %a\n%x = shard.sum i64 %a", "was released"),
-        ("%j = launch @fill(i64 1) write %a\n%x = shard.sum i64 %a", "conflicts with %j"),
+        ("%j = launch @init(%a)\n%x = shard.sum i64 %a", "conflicts with %j"),
         ("%w = borrow.window read %a on 1\nshard.fill i64 %v to %a", "conflicts with %w"),
         ("%w = borrow.window add %a on all\n%x = shard.sum i64 %a", "conflicts with %w"),
     ]:

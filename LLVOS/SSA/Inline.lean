@@ -29,6 +29,7 @@ private structure Function where
   sourceSize : Nat
   limit? : Option ReturnLimit
   integerOnly? : Option String
+  extra : Array (String × ScalarType)
 
 /-- Remove only recognized, non-semantic attachments. llvm-dis prints
     metadata references as !N. Process the suffix from right to left. -/
@@ -87,14 +88,22 @@ private def prepare (m : Module) (name : String) : Except Diagnostic Function :=
   let after := (defn.header.drop before.length).drop 1
   let output ← Text.signatureType (before.getLast?.getD "")
   let limit? ← returnLimit? name output before.dropLast
-  let "(" :: ty :: args := after | throw <| diagnostic .typeMismatch "expected one worker argument"
+  let "(" :: ty :: args := after | throw <| diagnostic .typeMismatch "expected at least one worker argument"
   let input ← Text.signatureType ty
   let params := if args.head? == some "noundef" then args.drop 1 else args
   let arg :: rest := params | throw <| diagnostic .typeMismatch s!"missing worker parameter in {name}"
   unless arg.startsWith "%" do
     throw <| diagnostic .typeMismatch s!"unsupported parameter attribute {arg} in {name}"
-  let ")" :: suffix := rest |
-    throw <| diagnostic .typeMismatch s!"expected one worker parameter in {name}"
+  let (more, tail) := rest.span (· != ")")
+  let ")" :: suffix := tail | throw <| diagnostic .typeMismatch s!"missing ')' in {name}"
+  let mut extra := #[]
+  if let "," :: ws := more then
+    for param in ws.splitOn "," do
+      let t :: xs := param | throw <| diagnostic .typeMismatch s!"missing parameter type in {name}"
+      let [x] := if xs.head? == some "noundef" then xs.drop 1 else xs |
+        throw <| diagnostic .typeMismatch s!"unsupported parameter in {name}"
+      extra := extra.push (x, ← Text.signatureType t)
+  else if !more.isEmpty then throw <| diagnostic .typeMismatch s!"invalid parameters in {name}"
   let integerOnly? ← functionAttributes name (suffix.flatMap fun x => m.attrs[x]?.getD [x])
   let mut clean := #[]
   for l in defn.body do
@@ -110,11 +119,13 @@ private def prepare (m : Module) (name : String) : Except Diagnostic Function :=
         else pure ws
       | _ => pure ws
     clean := clean.push { l with words := ws }
-  let bs ← Text.blocks clean.toList (if arg == "%0" then "%1" else "%0")
+  let names := arg :: extra.toList.map Prod.fst
+  let unnamed := names.countP fun x => (x.drop 1).toString.toNat?.isSome
+  let bs ← Text.blocks clean.toList s!"%{unnamed}"
   let sourceSize := bs.foldl (fun n b => n + b.body.size + 1) 0
-  let mut f : Function := ⟨arg, input, output, before.contains "fastcc", bs, sourceSize, limit?, integerOnly?⟩
+  let mut f : Function := ⟨arg, input, output, before.contains "fastcc", bs, sourceSize, limit?, integerOnly?, extra⟩
   if bs.any (fun b => b.body.any (fun l => l.words[2]? == some "alloca")) then
-    unless bs.size == 1 && input == .i64 && output == .i64 do
+    unless extra.isEmpty && bs.size == 1 && input == .i64 && output == .i64 do
       throw <| diagnostic .invalidArgument s!"alloca in {name} requires a single-block i64 (i64) function"
     let some b := bs[0]? | throw <| diagnostic .invalidArgument s!"missing entry block in {name}"
     f := { f with blocks := #[← promoteSlot name arg b]
@@ -124,12 +135,11 @@ private def prepare (m : Module) (name : String) : Except Diagnostic Function :=
 private structure Call where
   dst : String
   target : String
-  value : String
-  input : String
+  arguments : List (String × String)
   output : String
   fast : Bool
 
-private def call? (l : Line) : Option Call := do
+private def call? (kernel : Bool) (l : Line) : Option Call := do
   let dst :: "=" :: rhs := l.words | none
   let rhs := if rhs.head? == some "tail" then rhs.drop 1 else rhs
   let "call" :: xs := rhs | none
@@ -139,9 +149,13 @@ private def call? (l : Line) : Option Call := do
   let output :: target :: "(" :: input :: ys := xs | none
   guard (["i64", "float", "double"].contains input && ["i64", "float", "double"].contains output)
   let ys := if ys.head? == some "noundef" then ys.drop 1 else ys
-  let [value, ")"] := ys | none
-  guard (target.startsWith "@")
-  return ⟨dst, target, value, input, output, fast⟩
+  guard (target.startsWith "@" && !(kernel && target.startsWith "@llvm."))
+  let ")" :: rev := ys.reverse | none
+  let arguments ← ((input :: rev.reverse).splitOn ",").mapM fun pair => do
+    let [t, x] := pair | none
+    return (t, x)
+  guard (kernel || arguments.length == 1)
+  return ⟨dst, target, arguments, output, fast⟩
 
 /-- Generated prefixes contain unquoted spaces and cannot be LLVM names.
     A continuation is the new predecessor for all outgoing edges of the
@@ -156,7 +170,7 @@ private structure Expansion where
   integerOnly? : Option String := none
   returns : Array (ReturnLimit × String) := #[]
 
-private def expand (m : Module) (stack : List String) (scope : String) (f : Function)
+private def expand (kernel : Bool) (m : Module) (stack : List String) (scope : String) (f : Function)
     (state : Expansion) : Nat → Except Diagnostic (Array Text.Block × Expansion)
   | 0 => throw <| diagnostic .invalidArgument "worker call depth exceeds 64"
   | depth+1 => do
@@ -169,14 +183,14 @@ private def expand (m : Module) (stack : List String) (scope : String) (f : Func
     let mut last : Std.HashMap String String := {}
     for b in f.blocks do
       for l in b.body do
-        if (call? l).isSome then last := last.insert b.name (continuation scope l.number)
+        if (call? kernel l).isSome then last := last.insert b.name (continuation scope l.number)
     let mut out := #[]
     for b in f.blocks do
       let mut label := rename b.name
       let mut body := #[]
       for l in b.body do
-        let some c := call? l | do
-          if l.words[2]? == some "call" || (l.words[2]? == some "tail" && l.words[3]? == some "call") then
+        let some c := call? kernel l | do
+          if !kernel && (l.words[2]? == some "call" || (l.words[2]? == some "tail" && l.words[3]? == some "call")) then
             if let some callee := l.words.find? (·.startsWith "@") then
               throw <| diagnostic .typeMismatch s!"unsupported helper signature or call to {callee}" []
                 (some s!"Use a local unary helper with i64, float or double types, e.g. 'call i64 {callee}(i64 %x)'")
@@ -187,20 +201,22 @@ private def expand (m : Module) (stack : List String) (scope : String) (f : Func
         if stack.contains c.target then
           throw <| diagnostic .invalidArgument s!"recursive worker call to {c.target}"
         let child ← prepare m c.target
-        unless c.input == child.input.llvm && c.output == child.output.llvm do
+        let formal := (child.arg, child.input) :: child.extra.toList
+        unless c.arguments.map Prod.fst == formal.map (·.2.llvm) && c.output == child.output.llvm do
           throw <| diagnostic .typeMismatch s!"signature mismatch at {c.target}"
         unless c.fast == child.fast do
           throw <| diagnostic .invalidArgument s!"calling convention mismatch at {c.target}"
         let nested := s!"{scope}.{l.number}"
-        let (blocks, next) ← expand m (c.target :: stack) nested child state depth
+        let (blocks, next) ← expand false m (c.target :: stack) nested child state depth
         state := next
         let some entry := blocks[0]? | throw <| Text.syntaxAt l "missing callee entry"
         let join := continuation scope l.number
-        let copy := [qualify nested child.arg, "="] ++
-          if child.input.isFloat then
-            ["select", "i1", "true", ",", c.input, rename c.value, ",", c.input, rename c.value]
-          else ["add", "i64", rename c.value, ",", "0"]
-        body := body.push { l with words := copy }
+        for (arg, ty) in formal, (t, x) in c.arguments do
+          let copy := [qualify nested arg, "="] ++
+            if ty.isFloat then
+              ["select", "i1", "true", ",", t, rename x, ",", t, rename x]
+            else ["add", "i64", rename x, ",", "0"]
+          body := body.push { l with words := copy }
         out := out.push (Text.Block.mk label body ⟨l.number, ["br", "label", entry.name]⟩)
         let mut incoming := #[]
         for block in blocks do
@@ -225,11 +241,27 @@ private def expand (m : Module) (stack : List String) (scope : String) (f : Func
     all return edges, with the same verifier as a decoded image. -/
 def worker (m : Module) (name : String) : Except Diagnostic Worker := do
   let f ← prepare m name
-  let (blocks, state) ← expand m [name] "" f {} 64
-  Text.worker f.arg f.input f.output blocks fun regs g => do
+  let (blocks, state) ← expand false m [name] "" f {} 64
+  Text.worker f.arg f.input f.output f.extra blocks fun regs g => do
     if let some attr := state.integerOnly? then
-      if f.input.isFloat || f.output.isFloat || g.usesFloat then
+      if f.input.isFloat || f.extra.any (·.2.isFloat) || f.output.isFloat || g.usesFloat then
         throw <| diagnostic .invalidArgument s!"function attribute {attr} requires an integer-only worker"
     checkReturns state.returns regs g
+
+/-- Only a checked pure worker may be called by a kernel. Check the
+    callee independently so it cannot access the caller's slices. -/
+def kernelBlocks (m : Module) (name : String) (blocks : Array Text.Block) :
+    Except Diagnostic (Array Text.Block) := do
+  let mut checked : Std.HashSet String := {}
+  for b in blocks do
+    for l in b.body do
+      let some c := call? true l | continue
+      if checked.contains c.target then continue
+      let _ ← l.check (worker m c.target)
+      checked := checked.insert c.target
+  if checked.isEmpty then return blocks
+  let root : Function := ⟨"", .i64, .i64, false, blocks, 0, none, none, #[]⟩
+  let (expanded, _) ← expand true m [name] "" root {} 64
+  return expanded
 
 end LLVOS.SSA.Inline

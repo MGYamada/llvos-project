@@ -14,29 +14,19 @@ from native import ROOT, check, rows, run
 def old_adapter(c, config):
     fixture = ROOT / "tests/fixtures/abi7"
     path = ROOT / "examples/memory.llo"
-    run([c.compiler, "--check-traces", path, 1, fixture, "--lifetime"], env=c.env)
-    # Isolate the startup check from the archived trace reader. Link the
-    # actual ABI 7 image to the new launcher and require a preparation veto.
+    _, err = run([c.compiler, "--check-traces", path, 1, fixture, "--lifetime"],
+                 env=c.env, success=False)
+    check("unknown trace format" in err, err)
+    # Unversioned symbols from the previous launcher cannot satisfy the
+    # current link contract, even when the object itself is valid.
     old = (fixture / "rank-0.llvproto").read_text().splitlines()[2]
-    check(json.loads(old)["version"] == 7, old)
     source = c.root / "old.c"
     exe = c.root / "old"
     source.write_text("const char llvos_image[] = " + json.dumps(old) +
                       ";\nconst int llvos_shared = 0;\n")
     cmd, *flags = config.read_text().splitlines()
-    run([cmd, source, *flags, "-o", exe], env=c.env)
-    capture = c.root / "old-traces"
-    capture.mkdir()
-    out, log = run([c.launcher, "-np", 2, exe], env=c.settings(LLVOS_LIFETIME_TRACE=str(capture)),
-                   success=False, expected_exit=2)
-    check(not out and "unsupported LLVOS image version 7" in log, log)
-    for r in range(2):
-        events = (capture / f"rank-{r}.llvlife").read_text().splitlines()[3:]
-        check("ready 0 0 0 0" in events and not any(e.startswith("workers ") for e in events), events)
-    _, fresh = c.build("current", path.read_text())
-    out, log = run([c.launcher, "-n", 1, exe, ":", "-n", 1, fresh], env=c.settings(),
-                   success=False, expected_exit=2)
-    check(not out and "inconsistent global program" in log, log)
+    _, log = run([cmd, source, *flags, "-o", exe], env=c.env, success=False)
+    check("llvos_image_g1_i1_r1" in log, log)
 
 
 def worker_limit(c):
@@ -47,7 +37,8 @@ def worker_limit(c):
         chain = ["  %a0 = xor i64 %i, %x"]
         chain.extend(f"  %a{k} = add i64 %a{k-1}, {k}" for k in range(1, width))
         body = "\n".join(chain)
-        source = f"""define i64 @wide(i64 %x) {{
+        source = f"""llo 1
+define i64 @wide(i64 %x) {{
 entry:
   br label %loop
 loop:
@@ -90,7 +81,7 @@ done:
 
 def scheduling(c):
     # @short jumps backwards in the listing, but the graph is acyclic.
-    source = COUNT + """define i64 @short(i64 %x) {
+    source = "llo 1\n" + COUNT + """define i64 @short(i64 %x) {
 entry:
   br label %go
 done:
@@ -98,6 +89,22 @@ done:
 go:
   br label %done
 }
+define kernel @count.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @count(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
+define kernel @count.eachX(read i64 %src, write i64 %dst) {
+  %left = load.offset i64 %src, -1
+  %right = load.offset i64 %src, 1
+  %sum = add i64 %left, %right
+  %result = call i64 @count(i64 %sum)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
   %s = spawn @count(i64 %pid) on all
   %q = spawn @short(i64 1) on all
@@ -105,9 +112,9 @@ define llo @boot() {
   wait %s
   %a = alloc i64 4 across all
   %b = alloc i64 4 across all
-  %j = launch @count(i64 %index) write %a
+  %j = launch @count.each(%a)
   wait %j
-  %k = launch @count(i64 neighbors %a) write %b
+  %k = launch @count.eachX(%a, %b)
   wait %k
   release %a
   release %b
@@ -128,7 +135,8 @@ define llo @boot() {
 
 
 def quoted_names(c):
-    source = r"""define i64 @plus(i64 %"input value") {
+    source = r"""llo 1
+define i64 @plus(i64 %"input value") {
 "entry block":
   %"next value" = call i64 @"add seven"(i64 %"input value")
   br label %"end; block[]"
@@ -152,7 +160,7 @@ define llo @boot() {
 
 
 def metadata(c):
-    plain = COUNT + """define llo @boot() {
+    plain = "llo 1\n" + COUNT + """define llo @boot() {
   %job = spawn @count(i64 5) on all
   wait %job
   ret void
@@ -181,7 +189,8 @@ def metadata(c):
     path.write_text(plain)
     run([c.compiler, "--check-traces", path, 2, capture, "--lifetime"], env=c.env)
 
-    restricted = """define internal i64 @helper(i64 %x) {
+    restricted = """llo 1
+define internal i64 @helper(i64 %x) {
   ret i64 %x
 }
 define i64 @count(i64 %x) {
@@ -204,13 +213,14 @@ define llo @boot() {
 
 
 def unrelated_shift(c):
-    source = """define i64 @shift(i64 %x) {
+    source = """llo 1
+define i64 @shift(i64 %x) {
   %y = lshr i64 1, %x
   ret i64 %y
 }
-define f64 @g(i64 %x) {
-  %d = uitofp i64 %x to f64
-  ret f64 %d
+define double @g(i64 %x) {
+  %d = uitofp i64 %x to double
+  ret double %d
 }
 define llo @boot() {
   %t = spawn @g(i64 3) on all
@@ -225,7 +235,7 @@ define llo @boot() {
         image[0].write_text(source.replace("1, %x", "1, " + count).replace("spawn @g", "spawn @shift"))
         report, _ = run([c.compiler, "--check", image[0], "--json"], env=c.env, success=False)
         diag, = json.loads(report)["diagnostics"]
-        check(diag["line"] == 2 and "lshr" in diag["message"], diag)
+        check(diag["line"] == 3 and "lshr" in diag["message"], diag)
 
 
 def shift_errors(c):
@@ -234,12 +244,18 @@ def shift_errors(c):
         for op in ("lshr", "shl", "ashr"):
             for count, reason in [("%n", "register"), ("64", "outside")]:
                 bad = f"%b = {op} i64 110, {count}"
-                worker = ("define i64 @pick(i64 %x) {\n" + label +
+                worker = ("llo 1\ndefine i64 @pick(i64 %x) {\n" + label +
                           "%n = and i64 %x, 7\n%a = lshr i64 %x, 4\n" + bad +
                           "\n%c = shl i64 %a, 1\n%d = or i64 %b, %c\nret i64 %d\n}\n")
                 for call in ["%j = spawn @pick(i64 %pid) on all",
-                             "%x = alloc i64 3 across all\n%j = launch @pick(i64 %index) write %x"]:
-                    text = worker + "define llo @boot() {\n" + call + "\nwait %j\nret void\n}\n"
+                             "%x = alloc i64 3 across all\n%j = launch @each(%x)"]:
+                    text = worker + """define kernel @each(write i64 %dst) {
+  %i = add i64 %dst.base, %index
+  %v = call i64 @pick(i64 %i)
+  store i64 %v to %dst
+  ret void
+}
+""" + "define llo @boot() {\n" + call + "\nwait %j\nret void\n}\n"
                     path.write_text(text)
                     out, _ = run([c.compiler, "--check", path, "--json"], env=c.env, success=False)
                     d, = json.loads(out)["diagnostics"]
@@ -250,16 +266,17 @@ def shift_errors(c):
 
     # Inlining a helper that returns a constant must not silently
     # turn a forbidden register count into a source literal.
-    path.write_text("""define i64 @count(f64 %x) {
+    path.write_text("""llo 1
+define i64 @count(double %x) {
   ret i64 3
 }
-define i64 @pick(f64 %x) {
-  %n = call i64 @count(f64 %x)
+define i64 @pick(double %x) {
+  %n = call i64 @count(double %x)
   %b = lshr i64 110, %n
   ret i64 %b
 }
 define llo @boot() {
-  %j = spawn @pick(f64 1.0) on 0
+  %j = spawn @pick(double 1.0) on 0
   wait %j
   ret void
 }
@@ -272,7 +289,8 @@ define llo @boot() {
 def dialects(c):
     # Both signature types are i64. The double comparison selects the
     # LLVM worker parser even without an explicit block label.
-    literal = """define i64 @choose(i64 %x) {
+    literal = """llo 1
+define i64 @choose(i64 %x) {
   %p = fcmp ogt double 1.0, 0.0
   %r = select i1 %p, i64 %x, i64 0
   ret i64 %r
@@ -285,16 +303,18 @@ define llo @boot() {
 """
     out, _, _ = c.launch(c.build("llvm-fcmp", literal), 1)
     check(rows(out) == {(0, 0): [(0, 5)]}, out)
-    text = """source_filename = "first
+    text = """llo 1
+source_filename = "first
 define llo @boot() {
 }"
 define i64 @legacy(i64 %x) {
-  %flag = eq i64 %x, 255
+  %flag.bit = icmp eq i64 %x, 255
+  %flag = zext i1 %flag.bit to i64
   ret i64 %flag
 }
-define f64 @asDouble(i64 %x) {
-  %d = uitofp i64 %x to f64
-  ret f64 %d
+define double @asDouble(i64 %x) {
+  %d = uitofp i64 %x to double
+  ret double %d
 }
 define i64 @narrow(i64 %x) {
   %byte = trunc i64 %x to i8
@@ -315,8 +335,8 @@ entry:
   wait %p
   %d = spawn @asDouble(i64 1) on all
   %field = wait %d
-  %total = reduce.add f64 %field on all
-  print f64 %total
+  %total.field, %total = reduce.fadd double %field on all
+  print double %total.field
   ret void
 }
 """
@@ -369,7 +389,7 @@ define i32 @main() {
     host.write_text(source)
     run([c.compiler, host, "-o", c.root / "host"], env=c.env)
     run([c.root / "host"], success=False, expected_exit=14)
-    out, _, _ = c.launch(c.build("helpers", source + boot), 3)
+    out, _, _ = c.launch(c.build("helpers", "llo 1\n" + source + boot), 3)
     check(rows(out) == {(0, 0): [(0, 14)], (1, 1): [(0, 6)], (2, 2): [(0, 7)]}, out)
     for candidate, problem in [
         (source.replace("nounwind", "noreturn"), "noreturn"),
@@ -380,16 +400,16 @@ define i32 @main() {
     ]:
         host.write_text(candidate)
         run([c.compiler, "--check", host], env=c.env)
-        host.write_text(candidate + boot)
+        host.write_text("llo 1\n" + candidate + boot)
         report, _ = run([c.compiler, "--check", host, "--json"], success=False, env=c.env)
         diag = json.loads(report)["diagnostics"][0]
         check(problem in diag["message"] and "cannot use @f" in diag["message"] and
-              diag["line"] == len(candidate.splitlines()) + 2, diag)
+              diag["line"] == len(candidate.splitlines()) + 3, diag)
 
 
 def clang_workers(c, config, assembler):
     fixture = ROOT / "tests/fixtures/clang"
-    boot = (fixture / "boot.llo").read_text()
+    boot = (fixture / "boot.llo").read_text().removeprefix("llo 1\n")
     # Use the host compiler as an independent unsigned-long oracle. The
     # pinned Linux CI toolchain contains the LLVM tools but not Clang.
     driver = c.root / "driver.c"
@@ -423,7 +443,7 @@ int main(void) {
         path = c.root / f"{name}.llo"
         path.write_text(source)
         run([c.compiler, "--check", path], env=c.env)
-        path.write_text(source + boot)
+        path.write_text("llo 1\n" + source + boot)
         out, _ = run([c.compiler, "--run-ref", path, 3], env=c.env)
         check(rows(out) == wanted, (name, out))
         bc = path.with_suffix(".bc")
@@ -459,7 +479,7 @@ define i64 @entry(i64 %x) {{
   ret i64 %b
 }}
 """
-    path.write_text(local + boot)
+    path.write_text("llo 1\n" + local + boot)
     out, _ = run([c.compiler, "--run-ref", path, 3], env=c.env)
     check(rows(out) == {(i, i): [(0, i)] for i in range(3)}, out)
     for old, new in [
@@ -480,10 +500,10 @@ define i64 @entry(i64 %x) {{
         module = local.replace(old, new)
         path.write_text(module)
         check_report("accepted", path, env=c.env)
-        path.write_text(module + boot)
+        path.write_text("llo 1\n" + module + boot)
         d, = check_report("rejected", path, env=c.env)
         check("@copy" in d["message"] and "@entry" in d["message"] and
-              d["line"] == len(module.splitlines()) + 2, (new, d))
+              d["line"] == len(module.splitlines()) + 3, (new, d))
 
 
 def clang_contracts(c):
@@ -496,12 +516,12 @@ def clang_contracts(c):
   ret i64 %r
 }
 """
-    path.write_text(high_bit + boot)
+    path.write_text("llo 1\n" + high_bit + boot)
     out, _ = run([c.compiler, "--run-ref", path, 2], env=c.env)
     check(rows(out) == {(0, 0): [(0, 0)], (1, 1): [(0, 2**63)]}, out)
-    path.write_text(high_bit.replace(str(2**63 - 1), str(2**63)) + boot)
+    path.write_text("llo 1\n" + high_bit.replace(str(2**63 - 1), str(2**63)) + boot)
     d, = check_report("rejected", path, env=c.env)
-    check("range" in d["message"] and str(2**63) in d["message"] and d["line"] == 6, d)
+    check("range" in d["message"] and str(2**63) in d["message"] and d["line"] == 7, d)
 
     # The callee's return sites turn into phi inputs during inlining.
     # Check the promise on both paths, even if this run takes only one.
@@ -520,7 +540,7 @@ b:
 }
 attributes #0 = { nounwind memory(none) "target-cpu"="generic" }
 """
-    path.write_text(source + boot)
+    path.write_text("llo 1\n" + source + boot)
     out, _ = run([c.compiler, "--run-ref", path, 3], env=c.env)
     check(rows(out) == {(i, i): [(0, 2*i)] for i in range(3)}, out)
     for old, new, reason in [
@@ -540,9 +560,9 @@ attributes #0 = { nounwind memory(none) "target-cpu"="generic" }
         module = source.replace(old, new)
         path.write_text(module)
         check_report("accepted", path, env=c.env)
-        path.write_text(module + boot)
+        path.write_text("llo 1\n" + module + boot)
         d, = check_report("rejected", path, env=c.env)
-        check(d["line"] == len(module.splitlines()) + 2 and "@entry" in d["message"] and
+        check(d["line"] == len(module.splitlines()) + 3 and "@entry" in d["message"] and
               reason in d["message"], (new, d))
         if reason == "range":
             check("@helper" in d["message"], d)
@@ -594,7 +614,7 @@ done:
     check(run([c.root / "widths-host"]) == expected, "generated host workers")
     results = list(enumerate(map(int, expected[0].splitlines())))
     check(len(results) == 120, results)
-    image = c.build("widths", module + "\n".join(boot + ["ret void", "}", ""]))
+    image = c.build("widths", "llo 1\n" + module + "\n".join(boot + ["ret void", "}", ""]))
     for n in (1, 3):
         out, _, _ = c.launch(image, n)
         check(rows(out) == {(r, r): results for r in range(n)}, out)
@@ -615,7 +635,7 @@ def main(launcher, config, assembler):
         metadata(c)
         source = (ROOT / "examples/llvm-worker.llo").read_text()
         pure = root / "standalone.ll"
-        pure.write_text(source.split("define llo ")[0])
+        pure.write_text(source.removeprefix("llo 1\n").split("define kernel ")[0])
         run([c.compiler, pure, "-o", root / "standalone"], env=c.env)
         run([root / "standalone"], success=False, expected_exit=10)
         image = c.build("triangular", source)
@@ -631,10 +651,10 @@ def main(launcher, config, assembler):
             check(rows(output) == wanted, output)
             if n == 1:
                 for trace in capture.glob("rank-0.llv*"):
-                    trace.write_text(trace.read_text().replace('"version":9}', '"version":7}'))
+                    trace.write_text(trace.read_text().replace(" T1 ", " T7 "))
                 _, err = run([c.compiler, "--check-traces", image[0], 1, capture, "--lifetime"],
                              env=c.env, success=False)
-                check("different program image" in err, err)
+                check("Trace version" in err, err)
         # A definition may be accepted as LLVM and forbidden only in a worker call.
         boot = "define llo @boot() {\n%t = spawn @f(i64 0) on all\nwait %t\nret void\n}\n"
         for code in ["%y = add nsw i64 %x, 1", "%y = lshr i64 17, %x",
@@ -643,11 +663,12 @@ def main(launcher, config, assembler):
                     "define i64 @f(i64 %x) {\n" + code + "\nret i64 %y\n}\n")
             pure.write_text(func)
             run([c.compiler, "--check", pure], env=c.env)
-            pure.write_text(func + boot)
+            pure.write_text("llo 1\n" + func + boot)
             report, _ = run([c.compiler, "--check", pure, "--json"], success=False, env=c.env)
             diag = json.loads(report)["diagnostics"][0]
-            check("cannot use @f" in diag["message"] and diag["line"] == len(func.splitlines())+2, diag)
-        pure.write_text("""define i32 @g(i32 %a, i32 %b) { ret i32 %a }
+            check("cannot use @f" in diag["message"] and diag["line"] == len(func.splitlines())+3, diag)
+        pure.write_text("""llo 1
+define i32 @g(i32 %a, i32 %b) { ret i32 %a }
 define i64 @f(i64 %x) {
   %a = trunc i64 %x to i32
   %b = call i32 @g(i32 %a, i32 %a)
@@ -659,14 +680,14 @@ define i64 @f(i64 %x) {
         d, = json.loads(report)["diagnostics"]
         check("@g" in d["message"] and "call i64 @g(i64 %x)" in d["suggestion"], d)
         # A standard @main function is still a worker if the boot entry is present.
-        src = "define i64 @main(i64 %x) { ret i64 %x }\n" + boot.replace("@f", "@main")
+        src = "llo 1\ndefine i64 @main(i64 %x) { ret i64 %x }\n" + boot.replace("@f", "@main")
         c.launch(c.build("entry", src), 2)
         unrelated_shift(c)
         shift_errors(c)
         dialects(c)
         helpers(c)
         compare_widths(c, assembler, config.with_suffix(".llvm").read_text().splitlines()[1])
-    print("Checked host and worker reuse, CFG projection, forbidden effects, ABI 7 replay")
+    print("Checked host and worker reuse, CFG projection, forbidden effects, obsolete ABI rejection")
 
 
 if __name__ == "__main__":

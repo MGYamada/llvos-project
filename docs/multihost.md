@@ -103,7 +103,7 @@ Linux ARM64 guests.
   ranks on the first host and one on the second. Each input mode writes
   a private ORC cache on each host. All ranks must report a miss,
   a hit on the same binding, then a miss when the typed arguments
-  change. Check each rank's saved ABI 11 argument vector.
+  change. Check each rank's saved typed argument vector.
 * Two jobs run [device-split.llo](../examples/device-split.llo) **on
   CPUs** at `N=513` and `N=515`. A Window reads across the moving shard
   boundary after disjoint writes. Both outputs and the cross-host
@@ -179,7 +179,7 @@ owner update from cyclic placement and the six-word split.
 [Launch.cpp](../native/Launch.cpp) includes host recording in the agreement
 on capture flags before any conditional communicator split. One launch ID
 links all streams. The opt-in `rank-R.llvhost` file has a versioned
-`LLVOS_HOST_TRACE 1 N R ID` header, shared-domain array, checked image,
+`LLVOS_HOST_TRACE G1 T1 R1 I1 N R ID` header, shared-domain array, checked image,
 five UTF-8 byte records and a completion marker. The records contain
 `MPI_Get_processor_name`, `gethostname`, the OS boot identifier, the first
 line of `MPI_Get_library_version` and the configured `FI_PROVIDER`. The
@@ -264,8 +264,7 @@ and checks a 40-byte host budget for ordinary memory.
 
 The [split workload](../examples/split.llo) exercises both additive close
 orders and runs with RMA disabled. For split and memory, the checker
-expects [short fragments](llo.md#window-routes) to travel by message
-starting with image 5. It checks the RMA-first policy for earlier images.
+expects [short fragments](llo.md#window-routes) to travel by message.
 The multihost workload still forces remote Get and Put. For the 17-word shared
 region, the largest host holds 80 bytes at 1+1 ranks and 112 bytes at
 2+1. The same binary must pass at each exact limit and fail collectively

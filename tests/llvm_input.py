@@ -149,9 +149,10 @@ def main(config, llvm, cc):
         result = json.loads(out)
         check(result["status"] == "error" and "LLVM_CONFIG" in result["diagnostics"][0]["message"],
               result)
-        for name in ("memory", "control-loop", "decision", "field-loop"):
+        for name in ("memory", "control-loop", "decision"):
             run([CLI, "--check", ROOT / "examples" / (name + ".llo")], env=missing)
-        typo = """define i64 @inc(i64 %x) {
+        typo = """llo 1
+define i64 @inc(i64 %x) {
   %y = addd i64 %x, 1
   ret i64 %y
 }
@@ -167,20 +168,20 @@ define llo @boot() {
             result = json.loads(out)
             diag, = result["diagnostics"]
             check(result["status"] == "rejected" and diag["code"] == "unknown-instruction"
-                  and diag["line"] == 2 and "addd" in diag["message"]
+                  and diag["line"] == 3 and "addd" in diag["message"]
                   and "'add', 'sub'" in diag["suggestion"], result)
             _, err = run([CLI, "--check", src], env=settings, success=False)
-            check("line 2" in err and "addd" in err and diag["suggestion"] in err, err)
+            check("line 3" in err and "addd" in err and diag["suggestion"] in err, err)
         src.write_text(typo.replace("addd", "shl"))
         run([CLI, "--check", src], env=env)
         out, _ = run([CLI, "--check", src, "--json"], env=missing, success=False)
         check(json.loads(out)["status"] == "error" and "LLVM_CONFIG" in out, out)
         # Keep LLVM diagnostics at their original line despite extension lines before them.
-        src.write_text("system @s = ring 1\n\ndefine i64 @bad() { ret i32 1 }\n"
+        src.write_text("llo 1\nsystem @s = ring 1\ndefine i64 @bad() { ret i32 1 }\n"
                        "define llo @boot() {\nret void\n}\n")
         out, _ = run([CLI, "--check", src, "--json"], env=env, success=False)
         check(json.loads(out)["diagnostics"][0]["line"] == 3, out)
-        src.write_text("define llo @boot() {\nwait %bad\nret void\n}\n")
+        src.write_text("llo 1\ndefine llo @boot() {\nwait %bad\nret void\n}\n")
         out, _ = run([CLI, "--check", src, "--json"], success=False, env=env)
         check(json.loads(out)["diagnostics"][0]["code"] == "unknown-ticket", out)
     print("Checked .ll/.llo/.bc parity, IR preservation, diagnostics and host execution")

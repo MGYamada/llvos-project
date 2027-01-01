@@ -1,3 +1,4 @@
+llo 1
 ; Run on four ranks. Only ranks 3 and 0 participate in this decision.
 protocol %choice = choice i1 from 3 to [0]
 

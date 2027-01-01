@@ -1,3 +1,4 @@
+llo 1
 ; An ordinary LLVM function. Arithmetic wraps at i9 even on a 64-bit lane.
 define i64 @fold(i64 %input) {
 entry:
@@ -12,12 +13,19 @@ entry:
   ret i64 %result
 }
 
+define kernel @fold.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @fold(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot(i64 %N) {
   %data = alloc i64 %N across all
-  %task = launch @fold(i64 %index) write %data
+  %task = launch @fold.each(%data)
   wait %task
   %w = borrow.window read %data on 0 via messages
-  %s = window.sum i64 %w
+  %s = reduce.add i64 %w
   close %w
   print i64 %s
   release %data

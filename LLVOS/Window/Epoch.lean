@@ -24,7 +24,7 @@ structure Handle (d : Protocol.Direct S n) where
 def Handle.group (b : Handle d) := b.window.right.group?.getD b.id
 
 def Handle.matches (b : Handle d) : Option Op → Prop
-  | some (.memory (.sum id _)) => id = b.id ∧ b.window.right = .read
+  | some (.memory (.sum id _)) | some (.memory (.maximum id _)) => id = b.id ∧ b.window.right = .read
   | some (.memory (.put id _)) => id = b.id ∧ b.window.right = .write
   | some (.memory (.add id users _)) =>
     id = b.id ∧ users = b.window.user ∧ b.window.right.group?.isSome = true
@@ -115,7 +115,7 @@ inductive Stage where
 
 def stage : Option Op → Option Stage
   | some (.memory (.borrow ..)) => some .openWindow
-  | some (.memory (.sum ..)) | some (.memory (.put ..)) | some (.memory (.add ..)) => some .access
+  | some (.memory (.sum ..)) | some (.memory (.maximum ..)) | some (.memory (.put ..)) | some (.memory (.add ..)) => some .access
   | some (.memory (.close ..)) => some .closeWindow
   | _ => none
 
@@ -316,6 +316,7 @@ theorem Schedule.provenance (s : Schedule d ops) {select : Batch d → Bool}
   have matchOp := ((s.valid_batch hb).access hs).2.2
   unfold Handle.matches at matchOp
   split at matchOp
+  · rw [matchOp.2] at add; contradiction
   · rw [matchOp.2] at add; contradiction
   · rw [matchOp.2] at add; contradiction
   · next id users v eq => exact ⟨v, by rw [eq, matchOp.1, matchOp.2.1]⟩

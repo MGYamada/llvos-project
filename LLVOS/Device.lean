@@ -35,7 +35,9 @@ def kernels (p : Program) : Except String (Array Kernel) := do
   for op in p.ops do
     let .memory action := op | continue
     let (id, input) ← match action with
-      | .launch _ _ id _ => pure (id, false)
+      | .launch _ _ s _ =>
+        unless s.args.isEmpty do throw "explicit launch argument lists currently require the CPU backend"
+        pure (s.worker, false)
       | .dispatch .. => throw "slice kernels currently require the CPU backend"
       | .stencil _ _ _ s =>
         unless s.args == #[.element] do

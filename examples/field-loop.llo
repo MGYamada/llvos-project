@@ -1,9 +1,11 @@
+llo 1
 ; The four-step recurrence in field-add.llo with a loop-carried field.
 ; Add 'periodic both' to the declaration for a torus.
 system @mesh = grid 3 3
 
 define i64 @pulse(i64 %x) {
-  %hit = eq i64 %x, 4
+  %hit.bit = icmp eq i64 %x, 4
+  %hit = zext i1 %hit.bit to i64
   ret i64 %hit
 }
 

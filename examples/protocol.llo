@@ -1,3 +1,4 @@
+llo 1
 ; Two exchanges share MPI peers and a tag. Wait in reverse order.
 ; The two reductions have the same signature but different input fields.
 system @links = ring 7

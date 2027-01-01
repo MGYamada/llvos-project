@@ -1,3 +1,4 @@
+llo 1
 ; A pending exchange spans a Window epoch and a reduction.
 system @cells = ring 5
 
@@ -16,7 +17,7 @@ define llo @boot() {
   release %data
   %extra = reduce.add i64 %left
   %read = borrow.window read %dx on 3
-  %total = window.sum i64 %read
+  %total = reduce.add i64 %read
   close %read
   print i64 %total
   print i64 %sum

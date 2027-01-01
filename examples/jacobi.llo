@@ -1,3 +1,4 @@
+llo 1
 ; One Jacobi step for the tridiagonal system (-2, 5, -2) x = 1.
 ; The two exterior inputs are zero. Arithmetic wraps modulo 2^64.
 system @cells = ring 7
@@ -16,17 +17,33 @@ define i64 @jacobi(i64 %neighbors) {
   ret i64 %next
 }
 
+define kernel @seed.each(write i64 %dst) {
+  %absolute = add i64 %dst.base, %index
+  %result = call i64 @seed(i64 %absolute)
+  store i64 %result to %dst
+  ret void
+}
+
+define kernel @jacobi.each(read i64 %src, write i64 %dst) {
+  %left = load.offset i64 %src, -1
+  %right = load.offset i64 %src, 1
+  %sum = add i64 %left, %right
+  %result = call i64 @jacobi(i64 %sum)
+  store i64 %result to %dst
+  ret void
+}
+
 define llo @boot() {
   %x = alloc i64 16 across all
   %y = alloc i64 16 across all
-  %init = launch @seed(i64 %index) write %x
+  %init = launch @seed.each(%x)
   wait %init
-  %j = launch @jacobi(i64 neighbors %x) write %y
+  %j = launch @jacobi.each(%x, %y)
   wait %j
   release %x
 
   %w = borrow.window read %y on 0 via messages
-  %checksum = window.sum i64 %w
+  %checksum = reduce.add i64 %w
   close %w
   print i64 %checksum
   release %y

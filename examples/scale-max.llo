@@ -1,0 +1,29 @@
+llo 1
+; Initialize x[i] = i*h with one output loan. PID 2 shares the maximum.
+system @cells = ring 5
+
+define double @scale(double %i, double %h) {
+  %v = fmul double %i, %h
+  ret double %v
+}
+
+define kernel @scale.each(write double %dst, double %value) {
+  %absolute = add i64 %dst.base, %index
+  %i = uitofp i64 %absolute to double
+  %result = call double @scale(double %i, double %value)
+  store double %result to %dst
+  ret void
+}
+
+define llo @boot() {
+  %x = alloc double 8 across all
+  %h = fadd double 0.0, 0.125
+  %t = launch @scale.each(%x, %h)
+  wait %t
+  %w = borrow.window read %x on 2
+  %m.field, %m = reduce.maximum double %w on all
+  close %w
+  print double %m.field
+  release %x
+  ret void
+}

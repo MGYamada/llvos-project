@@ -18,7 +18,7 @@ constexpr auto callTable = "llvos.calls.v1";
 }
 
 std::string pack(const Program &program) {
-    return "LLVOS|1|" + std::string(program.kind()) + "|" + spec(program.policy).tag + "|" +
+    return std::string(LLVOS_IMAGE_PREFIX) + spec(program.policy).tag + "|" +
            std::to_string(program.image.size()) + "|" + program.image;
 }
 
@@ -46,8 +46,9 @@ Program unpack(std::string_view bytes) {
         return part;
     };
     if (field() != "LLVOS") invalid("missing signature");
-    if (field() != "1") invalid("unsupported container version");
-    const auto kind = field(), policy = field(), size = field();
+    if (field() != "IMAGE" || field() != std::to_string(LLVOS_GENERATION) ||
+        field() != std::to_string(LLVOS_IMAGE)) invalid("unsupported generation or Image version");
+    const auto policy = field(), size = field();
     std::optional<Policy> selection;
     for (const auto &p : policies)
         if (policy.size() == 1 && policy.front() == p.tag) selection = p.value;
@@ -56,7 +57,7 @@ Program unpack(std::string_view bytes) {
     if (bytes.find('\0') != bytes.npos) invalid("embedded zero byte");
     checkDepth(bytes);
     Program program{std::string(bytes), *selection};
-    if (kind != program.kind())
+    if (!program.isTemplate())
         invalid("wrong program kind");
     return program;
 }

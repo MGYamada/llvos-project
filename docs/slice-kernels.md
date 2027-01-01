@@ -37,7 +37,7 @@ occupy disjoint parts of one allocation, with different physical owners.
 and `x + 3y = 7`. Two floating windows add the diagonal corrections to
 an all-ones matrix. A slice kernel reads each row and computes the next
 iterate and squared residuals. The boot loop exchanges the input and
-output regions with two `phi` instructions. After `window.sum f64 %r on all`
+output regions with two `phi` instructions. After `reduce.fadd double %r on all`
 it releases the field and takes the square root of the uniform register.
 
 ```sh
@@ -53,36 +53,39 @@ the chosen parameters do not converge.
 ## Signature and indexing
 
 ```llvm
-define kernel @scaled(read f64 %src, write f64 %dst, add f64 %grad, f64 %alpha) {
-  %x = load f64 %src, %index
-  %y = fmul f64 %x, %alpha
-  store f64 %y to %dst
-  accumulate f64 %x to %grad
+define kernel @scaled(read double %src, write double %dst, add double %grad, double %alpha) {
+  %x = load double %src, %index
+  %y = fmul double %x, %alpha
+  store double %y to %dst
+  accumulate double %x to %grad
   ret void
 }
 ```
 
-Given suitable live views and a uniform `f64` register `%rate`, launch
+Given suitable live views and a uniform `double` register `%rate`, launch
 the kernel in a boot block.
 
 ```llvm
-  %ticket = launch @scaled(read f64 %x, write f64 %y, add f64 %d, f64 %rate)
+  %ticket = launch @scaled(%x, %y, %d, %rate)
   wait %ticket
 ```
 
-* Match the argument count, order, mode and element type exactly. Each
-  slice can have type `i64`, `f32` or `f64`. Use an allocation or a view
-  obtained from `split`. Input lengths may differ. Supply at least one
-  mutable argument. All mutable arguments must have the same length.
-* One optional final scalar can be a literal or a dominating register of
-  the declared type, including a matching [boot parameter](control.md#boot-parameters).
-  A rank-dependent scalar is rejected. Each rank evaluates this argument
-  for the current invocation, including on a loop back edge.
-* `%index` is the zero-based **relative** output index. For a length of
-  `L` it ranges over `[0, L)`. `%src.len` and `%dst.len` are `i64` lengths
-  in elements. Every slice has a length register. In a split view the
-  first visible element is at offset zero. The existing element worker
-  form `launch @f(i64 %index) write %a` keeps its absolute index.
+* Declare the type and mode once in the kernel signature. Pass slice
+  names in declaration order, followed by the scalar operands.
+  Each slice has type `i64`, `float` or `double`. Inputs may have different
+  lengths. Supply at least one mutable argument. All outputs have equal length.
+* Each scalar can be a literal or a dominating uniform register, including
+  a [boot parameter](control.md#boot-parameters). Every invocation captures
+  all these values again, including on a loop back edge.
+* `%index` is the zero-based relative output index. In a view of length
+  `L` it ranges over `[0, L)`. Every slice has `.len` and `.base` registers
+  in element units. For a split at 4 in an eight-element region, a launch
+  writing the right slice has indices 0–3 and `%dst.base` equal to 4.
+  Compute `%i = add i64 %dst.base, %index` for the absolute index.
+* `load.offset TYPE %src, -1` and `load.offset TYPE %src, 1` read an
+  adjacent element of a `read` slice, with zero beyond the slice ends.
+  A same-index or adjacent read can be served by local fragments and
+  their required halo. General indexed reads can require a full replica.
 * `load TYPE %src, OFFSET` accepts an `i64` literal or register. The
   offset must be below `%src.len`. There are no raw pointers or implicit
   reads outside the declared view.
@@ -96,12 +99,38 @@ the kernel in a boot block.
   are outside this interface. Compute a reduction over the input elements
   inside one lane when several input elements contribute to one output.
 
+## Two-dimensional indexing
+
+Declare a row-major shape on the kernel parameter. The launch passes the
+ordinary slice. For example, to transpose a 2-by-4 input, use
+
+```llvm
+define kernel @transpose(read double %a shape [2, 4], write double %b shape [4, 2]) {
+  %x = load double %a, [%b.col, %b.row]
+  store double %x to %b
+  ret void
+}
+```
+
+Both dimensions must be positive integer literals. Their product must
+fit the region limit and match the length of the supplied slice, including
+after binding a boot parameter. A shaped `write` or `add` parameter provides
+`%b.row` and `%b.col` from its own column count and the relative `%index`.
+The ordinary flat load remains available.
+
+A two-dimensional load checks both coordinates as unsigned `i64` before
+forming the linear offset. On the input above, `[0, 4]` fails at column 4
+even though flat index 4 is valid. Shapes leave the contiguous loan,
+placement and eight-byte slot size unchanged. See
+[matmul-2d.llo](../examples/matmul-2d.llo) for a rectangular product.
+
 ## Ownership and publication
 
 | Mode | Permitted operation | Access to overlapping ranges while live |
 | --- | --- | --- |
 | `read` | Indexed `load` | Other readers |
 | `write` | `store TYPE VALUE to %dst` | Exclusive |
+| `inout` | Load the current element at `%index`, then store its replacement | Exclusive |
 | `add` | `accumulate TYPE VALUE to %dst` | Other kernel additions in the same epoch |
 
 The call acquires one loan per slice. A single `wait` returns them as a
@@ -122,13 +151,12 @@ using the other over an overlapping range.
 ## Execution and failure
 
 The [CPU adapter](../native/Slice.cpp) assigns each lane to the owner of
-the first mutable argument. It broadcasts read fragments in logical
-order, in chunks of at most 65,536 words. A rank with work holds one
-dense copy of each input during computation. Idle ranks still participate
-with a bounded receive buffer. Each scalar occupies an eight-byte slot.
-For very large inputs this replication can dominate memory. Use the
-existing element and neighbor forms for operations that need only local
-words and halos.
+the first mutable argument. For same-index and adjacent reads the
+runtime transfers only required fragments and halos, taking the logical
+slice bounds into account. More general reads can broadcast input
+fragments in logical order in chunks of at most 65,536 words. For these
+reads a rank with work keeps a dense local copy, while idle ranks use a
+bounded receive buffer. Each scalar occupies an eight-byte slot.
 
 The generated [LLVM function](../LLVOS/Kernel/Emit.lean) checks every load
 and divisor before performing the operation. Each lane has a limit of
@@ -142,7 +170,7 @@ conditions independently.
 Results stay packed on their owning ranks until `wait`. Only a secondary
 output whose shard layout differs from the first requires redistribution.
 Temporary snapshots, staging buffers and MPI storage are outside the
-[arena budgets](llo.md#launch-policy). The v0.1.x backend executes these
+[arena budgets](llo.md#launch-policy). The current backend executes these
 kernels on CPUs. The offline device emitter rejects unsupported kernels.
 
 ## Inspection and replay
@@ -150,7 +178,7 @@ kernels on CPUs. The offline device emitter rejects unsupported kernels.
 `llvos --inspect FILE SIZE RANK` shows the signature, source line when
 available, assigned PIDs, loans and `@sliceN` symbol. In JSON a kernel
 call has `operation` equal to `kernel`, a null `worker` and a `kernel`
-object with `name`, `params` and `uniform`. Optional call names do not
+object with `name`, `params` and a `uniform` array of scalar types. Optional call names do not
 participate in admission. [JIT observations](toolchain.md#inspecting-a-distributed-program)
 include the pass activity on the generated function.
 

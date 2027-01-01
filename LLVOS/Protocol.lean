@@ -140,6 +140,7 @@ inductive Step (Links Root : Type) where
   | fieldAdd (dest left right : Nat)
   | fpField (dest left right : Nat) (ty : ScalarType) (op : FieldOp)
   | fpReduce (dest src : Nat) (ty : ScalarType)
+  | reduceMax (dest src : Nat) (ty : ScalarType)
   | print (field : Nat)
   | release (field : Nat)
   | memory (action : MemoryOp)
@@ -269,6 +270,7 @@ def Direct.projectStep (d : Direct S n) (r : Fin n) : GlobalStep S → LocalStep
   | .world c => .world (d.collective c)
   | .fieldAdd dest a b => .fieldAdd dest a b
   | .fpField dest a b ty op => .fpField dest a b ty op
+  | .reduceMax dest src ty => .reduceMax dest src ty
   | .fpReduce dest src ty => .fpReduce dest src ty
   | .print site => .print site
   | .release site => .release site
@@ -276,7 +278,7 @@ def Direct.projectStep (d : Direct S n) (r : Fin n) : GlobalStep S → LocalStep
 
 def Plan.project (p : Plan S n) (r : Fin n) : Projection :=
   let pids := (p.transport.placement.fiber r).map p.transport.index
-  let rounds := if p.steps.any (· matches .fpReduce ..) then
+  let rounds := if p.steps.any (· matches .fpReduce .. | .reduceMax ..) then
       pairRounds p.nodes p.owner r pids else #[]
   ⟨pids, p.steps.map (p.transport.projectStep r), p.types, rounds, (p.owner 0).val⟩
 
@@ -390,7 +392,7 @@ private def roots {α : Type} (ops : List Op) (node : Nat → α) : Nat → α :
     match op with
     | .memory (.borrow id w) =>
       if let .one pid := w.user then users := users.insert id pid
-    | .memory (.sum id dest) => users := users.insert dest (users[id]?.getD 0)
+    | .memory (.sum id dest) | .memory (.maximum id dest) => users := users.insert dest (users[id]?.getD 0)
     | _ => pure ()
   return fun site => node (users[site]?.getD 0)
 
@@ -410,6 +412,7 @@ private def bindStep (root : Nat → S.Node) (exchange : Option (Direction → P
   | .wait id t dest => .ok (.world (.join id t dest))
   | .fieldAdd id a b => .ok (.fieldAdd id a b)
   | .fpField id a b ty op => .ok (.fpField id a b ty op)
+  | .reduceMax id src ty => .ok (.reduceMax id src ty)
   | .fpReduce id src ty => .ok (.fpReduce id src ty)
   | .reduce id src => .ok (.world (.sum id src (root id)))
   | .broadcast id src => .ok (.world (.broadcast id src (root src)))
@@ -479,6 +482,7 @@ def bind (p : CheckedProgram) (n : Nat) :
   | .world (.broadcast site input _) => .broadcast site input
   | .fieldAdd dest a b => .fieldAdd dest a b
   | .fpField dest a b ty op => .fpField dest a b ty op
+  | .reduceMax dest src ty => .reduceMax dest src ty
   | .fpReduce dest src ty => .fpReduce dest src ty
   | .print field => .print field
   | .release field => .release field

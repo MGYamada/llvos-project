@@ -59,7 +59,7 @@ the numeric IR. The straight-line interpreter, specializer and LLVM emitter requ
 `CheckedProgram`. The raw `Program.decode` function is for data inspection.
 The versioned image stores the numeric IR without Lean proof terms.
 [Scalar validation](../LLVOS/Types.lean) checks the worker registers,
-input and result types, and the high bits of `f32` literals. It reserves
+input and result types, and the high bits of `float` literals. It reserves
 the result type of each ticket at issue time. Waiting out of order
 preserves site types. A typed region's allocation, views, workers and
 one-word loads must agree. Additive windows and shard operations require
@@ -147,7 +147,7 @@ ordered functions of at most 512 projected steps. The same callback table
 and runtime state pass through every part. The optimization pipeline inlines
 the scalar worker into range loops and enables target-specific vectorization.
 JIT callbacks receive the scalar code where needed, with `0` for `i64`,
-`1` for `f32` and `2` for `f64`. A scalar spawn worker receives and returns one 64-bit word. A floating result in a field has the same bits as the worker
+`1` for `float` and `2` for `double`. A scalar spawn worker receives and returns one 64-bit word. A floating result in a field has the same bits as the worker
 result. Each arithmetic instruction rounds separately.
 Each exchange carries the direction and one five-word row per local PID
 in the order PID, source PID, destination PID, receive rank, send rank.
@@ -156,18 +156,18 @@ When [process](protocol-traces.md), [Window](window-traces.md),
 [lifetime](lifetime-traces.md) or [host](multihost.md) recording is enabled,
 ranks agree on a common run identifier before user code.
 
-With `reduce.add … on all`, the ordinary reduction publishes a temporary
-at PID 0. With `window.sum … on all`, the temporary belongs to the
+In a replicated reduction over a field, the temporary belongs to PID 0.
+For a read-window reduction with `on all`, the temporary belongs to the
 borrowing PID. Its owner broadcasts the result with `MPI_Bcast` on World
-using `MPI_UINT32_T` for `f32` and `MPI_UINT64_T` otherwise. The adapter
+using `MPI_UINT32_T` for `float` and `MPI_UINT64_T` otherwise. The adapter
 copies the bits to each member of its local PID table and releases the
 temporary. [CheckedTrace.broadcast](../LLVOS/Protocol/VerifyTrace.lean)
 checks the logical root and relates each publication to the source bits.
 Combined replay checks the window result against the concrete read.
 
 The [adapter](../native/Runtime.cpp) uses World tag 0 and one unsigned
-element per shift message, `MPI_UINT32_T` for `f32` and `MPI_UINT64_T` for
-`f64` and `i64`. Both ends post in increasing logical source
+element per shift message, `MPI_UINT32_T` for `float` and `MPI_UINT64_T` for
+`double` and `i64`. Both ends post in increasing logical source
 order within an exchange. The global issue order distinguishes exchanges
 sharing a tag. Each rank checks spawn joins against its local PID count
 for the target. Exchange joins and recorded spawn joins also sum the counts

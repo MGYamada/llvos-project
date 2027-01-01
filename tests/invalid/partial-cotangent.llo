@@ -1,3 +1,4 @@
+llo 1
 system @uses = ring 3
 
 define llo @boot() {
