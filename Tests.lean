@@ -1305,7 +1305,7 @@ private def testLLO1 : IO Unit := do
   let image ← IO.ofExcept (LLO1.Image.decode src.image.encode)
   let p ← IO.ofExcept ((LLO1.check {image}).mapError toString)
   for size in [1, 3] do
-    ensure ((← IO.ofExcept (LLO1.reference p size [])) == some 4) "LLO 1 reference result"
+    ensure ((← IO.ofExcept (LLO1.runReference p size [])).results == #[4]) "LLO 1 reference result"
   let parameterized := sample.replace "@run() system 2" "@run(i64 %P) system %P"
   let dynamic ← IO.ofExcept (admit (parameterized.replace "alloc i64 4" "alloc i64 %P"))
   let (logical, inputs) ← IO.ofExcept (dynamic.bind 4 ["P=8"])
@@ -1315,7 +1315,21 @@ private def testLLO1 : IO Unit := do
   rejects (admit (sample.replace "wait %t" "release %x")) "outstanding mutable borrow"
   rejects (admit (sample.replace "release %x" "%y = alloc i64 %r")) "known at startup"
   let wrapped ← IO.ofExcept (admit (sample.replace "add i64 %index, 1" "add i64 -1, 1"))
-  ensure ((← IO.ofExcept (LLO1.reference wrapped 2 [])) == some 0) "LLO 1 i64 wrapping"
+  ensure ((← IO.ofExcept (LLO1.runReference wrapped 2 [])).results == #[0]) "LLO 1 i64 wrapping"
+  let carry ← IO.ofExcept (admit (← IO.FS.readFile "examples/llo1-carry.llo"))
+  let carried ← IO.ofExcept (LLO1.runReference carry 4 ["n=3"])
+  ensure (carried.results == #[3, 8]) "simultaneous phi region swaps and phi ticket"
+  let seq ← IO.ofExcept (admit (← IO.FS.readFile "examples/llo1-wait.llo"))
+  for (order, expected) in [("1", 16), ("0", 8)] do
+    let out ← IO.ofExcept (LLO1.runReference seq 3 ["a=[8]", "b=[7]", "first=" ++ order])
+    ensure (out.error == some "kernel failed at wait: output index 0: load out of bounds" &&
+      out.arrays[0]! == #[expected] && out.arrays[1]! == #[7]) "only successful waits publish"
+  let reverse ← IO.ofExcept (admit (← IO.FS.readFile "examples/llo1-reverse.llo"))
+  let rev ← IO.ofExcept (LLO1.runReference reverse 3 ["data=[3,7,4,1]"])
+  ensure (rev.arrays == #[#[1,4,7,3]]) "mutable load sees the pre-launch snapshot"
+  for access in ABI.Access.all do
+    ensure (ABI.header.contains s!"LLVOS_ACCESS_{access.name.toUpper} {access.code}\n")
+      "generated permission tag"
   IO.println "LLO 1 binding, Image re-admission, linear tickets and reference execution passed"
 
 def main : IO Unit := do

@@ -32,6 +32,8 @@ private def library (path : String) : IO (Except Diagnostic String) := do
 structure Options where
   entry : Option String := none
   libraries : Array String := #[]
+  limit : Option Nat := none
+  dumpArrays : Bool := false
 
 def options (args : List String) : Except String (Options × List String) := do
   let mut opts : Options := {}
@@ -43,7 +45,16 @@ def options (args : List String) : Except String (Options × List String) := do
       opts := {opts with entry := some (if name.startsWith "@" then name else "@" ++ name)}
     else if arg.startsWith "--link-llvm=" then
       opts := {opts with libraries := opts.libraries.push (arg.drop "--link-llvm=".length).toString}
+    else if arg.startsWith "--kernel-limit=" then
+      if opts.limit.isSome then throw "duplicate --kernel-limit"
+      let some n := decimalNat? (arg.drop "--kernel-limit=".length).toString |
+        throw "invalid kernel execution limit"
+      unless n > 0 && n < 2^63 do throw "invalid kernel execution limit"
+      opts := {opts with limit := some n}
+    else if arg == "--dump-arrays" then opts := {opts with dumpArrays := true}
     else rest := rest.push arg
+  if (opts.limit.isSome || opts.dumpArrays) && rest[0]? != some "--run-ref" then
+    throw "--kernel-limit and --dump-arrays require --run-ref or an Image runner"
   return (opts, rest.toList)
 
 def compile (path : String) (bytes : ByteArray) (opts : Options) :

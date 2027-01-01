@@ -20,7 +20,7 @@ private def usage := version ++ "\n\n" ++
   "  llvos FILE.ll [-o OUTPUT] (host executable, matching LLVM tools)\n" ++
   "  llvos --check FILE.llo|- [--llvos-arg=NAME=VALUE]... [--json]\n" ++
   "  llvos --inspect FILE [SIZE RANK [--jit-dump DIR]] [--llvos-arg=NAME=VALUE] [--json]\n" ++
-  "  llvos --run-ref FILE.llo SIZE [--llvos-arg=NAME=VALUE]\n" ++
+  "  llvos --run-ref FILE.llo SIZE [--llvos-arg=NAME=VALUE]... [--kernel-limit=N] [--dump-arrays]\n" ++
   "  llvos --emit-protocol FILE.llo SIZE RANK\n" ++
   "  llvos --check-protocol-trace FILE.llo SIZE DIRECTORY\n" ++
   "  llvos --emit-windows FILE.llo SIZE RANK\n" ++
@@ -226,7 +226,11 @@ private def run (args : List String) (params : Array String) (opts : LLO1.Option
     let bytes ← readBytes file
     if explicit || LLO1.isModule bytes then
       let (_, p) ← compile file bytes
-      if let some v ← IO.ofExcept (LLO1.reference p size bindings) then printResult (toString v)
+      let out ← IO.ofExcept (LLO1.runReference p size bindings (opts.limit.getD ABI.defaultLimit))
+      if opts.dumpArrays then
+        for line in LLO1.formatArrays p out do printResult line
+      if let some msg := out.error then throw <| IO.userError msg
+      if !out.results.isEmpty then printResult (LLO1.formatResults p out.results)
       return
     let rows ← match ← prepareInput (← decodeInput file bytes) params with
       | .llo p => IO.ofExcept (Reference.run p size)
@@ -270,7 +274,7 @@ private def run (args : List String) (params : Array String) (opts : LLO1.Option
     let bytes ← readBytes file
     if explicit || LLO1.isModule bytes then
       let (_, p) ← compile file bytes
-      let (ir, _, _) ← IO.ofExcept (LLO1.specialize p size r bindings)
+      let (ir, _) ← IO.ofExcept (LLO1.specialize p size r bindings)
       IO.ofExcept ((← Reader.check ir.toUTF8).mapError toString)
       return ← printResult ir
     let ir ← Targets.rankIR (← prepareInput (← decodeInput file bytes) params) size r

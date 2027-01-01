@@ -170,17 +170,18 @@ add_custom_command(OUTPUT "${llo1_header}"
   COMMAND "${LAKE}" env lean --run scripts/EmitABI.lean "${llo1_header}"
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   DEPENDS llvos LLVOS/ABI.lean scripts/EmitABI.lean VERBATIM)
-add_library(llo1_cpu OBJECT native/LLO1.cpp "${llo1_header}")
+add_library(llo1_cpu STATIC native/LLO1.cpp native/LLO1Arrays.cpp native/LLO1Runtime.cpp "${llo1_header}")
+add_library(llo1_main OBJECT native/LLO1Main.c)
 target_compile_features(llo1_cpu PRIVATE cxx_std_17)
 target_compile_options(llo1_cpu PRIVATE -Wall -Wextra)
-target_include_directories(llo1_cpu PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_include_directories(llo1_cpu PUBLIC "${CMAKE_BINARY_DIR}/generated" native/include)
 target_include_directories(llo1_cpu SYSTEM PRIVATE "${LLVM_INCLUDES}" "${LEAN_PREFIX}/include")
 target_link_libraries(llo1_cpu PRIVATE MPI::MPI_C)
 set(llo1_flags ${run_flags})
 list(REMOVE_ITEM llo1_flags "$<TARGET_FILE:llvos_runtime>")
 add_custom_command(OUTPUT "${tool_bin}/llvos-image"
-  COMMAND "${leanc}" $<TARGET_OBJECTS:llo1_cpu> ${llo1_flags} -o "${tool_bin}/llvos-image"
-  DEPENDS llvos llo1_cpu $<TARGET_OBJECTS:llo1_cpu> ${lean_archives}
+  COMMAND "${leanc}" $<TARGET_OBJECTS:llo1_main> "$<TARGET_FILE:llo1_cpu>" ${llo1_flags} -o "${tool_bin}/llvos-image"
+  DEPENDS llvos llo1_cpu llo1_main $<TARGET_OBJECTS:llo1_main> ${lean_archives}
   COMMAND_EXPAND_LISTS VERBATIM)
 add_custom_target(llvos_image ALL DEPENDS "${tool_bin}/llvos-image")
 install(PROGRAMS "${tool_bin}/llvos-image" DESTINATION bin COMPONENT Runtime)
@@ -253,9 +254,11 @@ install(PROGRAMS "${tool_bin}/llvos-tool" "${tool_bin}/llvos-run"
   DESTINATION "${llvos_home}/bin" COMPONENT Runtime)
 install(PROGRAMS "${lean_cli}" DESTINATION "${llvos_home}/bin" RENAME llvos-cli COMPONENT Runtime)
 install(FILES "${CMAKE_BINARY_DIR}/llvos.llvm" DESTINATION "${llvos_home}" COMPONENT Runtime)
-install(TARGETS llvos_runtime ARCHIVE DESTINATION "${llvos_home}" COMPONENT SDK)
+install(FILES native/include/llvos/llo1.h "${llo1_header}" DESTINATION include/llvos COMPONENT SDK)
+install(TARGETS llo1_cpu llvos_runtime ARCHIVE DESTINATION "${llvos_home}" COMPONENT SDK)
 install(FILES ${lean_archives} DESTINATION "${llvos_home}" COMPONENT SDK)
 install(FILES examples/hello.llo examples/profile.llo examples/parameters.llo examples/llo1-step.llo
+  examples/llo1-reverse.llo examples/llo1-wait.llo examples/llo1-carry.llo
   examples/device.llo examples/device-split.llo examples/device-llvm.llo DESTINATION share/llvos/examples COMPONENT SDK)
 
 set(installed_flags "")
@@ -295,6 +298,17 @@ if(BUILD_TESTING)
   add_test(NAME llo1 COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/llo1.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
   set_tests_properties(llo1 PROPERTIES TIMEOUT 180)
+  add_library(llo1_api_client OBJECT tests/llo1_api.c)
+  target_link_libraries(llo1_api_client PRIVATE MPI::MPI_C llo1_cpu)
+  add_custom_command(OUTPUT "${tool_bin}/llo1-api-test"
+    COMMAND "${leanc}" $<TARGET_OBJECTS:llo1_api_client> "$<TARGET_FILE:llo1_cpu>" ${llo1_flags}
+      -o "${tool_bin}/llo1-api-test"
+    DEPENDS llvos llo1_cpu llo1_api_client $<TARGET_OBJECTS:llo1_api_client> ${lean_archives}
+    COMMAND_EXPAND_LISTS VERBATIM)
+  add_custom_target(llo1_api_test ALL DEPENDS "${tool_bin}/llo1-api-test")
+  add_test(NAME llo1_ownership COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/llo1_ownership.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
+  set_tests_properties(llo1_ownership PROPERTIES TIMEOUT 240)
   add_test(NAME version COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/version.py" "${PROJECT_VERSION}" "${tool_bin}" "${LLVM_VERSION}")
   add_test(NAME installation COMMAND "${Python3_EXECUTABLE}" -B

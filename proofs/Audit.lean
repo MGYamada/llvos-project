@@ -14,6 +14,7 @@ import LLVOS.Window.VerifyTrace
 import LLVOS.Specialize
 import LLVOS.SSA.Attributes
 import LLVOS.SSA.Sound
+import LLVOS.LLO1.Sound
 import LLVOS.Control.Linear
 import LLVOS.Control.Names
 import LLVOS.Control.Replay
@@ -390,3 +391,11 @@ import LLVOS.Device.Ownership
 #print axioms LLVOS.Control.Rights.reorder
 #print axioms LLVOS.Control.Replay.Matched.agreement
 #print axioms LLVOS.Control.Replay.Matched.private_agreement
+#print axioms LLVOS.LLO1.Linear.exclusive
+#print axioms LLVOS.LLO1.Linear.sameReduction
+#print axioms LLVOS.LLO1.Linear.wait_consumes
+#print axioms LLVOS.LLO1.Linear.no_double_wait
+#print axioms LLVOS.LLO1.Linear.returned
+#print axioms LLVOS.LLO1.Ref.split_partition
+#print axioms LLVOS.LLO1.Ref.staged_private
+#print axioms LLVOS.LLO1.Ref.failed_wait

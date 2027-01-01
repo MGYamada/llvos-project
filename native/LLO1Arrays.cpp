@@ -1,0 +1,194 @@
+// Caller buffers and logical intervals. Only offsets, counts and typed
+// element bytes are communicated. Host pointers always remain local.
+#include "LLO1Runtime.hpp"
+#include <lean/lean.h>
+#include <charconv>
+#include <cstdio>
+#include <sstream>
+#include <stdexcept>
+
+extern "C" lean_object *llvos_llo1_part(uint32_t, lean_object *);
+
+namespace llvos::cpu {
+
+std::string format(unsigned type, Word bits) {
+    if (type != LLVOS_FLOAT && type != LLVOS_DOUBLE) return std::to_string(bits);
+    char hex[24];
+    std::snprintf(hex, sizeof(hex), "f0x%0*llx", type == LLVOS_FLOAT ? 8 : 16,
+                  static_cast<unsigned long long>(bits));
+    return hex;
+}
+
+void Runtime::configure(const std::string &layout, const char *option) {
+    std::istringstream stream(layout);
+    size_t count = 0, outputs = 0;
+    stream >> processes >> count >> outputs;
+    params.resize(count);
+    resultTypes.resize(outputs);
+    results.resize(outputs);
+    for (auto &type : resultTypes) stream >> type;
+    for (auto &a : params) {
+        stream >> a.name >> a.type >> a.access >> a.value >> a.whole;
+        if (!a.whole || !a.value) continue;
+        const auto w = width(a.type);
+        if (!rank) a.buffers.emplace_back(a.value*w);
+        for (Word i = 0; i < a.value; ++i) {
+            Word x = 0;
+            stream >> x;
+            if (!rank) write(a.buffers.back().data() + i*w, w, x);
+        }
+        if (!rank) a.parts.push_back({0, a.value, a.buffers.back().data()});
+    }
+    if (!stream || !processes) throw std::runtime_error("invalid checked launch metadata");
+    if (!option) return;
+    const auto end = option + std::strlen(option);
+    for (;;) {
+        int id = -1;
+        auto r = std::from_chars(option, end, id);
+        if (r.ec != std::errc{} || id < 0 || id >= ranks || placement.size() >= processes)
+            throw std::runtime_error("invalid LLVOS_PLACEMENT");
+        placement.push_back(id);
+        if (r.ptr == end) break;
+        if (*r.ptr != ',') throw std::runtime_error("invalid LLVOS_PLACEMENT");
+        option = r.ptr + 1;
+    }
+    if (placement.size() != processes) throw std::runtime_error("placement length differs from system count");
+}
+
+void Runtime::bind(const llvos_call &call) {
+    size_t count = 0;
+    for (auto &p : params) {
+        if (p.access == LLVOS_ACCESS_SCALAR) continue;
+        ++count;
+        const llvos_array *a = nullptr;
+        for (size_t i = 0; i < call.array_count; ++i)
+            if (p.name == call.arrays[i].name) a = &call.arrays[i];
+        if (!a || p.whole || p.value != a->length || p.access != a->access || p.type != a->type ||
+            (a->part_count && !a->parts))
+            throw std::runtime_error("external array signature mismatch");
+        if (a->part_count) p.parts.assign(a->parts, a->parts + a->part_count);
+    }
+    if (count != call.array_count || results.size() != call.result_count ||
+        (call.result_count && !call.results))
+        throw std::runtime_error("invalid array or result count");
+}
+
+void Runtime::addPart(const std::string &description) {
+    const auto eq = description.find('='), colon = description.find(':');
+    if (eq == std::string::npos || colon == std::string::npos || colon <= eq + 1)
+        throw std::runtime_error("expected --llvos-part=NAME=START:[VALUES]");
+    const auto name = description.substr(0, eq);
+    auto it = std::find_if(params.begin(), params.end(), [&](auto &p) { return p.name == name; });
+    if (it == params.end() || it->access == LLVOS_ACCESS_SCALAR || it->whole)
+        throw std::runtime_error("part requires a separate array length argument");
+    Word start = 0;
+    auto end = description.data() + colon;
+    auto parsed = std::from_chars(description.data() + eq + 1, end, start);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        throw std::runtime_error("invalid external interval offset");
+    auto res = llvos_llo1_part(it->type, lean_mk_string(end+1));
+    std::string text(lean_string_cstr(lean_ctor_get(res, 0)));
+    bool ok = lean_obj_tag(res);
+    lean_dec_ref(res);
+    if (!ok) throw std::runtime_error(text);
+    std::istringstream input(text);
+    const auto w = width(it->type);
+    auto &data = it->buffers.emplace_back();
+    Word v;
+    while (input >> v) {
+        size_t n = data.size();
+        data.resize(n+w);
+        write(data.data()+n, w, v);
+    }
+    it->parts.push_back({start, data.size()/w, data.data()});
+}
+
+bool Runtime::importArrays() {
+    if (!prepare([&] {
+        struct Memory { uintptr_t first, last; bool writable; };
+        std::vector<Memory> regions;
+        for (auto &p : params) {
+            if (p.access == LLVOS_ACCESS_SCALAR) continue;
+            const auto w = width(p.type);
+            for (const auto &part : p.parts) {
+                if (!part.data || !part.count || part.start > p.value || part.count > p.value - part.start)
+                    throw std::runtime_error("invalid interval");
+                const auto first = reinterpret_cast<uintptr_t>(part.data);
+                if (part.count > (UINTPTR_MAX - first)/w)
+                    throw std::runtime_error("invalid buffer length");
+                Memory m{first, first + part.count*w, p.access == LLVOS_ACCESS_MUT};
+                for (auto &r : regions)
+                    if ((m.writable || r.writable) && m.first < r.last && r.first < m.last)
+                        throw std::runtime_error("mutable alias");
+                regions.push_back(m);
+            }
+            p.assembled.resize(p.value*w);
+            p.handle = create(p.value, p.type, 0);
+            p.root = p.handle->root;
+        }
+    })) {
+        error = "invalid external interval, mutable alias or buffer allocation failure";
+        return false;
+    }
+
+    for (auto &p : params) {
+        if (p.access == LLVOS_ACCESS_SCALAR) continue;
+        struct Range { Word start, count, local; int rank; };
+        std::vector<Range> intervals;
+        for (int root = 0; root < ranks; ++root) {
+            Word n = p.parts.size();
+            MPI_Bcast(&n, 1, MPI_UINT64_T, root, comm);
+            if (!prepare([&] { intervals.reserve(intervals.size()+n); })) {
+                error = "interval allocation failed";
+                return false;
+            }
+            for (Word i = 0; i < n; ++i) {
+                Word coords[2] = {};
+                if (root == rank) {
+                    coords[0] = p.parts[i].start;
+                    coords[1] = p.parts[i].count;
+                }
+                MPI_Bcast(coords, 2, MPI_UINT64_T, root, comm);
+                intervals.push_back({coords[0], coords[1], i, root});
+            }
+        }
+        std::sort(intervals.begin(), intervals.end(), [](const Range &a, const Range &b) {
+            return a.start < b.start;
+        });
+        Word end = 0;
+        for (auto &part : intervals) {
+            if (part.start != end) {
+                error = "external intervals overlap or leave a gap";
+                return false;
+            }
+            end += part.count;
+        }
+        if (end != p.value) {
+            error = "external intervals do not cover the whole array";
+            return false;
+        }
+        const auto w = width(p.type);
+        for (auto &part : intervals) {
+            auto *dst = p.assembled.data() + part.start*w;
+            if (part.rank == rank) std::memcpy(dst, p.parts[part.local].data, part.count*w);
+            broadcast(dst, part.count*w, part.rank);
+        }
+        commit(*p.handle, p.assembled);
+    }
+    return true;
+}
+
+// Split pieces need not be merged by a caller. Root storage survives
+// regardless of which handles are still live at return or on failure.
+void Runtime::exportArrays() {
+    for (auto &p : params) {
+        if (p.access != LLVOS_ACCESS_MUT) continue;
+        Slice full{p.root, 0, p.value, {}, 0};
+        gather(full, p.assembled, true);
+        const size_t w = width(p.type);
+        for (auto &part : p.parts)
+            std::memcpy(part.data, p.assembled.data()+part.start*w, part.count*w);
+    }
+}
+
+} // namespace llvos::cpu

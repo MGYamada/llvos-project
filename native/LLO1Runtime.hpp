@@ -1,0 +1,129 @@
+#pragma once
+#include "llvos/llo1.h"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace llvos::cpu {
+
+using Word = uint64_t;
+using Byte = unsigned char;
+using Bytes = std::vector<Byte>;
+using Entry = uint32_t (*)(void *, Word *, void **);
+using Kernel = uint32_t (*)(Word, const Word *, const Byte *const *, Word *, Word *);
+
+inline size_t width(unsigned type) {
+    return type == LLVOS_FLOAT ? 4 : type == LLVOS_DOUBLE ? 8 : type / 8;
+}
+
+inline Word read(const Byte *p, size_t n) {
+    Word v = 0;
+    std::memcpy(&v, p, n);
+    return v;
+}
+
+inline void write(Byte *p, size_t n, Word v) {
+    std::memcpy(p, &v, n);
+}
+
+struct World {
+    MPI_Comm comm;
+    int rank, ranks;
+    explicit World(MPI_Comm comm) : comm(comm) {
+        MPI_Comm_rank(comm, &rank);
+        MPI_Comm_size(comm, &ranks);
+    }
+
+    bool unanimous(bool ok) const {
+        int local = ok, all = 0;
+        MPI_Allreduce(&local, &all, 1, MPI_INT, MPI_MIN, comm);
+        return all;
+    }
+
+    template<class F> bool prepare(F &&fn) const {
+        bool ok = true;
+        try { fn(); } catch (...) { ok = false; }
+        return unanimous(ok);
+    }
+
+    bool same(const std::string &local) const;
+    void broadcast(Byte *ptr, size_t bytes, int owner) const;
+};
+
+struct Chunk {
+    Word start;
+    Bytes bytes;
+};
+
+struct Storage {
+    Word length;
+    unsigned type;
+    std::vector<Chunk> chunks;
+    Byte *at(Word index);
+};
+
+struct Slice {
+    std::shared_ptr<Storage> root;
+    Word start, length;
+    // Private provisional results never replace a committed chunk at launch.
+    Bytes staged;
+    size_t pending = 0;
+};
+
+struct Ticket {
+    std::vector<Slice *> targets;
+    Word index = UINT64_MAX;
+    uint32_t fault = 0;
+};
+
+struct Parameter {
+    std::string name;
+    unsigned type, access;
+    Word value; // Slice length or scalar bits
+    bool whole;
+    std::vector<Bytes> buffers;
+    std::vector<llvos_part> parts;
+    std::shared_ptr<Storage> root;
+    Slice *handle = nullptr;
+    Bytes assembled; // Also used for writeback to the caller's partition
+};
+
+struct Runtime : World {
+    using World::World;
+    Word processes = 0, limit = LLVOS_DEFAULT_LIMIT;
+    std::vector<int> placement;
+    std::vector<Parameter> params;
+    std::vector<unsigned> resultTypes;
+    std::vector<Word> results;
+    std::unordered_map<Slice *, std::unique_ptr<Slice>> slices;
+    std::unordered_map<Ticket *, std::unique_ptr<Ticket>> tickets;
+    const char *error = nullptr;
+    Word failedIndex = UINT64_MAX;
+    uint32_t fault = 0;
+
+    void configure(const std::string &layout, const char *placement);
+    void bind(const llvos_call &call);
+    void addPart(const std::string &description);
+    bool importArrays();
+    void exportArrays();
+    int execute(Entry entry);
+    std::string message() const;
+
+    int host(Word pid) const {
+        return placement.empty() ? static_cast<int>(pid % ranks) : placement[pid];
+    }
+    int owner(Word length, Word index) const;
+    Slice *view(std::shared_ptr<Storage> root, Word start, Word length);
+    Slice *create(Word length, unsigned type, Word initial);
+    void gather(Slice &slice, Bytes &out, bool fromMemory);
+    void commit(const Slice &slice, const Bytes &in);
+};
+
+std::string format(unsigned type, Word bits);
+
+} // namespace llvos::cpu

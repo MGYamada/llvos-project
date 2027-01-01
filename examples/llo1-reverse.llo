@@ -1,0 +1,15 @@
+llo 1
+
+; Each lane sees the entire borrowed slice as it was at launch.
+define kernel @reverse(&mut [i64] %dst) {
+  %end = sub i64 %dst.len, 1
+  %other = sub i64 %end, %index
+  %old = load i64 %dst, %other
+  ret i64 %old
+}
+
+define llo @run(&mut [i64] %data) system %size {
+  %t = launch @reverse(%data)
+  wait %t
+  ret void
+}

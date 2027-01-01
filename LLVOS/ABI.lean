@@ -12,11 +12,53 @@ def image : Nat := 1
 def trace : Nat := 1
 
 def entry := s!"llvos_entry_v{generation}_{runtime}"
+def defaultLimit : Nat := 1000000
 
-def header : String :=
-  "// Generated from LLVOS/ABI.lean\n#pragma once\n" ++
-  s!"#define LLVOS_GENERATION {generation}\n#define LLVOS_RUNTIME {runtime}\n" ++
-  s!"#define LLVOS_IMAGE {image}\n#define LLVOS_TRACE {trace}\n" ++
-  s!"#define LLVOS_ENTRY_NAME {reprStr entry}\n"
+-- Tags 1..64 describe the exact integer width, including scalar-only widths.
+def floatTag : Nat := 65
+def doubleTag : Nat := 66
+
+inductive Access where
+  | scalar | read | mut | add | mul | smax | smin | umax | umin | max | min
+  deriving DecidableEq, Repr, Inhabited
+
+def Access.names := #["scalar", "read", "mut", "add", "mul", "smax", "smin", "umax", "umin", "max", "min"]
+def Access.all : Array Access := #[.scalar, .read, .mut, .add, .mul, .smax, .smin, .umax, .umin, .max, .min]
+def Access.code (a : Access) : Nat := Access.all.idxOf a
+def Access.name (a : Access) : String := Access.names[a.code]!
+def Access.output (a : Access) : Bool := a != .scalar && a != .read
+def Access.reducing (a : Access) : Bool := a.output && a != .mut
+
+inductive Fault where
+  | bounds | division | shift | limit
+  deriving DecidableEq, Repr, Inhabited
+
+def Fault.all : Array Fault := #[.bounds, .division, .shift, .limit]
+def Fault.names := #["bounds", "division", "shift", "limit"]
+def Fault.messages := #["load out of bounds", "invalid integer division", "invalid shift count",
+  "kernel execution limit exceeded"]
+def Fault.code (f : Fault) : Nat := Fault.all.idxOf f + 1
+def Fault.message (f : Fault) : String := Fault.messages[f.code - 1]!
+
+/-- Slot order for the native callback table passed to the specialized entry. -/
+def callbacks := #["alloc", "external", "split", "merge", "launch", "wait", "load", "release", "status"]
+
+def header : String := Id.run do
+  let mut h := "// Generated from LLVOS/ABI.lean\n#pragma once\n" ++
+    s!"#define LLVOS_GENERATION {generation}\n#define LLVOS_RUNTIME {runtime}\n" ++
+    s!"#define LLVOS_IMAGE {image}\n#define LLVOS_TRACE {trace}\n" ++
+    s!"#define LLVOS_ENTRY_NAME {reprStr entry}\n#define LLVOS_DEFAULT_LIMIT {defaultLimit}\n" ++
+    s!"#define LLVOS_FLOAT {floatTag}\n#define LLVOS_DOUBLE {doubleTag}\n"
+  h := h ++ s!"#define LLVOS_CALLBACK_COUNT {callbacks.size}\n"
+  for name in callbacks, i in [:callbacks.size] do
+    h := h ++ s!"#define LLVOS_OP_{name.toUpper} {i}\n"
+  for a in Access.all do
+    h := h ++ s!"#define LLVOS_ACCESS_{a.name.toUpper} {a.code}\n"
+  for f in Fault.all do
+    h := h ++ s!"#define LLVOS_FAULT_{Fault.names[f.code - 1]!.toUpper} {f.code}\n"
+  h := h ++ "static inline const char *llvos_fault_message(unsigned code) {\n  switch (code) {\n"
+  for f in Fault.all do
+    h := h ++ s!"    case {f.code}: return {reprStr f.message};\n"
+  return h ++ "    default: return \"unknown execution failure\";\n  }\n}\n"
 
 end LLVOS.ABI

@@ -1,6 +1,6 @@
-// CPU runner for checked LLO 1 Images. Only generated code receives
-// callbacks. There is no path from input LLVM text to native execution.
-#include "LLO1ABI.h"
+// CPU runner for checked LLO 1 Images. Only regenerated LLVM receives the
+// runtime callback table. Verification is mandatory at both optimization levels.
+#include "LLO1Runtime.hpp"
 #include <lean/lean.h>
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
@@ -8,154 +8,19 @@
 #include <llvm-c/LLJIT.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/Transforms/PassBuilder.h>
-#include <mpi.h>
-#include <algorithm>
-#include <array>
 #include <charconv>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
-#include <memory>
 #include <stdexcept>
-#include <string>
-#include <vector>
 
 extern "C" {
 lean_object *runtime_initialize_llvos_LLVOS_LLO1_Execute(uint8_t);
 lean_object *llvos_llo1_prepare(lean_object *, uint32_t, uint32_t, lean_object *);
 }
 
+namespace llvos::cpu {
 namespace {
-using Word = uint64_t;
-using Kernel = Word (*)(Word index, Word length, Word old);
-int rank, ranks;
-std::vector<int> placement;
-const char *failure = nullptr;
-
-bool unanimous(bool ok) {
-    int local = ok, all = 0;
-    MPI_Allreduce(&local, &all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    return all;
-}
-
-// No rank starts a different program or takes a different collective path.
-// Vote on sizes before transferring anything, then compare bounded chunks.
-bool same(const std::string &local) {
-    Word length = local.size();
-    MPI_Bcast(&length, 1, MPI_UINT64_T, 0, MPI_COMM_WORLD);
-    if (!unanimous(length == local.size())) return false;
-    std::array<char, 4096> bytes;
-    bool match = true;
-    for (size_t i = 0; i < length; i += bytes.size()) {
-        auto n = std::min(bytes.size(), local.size() - i);
-        if (!rank) std::copy_n(local.data() + i, n, bytes.data());
-        MPI_Bcast(bytes.data(), static_cast<int>(n), MPI_BYTE, 0, MPI_COMM_WORLD);
-        match &= std::equal(bytes.data(), bytes.data() + n, local.data() + i);
-    }
-    return unanimous(match);
-}
-
-void configure(size_t count, const char *option) {
-    if (!option) return;
-    const auto end = option + std::char_traits<char>::length(option);
-    for (;;) {
-        int id = -1;
-        auto r = std::from_chars(option, end, id);
-        if (r.ec != std::errc{} || id < 0 || id >= ranks || placement.size() >= count)
-            throw std::runtime_error("invalid LLVOS_PLACEMENT");
-        placement.push_back(id);
-        if (r.ptr == end) break;
-        if (*r.ptr != ',') throw std::runtime_error("invalid LLVOS_PLACEMENT");
-        option = r.ptr + 1;
-    }
-    if (placement.size() != count) throw std::runtime_error("placement length differs from system count");
-}
-
-int host(Word pid) { return placement.empty() ? static_cast<int>(pid % ranks) : placement[pid]; }
-
-struct Block {
-    Word first;
-    std::vector<Word> values;
-    std::vector<Word> pending;
-};
-
-struct Slice {
-    Word length, processes;
-    std::vector<Block> blocks;
-    bool failed = false;
-};
-
-// Balanced contiguous logical partitions. Only locally owned data is allocated.
-Slice *allocate(Word processes, Word first, Word step, Word length, Word initial) noexcept {
-    if (failure) return nullptr;
-    std::unique_ptr<Slice> slice;
-    if (length && length < (Word{1} << 60)) {
-        try {
-            slice.reset(new Slice{length, processes, {}});
-            const Word q = length / processes, r = length % processes;
-            const Word stride = placement.empty() ? step : 1;
-            for (Word p = placement.empty() ? first : 0; p < std::min(processes, length); p += stride) {
-                if (placement.empty() || host(p) == rank)
-                    slice->blocks.push_back({q*p + std::min(p, r), std::vector<Word>(q + (p < r), initial), {}});
-            }
-        } catch (...) { slice.reset(); }
-    }
-    if (!unanimous(bool(slice))) {
-        failure = "invalid length or allocation failed";
-        return nullptr;
-    }
-    return slice.release();
-}
-
-// The exclusive loan guarantees only one pending ticket per slice. A
-// completed computation cannot publish values until the corresponding wait.
-Slice *launch(Kernel kernel, Slice *s) noexcept {
-    if (failure) return nullptr;
-    try {
-        for (auto &b : s->blocks) {
-            b.pending.resize(b.values.size());
-            for (size_t i = 0; i < b.values.size(); ++i)
-                b.pending[i] = kernel(b.first + i, s->length, b.values[i]);
-        }
-    } catch (...) { s->failed = true; }
-    return s;
-}
-
-void waitTicket(Slice *s) noexcept {
-    if (failure) return;
-    if (!unanimous(!s->failed)) {
-        failure = "kernel failed at wait";
-        return;
-    }
-    for (auto &b : s->blocks) b.values.swap(b.pending);
-}
-
-Word load(Slice *s, Word index) noexcept {
-    if (failure) return 0;
-    if (index >= s->length) {
-        failure = "entry load out of bounds";
-        return 0;
-    }
-    const Word q = s->length / s->processes, r = s->length % s->processes;
-    const Word split = (q + 1) * r;
-    const Word pid = index < split ? index / (q + 1) : r + (index - split) / q;
-    const int owner = host(pid);
-    Word result = 0;
-    if (rank == owner) {
-        auto it = std::upper_bound(s->blocks.begin(), s->blocks.end(), index,
-            [](Word i, const Block &b) { return i < b.first; });
-        const auto &b = *std::prev(it);
-        result = b.values[index - b.first];
-    }
-    MPI_Bcast(&result, 1, MPI_UINT64_T, owner, MPI_COMM_WORLD);
-    return result;
-}
-
-void release(Slice *s) noexcept { delete s; }
-using Entry = Word (*)(decltype(&allocate), decltype(&launch), decltype(&waitTicket),
-                       decltype(&load), decltype(&release));
-
 void check(LLVMErrorRef err) {
     if (!err) return;
     char *why = LLVMGetErrorMessage(err);
@@ -218,33 +83,108 @@ struct Jit {
     }
 };
 
-int run(int argc, char **argv) {
-    Jit jit;
-    Entry entry = nullptr;
-    bool scalar = false;
-    std::string image, args, error;
-    const auto map = std::getenv("LLVOS_PLACEMENT");
-    try {
-        if (argc < 2) throw std::runtime_error("usage: llvos-image IMAGE [-O0|-O2] [--llvos-arg=NAME=VALUE]...");
-        bool optimize = true;
-        for (int i = 2; i < argc; ++i) {
+
+struct Options {
+    std::string image, arguments;
+    std::vector<std::string> parts;
+    const char *placement = nullptr;
+    bool optimize = true, dump = false;
+    Word limit = LLVOS_DEFAULT_LIMIT;
+
+    void add(const std::string &arg) {
+        if (arg.empty() || arg.find('\n') != arg.npos) throw std::runtime_error("invalid argument");
+        if (!arguments.empty()) arguments += '\n';
+        arguments += arg;
+    }
+
+    void parse(int argc, char **argv, const char *embedded, size_t length) {
+        placement = std::getenv("LLVOS_PLACEMENT");
+        const int first = embedded ? 1 : 2;
+        if (argc < first)
+            throw std::runtime_error("usage: llvos-image IMAGE [-O0|-O2] [--llvos-arg=NAME=VALUE]...");
+        bool hasLimit = false;
+        for (int i = first; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "-O0" || arg == "-O2") optimize = arg == "-O2";
-            else if (arg.rfind("--llvos-arg=", 0) == 0 && arg.size() > 12 && arg.find('\n') == arg.npos) {
-                if (!args.empty()) args += '\n';
-                args += arg.substr(12);
+            else if (arg.rfind("--llvos-arg=", 0) == 0) add(arg.substr(12));
+            else if (arg.rfind("--llvos-part=", 0) == 0) parts.push_back(arg.substr(13));
+            else if (arg == "--dump-arrays") dump = true;
+            else if (arg.rfind("--kernel-limit=", 0) == 0) {
+                auto end = arg.data()+arg.size();
+                auto r = std::from_chars(arg.data()+15, end, limit);
+                if (hasLimit || r.ec != std::errc{} || r.ptr != end || !limit || limit > INT64_MAX)
+                    throw std::runtime_error("invalid kernel execution limit");
+                hasLimit = true;
             } else throw std::runtime_error("invalid launch argument: " + arg);
         }
-        std::ifstream in(argv[1], std::ios::binary);
-        if (!in) throw std::runtime_error("cannot open Image");
-        image.assign(std::istreambuf_iterator<char>(in), {});
-        if (image.find('\0') != image.npos) throw std::runtime_error("invalid Image");
+        if (embedded) image.assign(embedded, length);
+        else {
+            std::ifstream in(argv[1], std::ios::binary);
+            if (!in) throw std::runtime_error("cannot open Image");
+            image.assign(std::istreambuf_iterator<char>(in), {});
+            if (in.bad()) throw std::runtime_error("cannot read Image");
+        }
+    }
+
+    void parse(const llvos_call &call) {
+        if (!call.image || !call.image_size || (call.argument_count && !call.arguments) ||
+            (call.array_count && !call.arrays) || call.kernel_limit > INT64_MAX)
+            throw std::runtime_error("invalid launch descriptor");
+        image.assign(static_cast<const char *>(call.image), call.image_size);
+        if (call.kernel_limit) limit = call.kernel_limit;
+        placement = call.placement;
+        for (size_t i = 0; i < call.argument_count; ++i) {
+            if (!call.arguments[i]) throw std::runtime_error("null argument");
+            add(call.arguments[i]);
+        }
+        for (size_t i = 0; i < call.array_count; ++i) {
+            const auto &a = call.arrays[i];
+            if (!a.name) throw std::runtime_error("null external array name");
+            add(std::string(a.name) + "=" + std::to_string(a.length));
+        }
+    }
+};
+
+void initialize() {
+    static bool ready = [] {
         auto init = runtime_initialize_llvos_LLVOS_LLO1_Execute(1);
         lean_io_mark_end_initialization();
         bool ok = lean_io_result_is_ok(init);
         lean_dec_ref(init);
-        if (!ok) throw std::runtime_error("Lean initialization failed");
-        auto res = llvos_llo1_prepare(lean_mk_string(image.c_str()), ranks, rank, lean_mk_string(args.c_str()));
+        return ok;
+    }();
+    if (!ready) throw std::runtime_error("Lean initialization failed");
+}
+
+void show(const Runtime &rt, bool dump) {
+    if (dump) {
+        for (const auto &p : rt.params) {
+            if (p.access != LLVOS_ACCESS_MUT) continue;
+            std::printf("%s=[", p.name.c_str());
+            const size_t w = width(p.type);
+            for (size_t off = 0; off < p.assembled.size(); off += w) {
+                auto s = format(p.type, read(p.assembled.data()+off, w));
+                std::printf("%s%s", off ? "," : "", s.c_str());
+            }
+            std::puts("]");
+        }
+    }
+    if (rt.error) return;
+    for (size_t i = 0; i < rt.results.size(); ++i)
+        std::printf("%s%s", i ? " " : "", format(rt.resultTypes[i], rt.results[i]).c_str());
+    if (!rt.results.empty()) std::putchar('\n');
+}
+
+int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) {
+    Jit jit;
+    Entry entry = nullptr;
+    std::string layout, settings;
+    try {
+        if (!error.empty()) throw std::runtime_error(error);
+        if (opts.image.find('\0') != opts.image.npos) throw std::runtime_error("invalid Image");
+        initialize();
+        auto res = llvos_llo1_prepare(lean_mk_string(opts.image.c_str()), rt.ranks, rt.rank,
+                                      lean_mk_string(opts.arguments.c_str()));
         if (!lean_obj_tag(res)) {
             std::string message(lean_string_cstr(lean_ctor_get(res, 0)));
             lean_dec_ref(res);
@@ -252,33 +192,67 @@ int run(int argc, char **argv) {
         }
         auto pair = lean_ctor_get(res, 0);
         std::string ir(lean_string_cstr(lean_ctor_get(pair, 0)));
-        auto config = lean_ctor_get(pair, 1);
-        size_t count = lean_unbox(lean_ctor_get(config, 0));
-        scalar = lean_unbox(lean_ctor_get(config, 1));
+        layout.assign(lean_string_cstr(lean_ctor_get(pair, 1)));
         lean_dec_ref(res);
-        configure(count, map);
-        entry = jit.compile(ir, optimize);
+        rt.limit = opts.limit;
+        rt.configure(layout, opts.placement);
+        if (call) rt.bind(*call);
+        for (const auto &part : opts.parts) rt.addPart(part);
+        settings = std::to_string(opts.limit) + (opts.optimize ? " O2 " : " O0 ") +
+                   (opts.placement ? opts.placement : "");
+        entry = jit.compile(ir, opts.optimize);
     } catch (const std::exception &e) { error = e.what(); }
-    if (!unanimous(entry != nullptr)) {
-        if (!error.empty()) std::fprintf(stderr, "llvos-image rank %d: %s\n", rank, error.c_str());
+    if (!rt.unanimous(entry != nullptr)) {
+        if (error.empty()) error = "launch preparation failed on another rank";
         return 1;
     }
-    if (!same(image) || !same(args) || !same(map ? map : "")) {
-        if (!rank) std::fprintf(stderr, "llvos-image: inconsistent inputs across ranks\n");
+    if (!rt.same(opts.image) || !rt.same(layout) || !rt.same(settings)) {
+        error = "inconsistent inputs across ranks";
         return 1;
     }
-    Word result = entry(allocate, launch, waitTicket, load, release);
-    if (!rank && failure) std::fprintf(stderr, "llvos-image: %s\n", failure);
-    if (!rank && !failure && scalar) std::printf("%llu\n", static_cast<unsigned long long>(result));
-    return failure ? 2 : 0;
+    if (!rt.importArrays()) {
+        error = rt.message();
+        return 1;
+    }
+    int status = rt.execute(entry);
+    if (call && !status) {
+        for (size_t i = 0; i < rt.results.size(); ++i)
+            call->results[i] = {rt.resultTypes[i], rt.results[i]};
+    }
+    if (!call && !rt.rank) show(rt, opts.dump);
+    error = rt.message();
+    return status;
 }
+
 } // namespace
 
-int main(int argc, char **argv) {
+extern "C" int llvos_run_image(MPI_Comm comm, const llvos_call *call, char *error, size_t capacity) {
+    Runtime rt(comm);
+    Options opts;
+    std::string message;
+    try {
+        if (!call) throw std::runtime_error("null launch descriptor");
+        opts.parse(*call);
+    } catch (const std::exception &e) { message = e.what(); }
+    int status = run(rt, opts, call, message);
+    if (error && capacity) std::snprintf(error, capacity, "%s", message.c_str());
+    return status;
+}
+
+extern "C" int llvos_image_main(int argc, char **argv, const char *image, size_t length) {
     MPI_Init(&argc, &argv);
-    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    int status = run(argc, argv);
+    Runtime rt(MPI_COMM_WORLD);
+    Options opts;
+    std::string error;
+    try { opts.parse(argc, argv, image, length); }
+    catch (const std::exception &e) { error = e.what(); }
+    int status = run(rt, opts, nullptr, error);
+    if (status == 1)
+        std::fprintf(stderr, "llvos-image rank %d: %s\n", rt.rank, error.c_str());
+    else if (status && !rt.rank)
+        std::fprintf(stderr, "llvos-image: %s\n", error.c_str());
     MPI_Finalize();
     return status;
 }
+
+} // namespace llvos::cpu
