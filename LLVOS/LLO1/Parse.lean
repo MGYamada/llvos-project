@@ -70,7 +70,7 @@ def parse (text : String) (libraries : Array String := #[]) (selected : Option S
   let [entry] := entries.toList |
     throw <| diagnostic .invalidArgument (if entries.isEmpty then
       "missing selected distributed entry" else "select one entry with --entry=NAME")
-  return ⟨⟨entry, kernels, functions⟩, locations⟩
+  return ⟨(Image.mk entry kernels functions).selected, locations⟩
 
 private def tyOf (s : String) : Except Diagnostic Ty := do
   match s with

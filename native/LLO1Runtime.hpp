@@ -61,7 +61,7 @@ struct Chunk {
 };
 
 struct Storage {
-    Word length;
+    Word id, length;
     unsigned type;
     std::vector<Chunk> chunks;
     Byte *at(Word index);
@@ -76,6 +76,7 @@ struct Slice {
 };
 
 struct Ticket {
+    Word id;
     std::vector<Slice *> targets;
     Word index = UINT64_MAX;
     uint32_t fault = 0;
@@ -93,9 +94,14 @@ struct Parameter {
     Bytes assembled; // Also used for writeback to the caller's partition
 };
 
+class Trace;
+
 struct Runtime : World {
     using World::World;
+    std::string entryName;
+    Trace *trace = nullptr;
     Word processes = 0, limit = LLVOS_DEFAULT_LIMIT;
+    Word nextTicket = 0, nextRegion = 0;
     std::vector<int> placement;
     std::vector<Parameter> params;
     std::vector<unsigned> resultTypes;
@@ -106,6 +112,7 @@ struct Runtime : World {
     Word failedIndex = UINT64_MAX;
     uint32_t fault = 0;
 
+    void event(const char *name, std::initializer_list<Word> args) noexcept;
     void configure(const std::string &layout, const char *placement);
     void bind(const llvos_call &call);
     void addPart(const std::string &description);

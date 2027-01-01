@@ -249,7 +249,8 @@ Entry Jit::prepare(const std::string &ir, const Program &program, const World &w
     const auto start = Clock::now();
     auto lookedUp = start;
     try {
-        hit = cache.lookup(engine, ir, program, world.size, world.rank, domains);
+        hit = cache.lookup(engine, ir, {std::to_string(adapterVersion), spec(program.policy).name,
+                                       program.image, world.size, world.rank, domains});
         lookedUp = Clock::now();
         const auto *dir = std::getenv("LLVOS_JIT_DUMP");
         const bool recording = dir && *dir;

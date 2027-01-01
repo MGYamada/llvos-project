@@ -14,6 +14,7 @@ private def usage := version ++ "\n\n" ++
   "  llvos --emit-llo-ir FILE.llo [--entry=NAME] [--link-llvm=LIBRARY]...\n" ++
   "  llvos --emit-image FILE.llo -o IMAGE [--entry=NAME] [--link-llvm=LIBRARY]...\n" ++
   "  llvos --check-image IMAGE\n" ++
+  "  llvos --embed-image IMAGE -o OUTPUT\n" ++
   "  " ++ Doctor.usage ++ "\n" ++
   "  llvos FILE.llo [-o OUTPUT]\n" ++
   "  llvos FILE.bc [-o OUTPUT] (LLVM or LLVOS bitcode, native build)\n" ++
@@ -139,13 +140,17 @@ private def imageSource (image : String) (shared : Bool) (policy : Toolchain.Pol
     ",0};\n" ++ s!"const int llvos_shared = {if shared then 1 else 0};\n" ++
     s!"const int llvos_jit_o2 = {policy.code};\n"
 
-private def link (src output : String) : IO Unit := do
+private def link (opts : LLO1.Options) (src output : String) : IO Unit := do
   if src.startsWith "-" then
     throw (IO.userError s!"unknown option or missing arguments for '{src}'\n{usage}")
   if ← FilePath.pathExists output then
     if (← IO.FS.realPath src) == (← IO.FS.realPath output) then
       throw (IO.userError "refusing to overwrite the input program")
   let bytes ← IO.FS.readBinFile src
+  if LLO1.isModule bytes || opts.entry.isSome || !opts.libraries.isEmpty then
+    LLO1.distinctOutput (src :: opts.libraries.toList) output
+    let (im, _) ← IO.ofExcept ((← LLO1.compile src bytes opts).mapError toString)
+    return ← LLO1.linkImage im output
   let (input, policy) ← IO.ofExcept ((← Toolchain.read bytes (linking := true)).mapError
     (fun e => s!"{src}: {e}"))
   if let .llvm ir := input then return ← Reader.link ir output
@@ -170,7 +175,7 @@ private def run (args : List String) (params : Array String) (opts : LLO1.Option
   let replay := replay params
   let load := fun file => loadInput file params
   let explicit := opts.entry.isSome || !opts.libraries.isEmpty
-  if explicit && !["--check", "--emit-llo-ir", "--emit-llvm", "--emit-image", "--run-ref"].contains (args.headD "") then
+  if explicit && (args.headD "").startsWith "-" && !["--check", "--emit-llo-ir", "--emit-llvm", "--emit-image", "--run-ref"].contains (args.headD "") then
     throw <| IO.userError "--entry and --link-llvm require an LLO 1 source command"
   let compile := fun file bytes => do
     IO.ofExcept ((← LLO1.compile file bytes opts).mapError fun e => s!"{file}: {e}")
@@ -189,15 +194,15 @@ private def run (args : List String) (params : Array String) (opts : LLO1.Option
   | ["--emit-image", file, "-o", output] =>
     unless params.isEmpty do throw <| IO.userError "Image creation does not bind launch arguments"
     let (im, _) ← compile file (← readBytes file)
-    if ← FilePath.pathExists output then
-      for input in file :: opts.libraries.toList do
-        if input != "-" && (← IO.FS.realPath input) == (← IO.FS.realPath output) then
-          throw <| IO.userError "refusing to overwrite an input"
+    LLO1.distinctOutput (file :: opts.libraries.toList) output
     IO.FS.writeFile output im.encode
+  | ["--embed-image", file, "-o", output] =>
+    unless params.isEmpty do throw <| IO.userError "embedding does not bind launch arguments"
+    LLO1.distinctOutput [file] output
+    let (im, _) ← LLO1.readImage file
+    LLO1.linkImage im output
   | ["--check-image", file] =>
-    let image ← IO.ofExcept (LLO1.Image.decode (← IO.FS.readFile file))
-    let p ← IO.ofExcept ((LLO1.check {image}).mapError toString)
-    IO.ofExcept ((← Reader.check (LLO1.emit p).toUTF8).mapError toString)
+    let (_, p) ← LLO1.readImage file
     unless bindings.isEmpty do discard <| IO.ofExcept (p.bind 1 bindings)
     printResult s!"{file}: OK"
   | "--inspect" :: rest =>
@@ -295,8 +300,8 @@ private def run (args : List String) (params : Array String) (opts : LLO1.Option
     Targets.emitPTX (← Targets.kernels (← load file)) file output
   | ["--emit-tile", file, "-o", output] =>
     Targets.emitTile (← Targets.kernels (← load file)) file output
-  | [file, "-o", output] => link file output
-  | [file] => link file "a.out"
+  | [file, "-o", output] => link opts file output
+  | [file] => link opts file "a.out"
   | _ => throw (IO.userError usage)
 
 def main (args : List String) : IO UInt32 := do

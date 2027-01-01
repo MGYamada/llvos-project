@@ -1,7 +1,7 @@
 module
 
 public import LLVOS.Specialize
-public import LLVOS.LLO1.Frontend
+public import LLVOS.LLO1.Package
 public import LLVOS.LLO1.Sound
 public import LLVOS.Launcher
 public import LLVOS.Input

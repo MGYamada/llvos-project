@@ -170,8 +170,18 @@ add_custom_command(OUTPUT "${llo1_header}"
   COMMAND "${LAKE}" env lean --run scripts/EmitABI.lean "${llo1_header}"
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   DEPENDS llvos LLVOS/ABI.lean scripts/EmitABI.lean VERBATIM)
-add_library(llo1_cpu STATIC native/LLO1.cpp native/LLO1Arrays.cpp native/LLO1Runtime.cpp "${llo1_header}")
+add_library(llo1_cpu STATIC native/LLO1.cpp native/LLO1Arrays.cpp native/LLO1Runtime.cpp
+  native/LLO1Trace.cpp native/ObjectCache.cpp "${llo1_header}")
+foreach(file native/LLO1.cpp native/LLO1Runtime.hpp native/LLO1Runtime.cpp LLVOS/ABI.lean)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/${file}")
+  file(SHA256 "${CMAKE_SOURCE_DIR}/${file}" checksum)
+  string(APPEND generator_inputs ":${checksum}")
+endforeach()
+string(SHA256 llo1_generator_id "${generator_inputs}")
+target_compile_definitions(llo1_cpu PRIVATE LLVOS_GENERATOR_ID="${llo1_generator_id}")
 add_library(llo1_main OBJECT native/LLO1Main.c)
+add_dependencies(llo1_main llo1_cpu)
+target_include_directories(llo1_main PRIVATE "${CMAKE_BINARY_DIR}/generated")
 target_compile_features(llo1_cpu PRIVATE cxx_std_17)
 target_compile_options(llo1_cpu PRIVATE -Wall -Wextra)
 target_include_directories(llo1_cpu PUBLIC "${CMAKE_BINARY_DIR}/generated" native/include)
@@ -179,6 +189,9 @@ target_include_directories(llo1_cpu SYSTEM PRIVATE "${LLVM_INCLUDES}" "${LEAN_PR
 target_link_libraries(llo1_cpu PRIVATE MPI::MPI_C)
 set(llo1_flags ${run_flags})
 list(REMOVE_ITEM llo1_flags "$<TARGET_FILE:llvos_runtime>")
+set(llo1_link_flags "${leanc}" "$<TARGET_FILE:llo1_cpu>" ${llo1_flags})
+list(JOIN llo1_link_flags "\n" llo1_link_file)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/llvos.llo1" CONTENT "${llo1_link_file}\n")
 add_custom_command(OUTPUT "${tool_bin}/llvos-image"
   COMMAND "${leanc}" $<TARGET_OBJECTS:llo1_main> "$<TARGET_FILE:llo1_cpu>" ${llo1_flags} -o "${tool_bin}/llvos-image"
   DEPENDS llvos llo1_cpu llo1_main $<TARGET_OBJECTS:llo1_main> ${lean_archives}
@@ -273,6 +286,10 @@ foreach(flag IN LISTS flags)
   list(APPEND installed_flags "${flag}")
 endforeach()
 list(JOIN installed_flags "\n" installed_link_file)
+string(REPLACE "@llvos/$<TARGET_FILE_NAME:llvos_runtime>" "@llvos/$<TARGET_FILE_NAME:llo1_cpu>"
+  installed_llo1_link_file "${installed_link_file}")
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/install/llvos.llo1" CONTENT "${installed_llo1_link_file}\n")
+install(FILES "${CMAKE_BINARY_DIR}/install/llvos.llo1" DESTINATION "${llvos_home}" COMPONENT SDK)
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/install/llvos.link" CONTENT "${installed_link_file}\n")
 install(FILES "${CMAKE_BINARY_DIR}/install/llvos.link" DESTINATION "${llvos_home}" COMPONENT SDK)
 
@@ -310,7 +327,7 @@ if(BUILD_TESTING)
       COMMAND_EXPAND_LISTS VERBATIM)
     add_custom_target(llo1_${client}_test ALL DEPENDS "${tool_bin}/llo1-${client}-test")
   endforeach()
-  foreach(suite llo1_ownership llo1_numeric llo1_reduce)
+  foreach(suite llo1_ownership llo1_numeric llo1_reduce llo1_distribution)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
     set_tests_properties(${suite} PROPERTIES TIMEOUT 240)

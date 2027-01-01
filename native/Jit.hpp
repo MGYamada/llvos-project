@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runtime.hpp"
+#include "Program.hpp"
 #include "ObjectCache.hpp"
 #include <llvm-c/LLJIT.h>
 

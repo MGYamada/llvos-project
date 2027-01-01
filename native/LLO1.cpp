@@ -1,6 +1,8 @@
 // CPU runner for checked LLO 1 Images. Only regenerated LLVM receives the
 // runtime callback table. Verification is mandatory at both optimization levels.
 #include "LLO1Runtime.hpp"
+#include "LLO1Trace.hpp"
+#include "ObjectCache.hpp"
 #include <lean/lean.h>
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
@@ -16,7 +18,7 @@
 
 extern "C" {
 lean_object *runtime_initialize_llvos_LLVOS_LLO1_Execute(uint8_t);
-lean_object *llvos_llo1_prepare(lean_object *, uint32_t, uint32_t, lean_object *);
+lean_object *llvos_llo1_prepare(lean_object *, uint32_t, uint32_t, uint32_t, uint32_t, lean_object *);
 }
 
 namespace llvos::cpu {
@@ -40,13 +42,14 @@ void verify(LLVMModuleRef module) {
 }
 
 struct Jit {
+    ObjectCache cache;
     LLVMOrcLLJITRef engine = nullptr;
     ~Jit() {
         if (engine)
             if (auto err = LLVMOrcDisposeLLJIT(engine)) LLVMConsumeError(err);
     }
 
-    Entry compile(const std::string &ir, bool optimize) {
+    Entry compile(const std::string &ir, const std::string &logicalIR, const Runtime &rt, bool optimize) {
         if (LLVMInitializeNativeTarget() || LLVMInitializeNativeAsmPrinter())
             throw std::runtime_error("cannot initialize LLVM target");
         check(LLVMOrcCreateLLJIT(&engine, nullptr));
@@ -66,26 +69,35 @@ struct Jit {
         LLVMSetTarget(raw, LLVMOrcLLJITGetTripleString(engine));
         LLVMSetDataLayout(raw, LLVMOrcLLJITGetDataLayoutStr(engine));
         verify(raw);
-        if (optimize) {
+        const bool hit = cache.lookup(engine, ir, {LLVOS_ENTRY_NAME, optimize ? "O2" : "O0",
+                                                    logicalIR, rt.ranks, rt.rank, "cpu"});
+        if (!hit && optimize) {
             auto options = LLVMCreatePassBuilderOptions();
             auto err = LLVMRunPasses(raw, "default<O2>", nullptr, options);
             LLVMDisposePassBuilderOptions(options);
             check(err);
             verify(raw);
         }
-        auto safe = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(ctx.release());
-        auto owned = LLVMOrcCreateNewThreadSafeModule(mod.release(), safe);
-        LLVMOrcDisposeThreadSafeContext(safe);
-        check(LLVMOrcLLJITAddLLVMIRModule(engine, LLVMOrcLLJITGetMainJITDylib(engine), owned));
+        if (hit) cache.load(engine);
+        else {
+            auto safe = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(ctx.release());
+            auto owned = LLVMOrcCreateNewThreadSafeModule(mod.release(), safe);
+            LLVMOrcDisposeThreadSafeContext(safe);
+            check(LLVMOrcLLJITAddLLVMIRModule(engine, LLVMOrcLLJITGetMainJITDylib(engine), owned));
+        }
         LLVMOrcExecutorAddress address = 0;
         check(LLVMOrcLLJITLookup(engine, &address, LLVOS_ENTRY_NAME));
+        if (!hit) cache.commit(rt.rank);
+        if (auto report = std::getenv("LLVOS_TIMING"); report && std::string_view(report) == "1")
+            std::fprintf(stderr, "LLVOS cache rank=%d status=%s\n", rt.rank, cache.status());
         return reinterpret_cast<Entry>(address);
     }
 };
 
 
 struct Options {
-    std::string image, arguments;
+    std::string image, arguments, trace;
+    bool replay = false;
     std::vector<std::string> parts;
     const char *placement = nullptr;
     bool optimize = true, dump = false;
@@ -109,6 +121,12 @@ struct Options {
             else if (arg.rfind("--llvos-arg=", 0) == 0) add(arg.substr(12));
             else if (arg.rfind("--llvos-part=", 0) == 0) parts.push_back(arg.substr(13));
             else if (arg == "--dump-arrays") dump = true;
+            else if (arg.rfind("--trace=", 0) == 0 || arg.rfind("--replay=", 0) == 0) {
+                if (!trace.empty()) throw std::runtime_error("specify either --trace or --replay once");
+                replay = arg.rfind("--replay=", 0) == 0;
+                trace = arg.substr(replay ? 9 : 8);
+                if (trace.empty()) throw std::runtime_error("expected a Trace path");
+            }
             else if (arg.rfind("--kernel-limit=", 0) == 0) {
                 auto end = arg.data()+arg.size();
                 auto r = std::from_chars(arg.data()+15, end, limit);
@@ -147,6 +165,9 @@ struct Options {
 
 void initialize() {
     static bool ready = [] {
+        const uint16_t one = 1;
+        if (*reinterpret_cast<const Byte *>(&one) != 1)
+            throw std::runtime_error("LLO 1 CPU arrays require a little-endian host");
         auto init = runtime_initialize_llvos_LLVOS_LLO1_Execute(1);
         lean_io_mark_end_initialization();
         bool ok = lean_io_result_is_ok(init);
@@ -178,13 +199,14 @@ void show(const Runtime &rt, bool dump) {
 int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) {
     Jit jit;
     Entry entry = nullptr;
-    std::string layout, settings;
+    std::string layout, settings, logicalIR;
+    Trace trace;
     try {
         if (!error.empty()) throw std::runtime_error(error);
         if (opts.image.find('\0') != opts.image.npos) throw std::runtime_error("invalid Image");
         initialize();
         auto res = llvos_llo1_prepare(lean_mk_string(opts.image.c_str()), rt.ranks, rt.rank,
-                                      lean_mk_string(opts.arguments.c_str()));
+                                      LLVOS_GENERATION, LLVOS_RUNTIME, lean_mk_string(opts.arguments.c_str()));
         if (!lean_obj_tag(res)) {
             std::string message(lean_string_cstr(lean_ctor_get(res, 0)));
             lean_dec_ref(res);
@@ -192,15 +214,19 @@ int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) 
         }
         auto pair = lean_ctor_get(res, 0);
         std::string ir(lean_string_cstr(lean_ctor_get(pair, 0)));
-        layout.assign(lean_string_cstr(lean_ctor_get(pair, 1)));
+        auto info = lean_ctor_get(pair, 1);
+        layout.assign(lean_string_cstr(lean_ctor_get(info, 0)));
+        logicalIR.assign(lean_string_cstr(lean_ctor_get(info, 1)));
         lean_dec_ref(res);
         rt.limit = opts.limit;
         rt.configure(layout, opts.placement);
         if (call) rt.bind(*call);
         for (const auto &part : opts.parts) rt.addPart(part);
-        settings = std::to_string(opts.limit) + (opts.optimize ? " O2 " : " O0 ") +
-                   (opts.placement ? opts.placement : "");
-        entry = jit.compile(ir, opts.optimize);
+        if (!opts.trace.empty()) trace.open(rt, opts.trace, opts.replay);
+        settings = std::to_string(opts.limit) + (opts.optimize ? " O2 " : " O0 ");
+        settings += opts.trace.empty() ? "off" : opts.replay ? "replay" : "record";
+        for (int rank : rt.placement) settings += "," + std::to_string(rank);
+        entry = jit.compile(ir, logicalIR, rt, opts.optimize);
     } catch (const std::exception &e) { error = e.what(); }
     if (!rt.unanimous(entry != nullptr)) {
         if (error.empty()) error = "launch preparation failed on another rank";
@@ -214,7 +240,23 @@ int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) 
         error = rt.message();
         return 1;
     }
+    if (rt.trace) {
+        try { trace.begin(rt, logicalIR); }
+        catch (const std::exception &e) { error = e.what(); }
+        if (!rt.unanimous(error.empty())) {
+            if (error.empty()) error = "Trace input mismatch on another rank";
+            return 1;
+        }
+    }
     int status = rt.execute(entry);
+    if (rt.trace) {
+        try { trace.finish(rt); }
+        catch (const std::exception &e) { error = e.what(); }
+        if (!rt.unanimous(error.empty())) {
+            if (error.empty()) error = "Trace processing failed on another rank";
+            return 1;
+        }
+    }
     if (call && !status) {
         for (size_t i = 0; i < rt.results.size(); ++i)
             call->results[i] = {rt.resultTypes[i], rt.results[i]};
@@ -239,7 +281,7 @@ extern "C" int llvos_run_image(MPI_Comm comm, const llvos_call *call, char *erro
     return status;
 }
 
-extern "C" int llvos_image_main(int argc, char **argv, const char *image, size_t length) {
+extern "C" int LLVOS_IMAGE_MAIN(int argc, char **argv, const char *image, size_t length) {
     MPI_Init(&argc, &argv);
     Runtime rt(MPI_COMM_WORLD);
     Options opts;

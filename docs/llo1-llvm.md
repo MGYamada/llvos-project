@@ -148,3 +148,42 @@ the lanes. This allows different numbers of loads on each rank. Snapshot
 memory scales with the length of the borrowed input slices. Aligned outputs
 use only local staging. Outputs with different partitions are redistributed
 before any of them can be published.
+
+## Distribution and replay
+
+An Image stores the selected entry and its reachable code. It has no
+rank assignment or machine code. An executable contains the same Image
+bytes and starts the same runtime as `llvos-image`. To link directly from
+source, run `llvos examples/llo1-reverse.llo -o build/reverse`.
+
+```sh
+llvos --embed-image build/reverse.image -o build/reverse
+mpiexec -n 3 llvos-image build/reverse.image '--llvos-arg=data=[1,2,3,4]' \
+  --trace=build/reverse.json --dump-arrays
+mpiexec -n 3 build/reverse '--llvos-arg=data=[1,2,3,4]' \
+  --replay=build/reverse.json --dump-arrays
+```
+
+Use a new output path for each recording. A Trace stores the selected
+program's identity, MPI size, effective placement, execution limit, scalar
+arguments and a SHA-256 digest of each initial array. The digest covers
+all elements in ascending logical index order, using little-endian bytes
+at the declared width. It includes unread elements, signed zeros and NaN
+payloads. Supply the original inputs for replay. Their physical partition
+may change. Replay restores the recorded placement unless one is supplied
+and checks the inputs before running the entry. It then compares control
+flow, launches, waits, commits, failures, results and final array digests.
+
+Image loading requires an exact match for the generation and Image version.
+Trace replay checks the generation and Trace version. The Runtime and Image
+versions in a Trace identify the producer. A breaking language change
+increments the generation. Incompatible changes to a runtime call, Image
+encoding or Trace format increment only the affected version. A compatible
+extension leaves these numbers unchanged.
+
+For repeated runs, set `LLVOS_JIT_CACHE` to an absolute path to a private
+directory owned by the current user. Treat cached objects as executable
+code. `LLVOS_TIMING=1` reports cache status per rank on standard error.
+The key includes the checked computation, specialization, target, runtime
+entry, code generator and optimization level. Each rank rechecks its Image
+and generated IR before using a cached object.

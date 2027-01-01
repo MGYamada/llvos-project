@@ -30,7 +30,7 @@ private def words (xs : Words) := String.intercalate " " (xs.map toString).toLis
     bit pattern of every literal comes from the checked Lean representation. -/
 private def layout (p : Program) (inputs : Inputs) : String := Id.run do
   let results := String.intercalate " " (p.entry.results.map (toString ∘ typeTag)).toList
-  let mut text := s!"{inputs.processes} {p.entry.params.size} {p.entry.results.size} {results}\n"
+  let mut text := s!"{p.entry.name} {inputs.processes} {p.entry.params.size} {p.entry.results.size} {results}\n"
   for param in p.entry.params, i in [:p.entry.params.size] do
     let desc := s!"{param.name.drop 1} {typeTag param.ty} {param.access.code} {inputs.values[i]!}"
     text := text ++ desc ++ match inputs.arrays[i]! with
@@ -41,12 +41,15 @@ private def layout (p : Program) (inputs : Inputs) : String := Id.run do
 /-- Decode and check afresh, including on ranks with no output. Never accept
     executable IR from an Image or from a launch argument. -/
 @[export llvos_llo1_prepare]
-def prepare (text : String) (size rank : UInt32) (argv : String) : Except String (String × String) := do
+def prepare (text : String) (size rank generation runtime : UInt32) (argv : String) :
+    Except String (String × String × String) := do
+  unless generation.toNat == ABI.generation && runtime.toNat == ABI.runtime do
+    throw "incompatible LLO generation or Runtime version"
   let im ← Image.decode text
   let p ← (check {image := im}).mapError toString
   let args := if argv.isEmpty then [] else argv.splitOn "\n"
   let (ir, inputs) ← specialize p size.toNat rank.toNat args
-  return (ir, layout p inputs)
+  return (ir, layout p inputs, emit p)
 
 @[export llvos_llo1_part]
 def parsePart (tag : UInt32) (text : String) : Except String String := do

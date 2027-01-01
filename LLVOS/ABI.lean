@@ -12,6 +12,10 @@ def image : Nat := 1
 def trace : Nat := 1
 
 def entry := s!"llvos_entry_v{generation}_{runtime}"
+def imageMain := s!"llvos_image_main_v{generation}_{runtime}"
+def imageSymbol := s!"llvos_embedded_v{generation}_{image}"
+def imageFormat := "llvos.image"
+def traceFormat := "llvos.trace"
 def defaultLimit : Nat := 1000000
 
 -- Tags 1..64 describe the exact integer width, including scalar-only widths.
@@ -41,12 +45,14 @@ def Fault.code (f : Fault) : Nat := Fault.all.idxOf f + 1
 def Fault.message (f : Fault) : String := Fault.messages[f.code - 1]!
 
 /-- Slot order for the native callback table passed to the specialized entry. -/
-def callbacks := #["alloc", "external", "split", "merge", "launch", "wait", "load", "release", "status"]
+def callbacks := #["alloc", "external", "split", "merge", "launch", "wait", "load", "release", "status", "visit"]
 
 def header : String := Id.run do
   let mut h := "// Generated from LLVOS/ABI.lean\n#pragma once\n" ++
     s!"#define LLVOS_GENERATION {generation}\n#define LLVOS_RUNTIME {runtime}\n" ++
     s!"#define LLVOS_IMAGE {image}\n#define LLVOS_TRACE {trace}\n" ++
+    s!"#define LLVOS_IMAGE_MAIN {imageMain}\n#define LLVOS_EMBEDDED_IMAGE {imageSymbol}\n" ++
+    s!"#define LLVOS_IMAGE_FORMAT {reprStr imageFormat}\n#define LLVOS_TRACE_FORMAT {reprStr traceFormat}\n" ++
     s!"#define LLVOS_ENTRY_NAME {reprStr entry}\n#define LLVOS_DEFAULT_LIMIT {defaultLimit}\n" ++
     s!"#define LLVOS_FLOAT {floatTag}\n#define LLVOS_DOUBLE {doubleTag}\n"
   h := h ++ s!"#define LLVOS_CALLBACK_COUNT {callbacks.size}\n"

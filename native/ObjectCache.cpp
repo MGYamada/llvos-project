@@ -76,8 +76,7 @@ bool ObjectCache::readEntry(int file) {
            header == std::string(magic) + digest({name, object});
 }
 
-bool ObjectCache::lookup(LLVMOrcLLJITRef jit, const std::string &ir, const Program &program,
-                         int size, int rank, const std::string &domains) {
+bool ObjectCache::lookup(LLVMOrcLLJITRef jit, const std::string &ir, const CacheKey &key) {
     const char *path = std::getenv("LLVOS_JIT_CACHE");
     if (!path || !*path) return false;
     if (*path != '/') throw std::runtime_error("LLVOS_JIT_CACHE requires an absolute directory path");
@@ -92,11 +91,11 @@ bool ObjectCache::lookup(LLVMOrcLLJITRef jit, const std::string &ir, const Progr
     using Message = std::unique_ptr<char, decltype(&LLVMDisposeMessage)>;
     Message cpu(LLVMGetHostCPUName(), LLVMDisposeMessage);
     Message features(LLVMGetHostCPUFeatures(), LLVMDisposeMessage);
-    name = digest({magic, LLVOS_GENERATOR_ID, std::to_string(adapterVersion),
+    name = digest({magic, LLVOS_GENERATOR_ID, key.abi,
                    std::to_string(major), std::to_string(minor), std::to_string(patch),
                    LLVMOrcLLJITGetTripleString(jit), LLVMOrcLLJITGetDataLayoutStr(jit),
-                   cpu.get(), features.get(), spec(program.policy).name,
-                   std::to_string(size), std::to_string(rank), domains, program.image, ir}) + ".llvos-obj";
+                   cpu.get(), features.get(), key.policy,
+                   std::to_string(key.size), std::to_string(key.rank), key.domains, key.program, ir}) + ".llvos-obj";
     File file{openat(directory, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
     state = file.fd < 0 && errno == ENOENT ? "miss" : "invalid";
     if (file.fd >= 0 && readEntry(file.fd)) {

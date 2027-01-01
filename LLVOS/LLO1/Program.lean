@@ -24,17 +24,42 @@ structure Image where
   functions : Array Definition
   deriving FromJson, ToJson
 
+def Definition.name (d : Definition) : String := d.header[2]?.getD ""
+
+/-- Compute the selected entry's transitive closure before assigning kernel
+    and function indices. Canonical ordering keeps library order out of the
+    execution identity. All uses are resolved again by the typed checker. -/
+def Image.selected (im : Image) : Image := Id.run do
+  let defs := #[im.entry] ++ im.kernels ++ im.functions
+  let mut used := [im.entry.name]
+  let mut queue := #[im.entry]
+  for i in [:defs.size] do
+    let some d := queue[i]? | break
+    for ws in d.body do
+      let some name := (match ws with
+        | _ :: "=" :: "call" :: _ :: fn :: _ => some fn
+        | _ :: "=" :: "launch" :: fn :: _ => some fn
+        | _ => none) | continue
+      if !used.contains name then
+        if let some dep := defs.find? (·.name == name) then
+          used := name :: used
+          queue := queue.push dep
+  let keep := fun (ds : Array Definition) =>
+    (ds.filter (fun d => used.contains d.name)).qsort (fun a b => a.name < b.name)
+  return ⟨im.entry, keep im.kernels, keep im.functions⟩
+
 def Image.encode (im : Image) : String :=
-  (Json.mkObj [("generation", toJson ABI.generation), ("image", toJson ABI.image),
+  (Json.mkObj [("format", toJson ABI.imageFormat), ("generation", toJson ABI.generation), ("image", toJson ABI.image),
     ("program", toJson im)]).compress
 
 def Image.decode (text : String) : Except String Image := do
   let obj ← Json.parse text
+  unless (← obj.getObjValAs? String "format") == ABI.imageFormat do throw "invalid Image format"
   unless (← obj.getObjValAs? Nat "generation") == ABI.generation &&
       (← obj.getObjValAs? Nat "image") == ABI.image do
     throw "unsupported LLO generation or Image version"
   let im ← obj.getObjValAs? Image "program"
-  unless im.encode == text do throw "noncanonical Image"
+  unless im.selected.encode == text do throw "noncanonical Image"
   return im
 
 /-- Source locations are diagnostic only and do not participate in Image identity. -/

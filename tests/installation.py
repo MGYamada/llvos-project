@@ -70,6 +70,15 @@ def main(cmake, build, llvm, mpi):
         check(all(Path(report[name]["path"]).is_relative_to(prefix)
                   for name in ("llvos", "llvos-lli", "llvos-as", "llvos-link", "llvos-tool", "libllvos_runtime.a")), report)
         sdk_clients.exercise(cmake, cwd, prefix, llvm, mpi, clean, invoke)
+        # The compiler, standalone runner and embedding config must work
+        # after the installation has moved, including paths with spaces.
+        step = prefix / "share/llvos/examples/llo1-step.llo"
+        image, embedded = cwd / "step.image", cwd / "step program"
+        invoke("llvos", "--emit-image", step, "-o", image)
+        invoke("llvos", "--embed-image", image, "-o", embedded)
+        for program in [[tools / "llvos-image", image], [embedded]]:
+            out, _ = invoke(mpi, "-n", 3, *program)
+            check(out == "4\n", out)
         text, err = invoke("llvos", "doctor", "--profile", "runtime")
         check(not err and "runtime  ok" in text and "5.0" in text, text)
         doctor("source")

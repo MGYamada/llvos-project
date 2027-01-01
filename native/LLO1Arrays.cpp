@@ -22,7 +22,7 @@ std::string format(unsigned type, Word bits) {
 void Runtime::configure(const std::string &layout, const char *option) {
     std::istringstream stream(layout);
     size_t count = 0, outputs = 0;
-    stream >> processes >> count >> outputs;
+    stream >> entryName >> processes >> count >> outputs;
     params.resize(count);
     resultTypes.resize(outputs);
     results.resize(outputs);

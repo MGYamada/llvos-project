@@ -54,6 +54,7 @@ Slice *Runtime::view(std::shared_ptr<Storage> root, Word start, Word length) {
 
 Slice *Runtime::create(Word length, unsigned type, Word initial) {
     auto root = std::make_shared<Storage>();
+    root->id = nextRegion++;
     root->type = type;
     root->length = length;
     const Word q = length / processes, r = length % processes;
@@ -149,6 +150,7 @@ Word combine(unsigned type, Word op, Word x, Word y) {
 }
 
 Slice *allocate(Word processes, Word rank, Word ranks, Word n, Word init, Word type, Runtime *rt) {
+    rt->event("alloc", {rt->nextRegion, type, n});
     if (!n || n >= (Word{1} << 63)/width(type) || processes != rt->processes ||
         rank != static_cast<Word>(rt->rank) || ranks != static_cast<Word>(rt->ranks)) {
         rt->error = "invalid allocation length";
@@ -162,6 +164,7 @@ Slice *allocate(Word processes, Word rank, Word ranks, Word n, Word init, Word t
 Slice *external(Runtime *rt, Word id) { return rt->params[id].handle; }
 
 Slice *split(Runtime *rt, Slice *s, Word cut, Slice **second) {
+    rt->event("split", {s->root->id, s->start, s->length, cut});
     *second = nullptr;
     if (!cut || cut >= s->length) {
         rt->error = "split must be strictly inside the slice";
@@ -174,12 +177,14 @@ Slice *split(Runtime *rt, Slice *s, Word cut, Slice **second) {
 }
 
 Slice *merge(Runtime *rt, Slice *left, Slice *right) {
+    rt->event("merge", {left->root->id, left->start, left->length, right->length});
     left->length += right->length;
     rt->slices.erase(right);
     return left;
 }
 
 Word load(Runtime *rt, Slice *s, Word i) {
+    rt->event("load", {s->root->id, s->start, s->length, i});
     if (i >= s->length) {
         rt->error = "entry load out of bounds";
         return 0;
@@ -193,15 +198,21 @@ Word load(Runtime *rt, Slice *s, Word i) {
     return read(bytes, w);
 }
 
-void release(Runtime *rt, Slice *s) { rt->slices.erase(s); }
+void release(Runtime *rt, Slice *s) {
+    rt->event("release", {s->root->id});
+    rt->slices.erase(s);
+}
+void visit(Runtime *rt, Word b) { rt->event("block", {b}); }
 uint32_t status(Runtime *rt) { return rt->error ? 1 : 0; }
 
-Ticket *launch(Runtime *rt, Kernel kernel, Word /*kernelID*/, Word argc,
+Ticket *launch(Runtime *rt, Kernel kernel, Word kernelID, Word argc,
                Slice *const *handles, Word *args, const Word *modes, const Byte *reads) {
+    rt->event("launch", {rt->nextTicket, kernelID});
     Slice *primary = nullptr;
     for (size_t i = 0; i < argc; ++i) {
         if (modes[i] == LLVOS_ACCESS_SCALAR) continue;
         args[i] = handles[i]->length;
+        rt->event("borrow", {i, handles[i]->root->id, handles[i]->start, handles[i]->length, modes[i]});
         if (modes[i] == LLVOS_ACCESS_READ) continue;
         if (!primary) primary = handles[i];
         if (primary->length != handles[i]->length) {
@@ -222,6 +233,7 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word /*kernelID*/, Word argc,
     if (!rt->prepare([&] {
         auto t = std::make_unique<Ticket>();
         job = t.get();
+        job->id = rt->nextTicket++;
         rt->tickets.emplace(job, std::move(t));
         snapshots.resize(argc);
         views.resize(argc);
@@ -311,7 +323,9 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word /*kernelID*/, Word argc,
 }
 
 void waitTicket(Runtime *rt, Ticket *job) {
+    rt->event("wait", {job->id});
     if (job->fault) {
+        rt->event("failure", {job->id, job->index, job->fault});
         rt->fault = job->fault;
         rt->failedIndex = job->index;
         rt->error = "kernel failed at wait";
@@ -321,6 +335,7 @@ void waitTicket(Runtime *rt, Ticket *job) {
     // commit. No rank can start publishing before all ranks report success.
     for (auto *s : job->targets) {
         if (--s->pending) continue;
+        rt->event("commit", {s->root->id, s->start, s->length});
         const auto w = width(s->root->type);
         localPieces(*s, [&](Byte *dst, Word, Word local, Word count) {
             std::memcpy(dst, s->staged.data() + local*w, count*w);
@@ -343,11 +358,13 @@ int Runtime::execute(Entry entry) {
     ops[LLVOS_OP_LOAD] = reinterpret_cast<void *>(&load);
     ops[LLVOS_OP_RELEASE] = reinterpret_cast<void *>(&release);
     ops[LLVOS_OP_STATUS] = reinterpret_cast<void *>(&status);
+    ops[LLVOS_OP_VISIT] = reinterpret_cast<void *>(&visit);
     uint32_t code = entry(this, results.data(), ops);
     if (code && !error) {
         error = "entry";
         fault = code;
     }
+    event(error ? "error" : "return", {fault});
     exportArrays();
     return error ? 2 : 0;
 }

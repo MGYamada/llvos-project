@@ -246,7 +246,9 @@ private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : O
     for m in block.moves do
       let incoming := m.inputs.map fun (j, x) => s!"[ %h{x}, %edge{j} ]"
       ir := ir ++ s!"  %h{m.dst} = phi ptr {String.intercalate ", " incoming}\n"
-    if binding.isSome && kind != .entry then ir := ir ++ tick i
+    if binding.isSome then
+      if kind == .entry then ir := ir ++ s!"  call void %visit(ptr %ctx, i64 {i})\n"
+      else ir := ir ++ tick i
     for a in block.body, j in [:block.body.size] do
       match a with
       | .calc dst e => ir := ir ++ emitCalc p dst e binding.isSome
