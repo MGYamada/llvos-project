@@ -328,6 +328,34 @@ define llo @boot() {
     bad(c, source.replace("  wait %u\n", ""), "wait %u")
 
 
+def pointwise_lengths(c, tools):
+    # Independent parameters look equal when the unbound template is checked.
+    shared = example("device")
+    independent = shared.replace("@boot(i64 %N)", "@boot(i64 %N, i64 %M)").replace(
+        "%y = alloc i64 %N", "%y = alloc i64 %M")
+    fixed = independent.replace("@boot(i64 %N, i64 %M)", "@boot()").replace(
+        "alloc i64 %N", "alloc i64 8").replace("alloc i64 %M", "alloc i64 4")
+    path, exe = c.build("longer-input", fixed)
+    out, _, _ = c.launch((path, exe), 4)
+    check(values(out) == [14], out)
+    check(inspect(c, path)["calls"][-1]["operation"] == "kernel", path)
+
+    src = c.root / "lengths.llo"
+    src.write_text(shared)
+    check(inspect(c, src)["calls"][-1]["operation"] == "launch", src)
+    src.write_text(independent)
+    bc = src.with_suffix(".bc")
+    run([tools / "llvos-as", src, "-o", bc], env=c.env)
+    check(inspect(c, bc)["calls"][-1]["operation"] == "kernel", bc)
+    ref = [c.compiler, "--run-ref", src, 4]
+    mpi = [c.launcher, "-n", 4, tools / "llvos-lli", bc]
+    for cmd in (ref, mpi):
+        out, _ = run([*cmd, "--llvos-arg=N=8", "--llvos-arg=M=4"], env=c.env)
+        check(values(out) == [14], out)
+        out, err = run([*cmd, "--llvos-arg=N=4", "--llvos-arg=M=8"], env=c.env, success=False)
+        check(not out and err.count("lane 4: argument 1: index 4 outside slice of length 4") == 1, err)
+
+
 SPLIT = """llo 1
 system @s = ring 5
 define i64 @scale(i64 %i, i64 %factor) {
@@ -406,4 +434,5 @@ if __name__ == "__main__":
         scalars(campaign, bin_dir)
         maxima(campaign)
         pointwise_views(campaign, bin_dir)
+        pointwise_lengths(campaign, bin_dir)
         shapes(campaign, bin_dir)

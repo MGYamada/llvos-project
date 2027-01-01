@@ -531,11 +531,13 @@ with `%absolute = add i64 %dst.base, %index`. Splitting a region changes
 the base. Crossing a rank boundary preserves the coordinate.
 
 The compiler can lower a kernel that calls a pure worker directly to
-a range loop. For a separate read input, this optimization requires whole
-allocations at the launch site. Passing a subview as input or output uses
-the general slice kernel. After merging the views back into a complete
-allocation, the same kernel can use the optimized path again.
-In that representation, `--inspect --json` reports the
+a range loop. When the kernel has separate read inputs, this requires
+whole allocations with the same constant length or the same length
+parameter. Subviews and independently sized allocations use the general
+slice kernel. A pointwise read can use a longer input because each lane
+checks its own index. A `load.offset` input must match the output length.
+
+For an optimized launch, `--inspect --json` reports the
 worker operands in `argumentSources` and an absolute `indexOrigin` for
 the recognized base-plus-index expression. General kernels retain
 relative indexing. Neighbor transfers follow logical order across

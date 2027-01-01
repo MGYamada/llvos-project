@@ -192,16 +192,22 @@ private def waitKernel (s : Verify.State) (job : String) : Except Diagnostic Ver
 
 /-- Select the representation before taking any loans. A split, merge or
     linear phi can change whether a given call covers a whole allocation. -/
-private def sliceCall? (s : Mixed.Source) (ctx : Context) (l : Parser.Line) (fn : String)
-    (rest : List String) : Except Diagnostic (Option (String × SliceKernel × SliceKernel.Arguments)) := do
+private def sliceCall? (s : Mixed.Source) (ctx : Context) (shape : Shape)
+    (l : Parser.Line) (fn : String) (rest : List String) :
+    Except Diagnostic (Option (String × SliceKernel × SliceKernel.Arguments)) := do
   if let ")" :: rev := rest.reverse then
     let some k := s.kernels.lookup fn | throw <| diagnostic .unknownWorker s!"unknown slice kernel {fn}" [fn]
     return some (fn, k, ← SliceKernel.arguments rev.reverse)
   if let some alt := s.fallbacks[l.number]? then
+    -- Unbound lengths all use Parameter.maximum during verification. Only
+    -- identical constants or the same parameter guarantee matching extents.
+    let mut extent := none
     for name in alt.args.names do
       let v ← ctx.view name
-      if v.first != 0 || v.count != v.total then
+      let size := (v.total, shape.regions[v.region]?)
+      if v.first != 0 || v.count != v.total || extent.any (· != size) then
         return some (alt.name, ← alt.kernel.get, alt.args)
+      extent := some size
   return none
 
 private def visit (regs : SSA.Text.Names) (s : Mixed.Source)
@@ -254,7 +260,7 @@ private def visit (regs : SSA.Text.Names) (s : Mixed.Source)
           emitted := emitted + 1
           continue
       if let job :: "=" :: "launch" :: fn :: "(" :: rest := l.words then
-        if let some (name, k, args) ← l.check (sliceCall? s state.context l fn rest) then
+        if let some (name, k, args) ← l.check (sliceCall? s state.context shape l fn rest) then
           state ← l.check (launchKernel state k shape job name args)
           if name != fn then kernels := kernels.push (SourceSite.mk n name)
           for (ty, x) in args.scalars do

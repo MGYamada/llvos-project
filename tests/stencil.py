@@ -243,10 +243,15 @@ merge:
         out, _, _ = c.launch(image, n)
         verify(out, [i % n for i in range(7)], bits([511.5]))
 
+    # Only %x supplies load.offset. The pointwise %w may have an unused tail.
+    longer = wave.replace("%w = alloc double 23", "%w = alloc double 24")
+    out, _, _ = c.launch(c.build("longer-center", longer), 4, **irregular)
+    verify(out, IRREGULAR, bits([511.5]))
+
     path = c.root / "invalid-bulk.llo"
     for bad in [ssh.replace("(%x, %a, %y)", "(%x, %y, %y)"), ssh.replace("(%x, %a, %y)", "(%x, %a, %x)"),
                 wave.replace("read double %src1", "read i64 %src1"),
-                wave.replace("%w = alloc double 23", "%w = alloc double 24"),
+                wave.replace("%x = alloc double 23", "%x = alloc double 24"),
                 joined.replace("  wait %j", "  release %w\n  wait %j"),
                 leap.replace("@advance.each(%x, %w)", "@advance.each(%x, %x)"),
                 leap.replace("  wait %a", "  %bad = borrow.window read %w on 0\n  close %bad\n  wait %a"),
