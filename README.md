@@ -10,6 +10,10 @@ The [LLO 2 policy for v0.2.0 (in Japanese)](docs/llo-2.ja.md) sets a
 compatibility boundary for distributed source, saved programs, the runtime
 ABI and traces. The v0.1.x tools continue to use [LLO 1](docs/llo.md).
 
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/MGYamada/llvos-project/blob/main/notebooks/ptx-smoke-test.ipynb)
+For v0.2.0 development, try the [standalone PTX smoke test](docs/device-codegen.md#v020-colab-smoke-test)
+on one NVIDIA GPU with compute capability 8.0 or higher.
+
 A program owns logical regions and lends ranges to tasks and windows.
 FinSystem places the logical processes and shards on the MPI ranks available
 at launch.

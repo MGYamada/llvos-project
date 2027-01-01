@@ -14,6 +14,32 @@ and replay of modeled events leave that gate open. The
 selection. [Issue #43](https://github.com/MGYamada/llvos-project/issues/43)
 tracks the subsequent tiled computation milestone.
 
+## v0.2.0 Colab smoke test
+
+[Open in Colab](https://colab.research.google.com/github/MGYamada/llvos-project/blob/main/notebooks/ptx-smoke-test.ipynb)
+or [inspect the notebook](../notebooks/ptx-smoke-test.ipynb) first.
+This is a manual test for **v0.2.0 development only**. Choose a GPU runtime
+with compute capability 8.0 or higher (preferably an A100), review the
+cells and select **Runtime → Run all**. The last cell uses the CUDA Driver
+API on GPU 0. A CPU runtime or T4 cannot run the bundled `sm_80` PTX.
+No package installation, uploads or repository checkout are needed.
+
+The notebook contains PTX, its manifest and the two CPU results for
+[`device.llo` at `00a08d7`](https://github.com/MGYamada/llvos-project/blob/00a08d7817ee6f253d94510c6aea209e25fb05fc/examples/device.llo).
+The `COMMANDS` in the first code cell reproduce these inputs offline at
+that revision. The GPU writes a constant, then absolute indices, and
+squares the values. The host checks every word and the guard areas. It
+sums the returned squares for 513 elements, first in one span and then
+in spans of 257 and 256 on the same GPU. Both sums must equal **44870400**.
+
+Colab downloads `llvos-ptx-smoke.json` on success. On failure, open
+**Files** to retrieve the report before disconnecting. It records the
+emitter revision, hashes, device, driver, launch sizes and comparisons.
+Review it before sharing. This checks standalone kernels emitted from
+LLO 1. It leaves the LLO 2 runtime, event replay and one- and two-A100
+acceptance tests in [#42](https://github.com/MGYamada/llvos-project/issues/42)
+open.
+
 ## Try the CPU reference and both emitters
 
 After the [native build](../README.md#build-the-native-compiler-and-runtime),
@@ -156,7 +182,9 @@ python3 -B scripts/verify_device_codegen.py --cuda-bin "$CUDA_BIN" \
 ```
 
 The normal [CPU tests](../tests/targets.py) need no NVIDIA installation.
-They verify LLVM IR, inspect PTX and use an independent
+They check the notebook's embedded inputs and guard comparisons offline.
+They never run its driver or report cells. They also verify LLVM IR,
+inspect PTX and use an independent
 [bytecode reader](../tests/tile_ir.py) to evaluate individual Tile lanes
 on the CPU, including partial groups, overflow and signed narrow inputs.
 
