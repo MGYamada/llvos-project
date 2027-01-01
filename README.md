@@ -6,6 +6,10 @@ CPUs.** All v0.1.x development and qualification stay on CPUs. The
 [offline device tools](docs/device-codegen.md) can generate and check
 PTX and CUDA Tile IR without discovering or initializing a GPU. Real A100
 execution is a [v0.2.0 release gate](https://github.com/MGYamada/llvos-project/issues/42).
+The [LLO 2 policy for v0.2.0 (in Japanese)](docs/llo-2.ja.md) sets a
+compatibility boundary for distributed source, saved programs, the runtime
+ABI and traces. The v0.1.x tools continue to use [LLO 1](docs/llo.md).
+
 A program owns logical regions and lends ranges to tasks and windows.
 FinSystem places the logical processes and shards on the MPI ranks available
 at launch.
