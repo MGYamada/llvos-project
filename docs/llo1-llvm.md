@@ -103,3 +103,48 @@ retains ownership and receives committed updates in the original buffers.
 The language generation and Runtime, Image and Trace versions are defined
 in [Lean](../LLVOS/ABI.lean). All four start at 1. The generated header
 also identifies scalar types, borrow modes, runtime callbacks and faults.
+
+## Scalar computation and limits
+
+The scalar subset uses LLVM integer types from `i1` through `i64`, `float`
+and `double`. Arrays support `i8`, `i16`, `i32`, `i64`, `float` and `double`.
+A register refers to the same type on every use. The checker verifies SSA
+dominance, including incoming values on each edge of a `phi`. Each function
+has a single return signature. Calls between scalar helpers must be acyclic.
+
+- Integer addition, subtraction and multiplication wrap at the declared
+  width. Shifts require an amount below the width. `udiv`, `urem`, `sdiv`
+  and `srem` reject division by zero. Both signed operations reject the
+  minimum signed integer paired with −1.
+- Use `trunc`, `sext` and `zext` for width changes. `sitofp` and `uitofp`
+  round directly to the destination type. See the [quotient, remainder
+  and conversion example](../examples/llo1-parts.llo).
+- Floating arithmetic, square root and precision conversions canonicalize
+  NaNs. Copies, branches, argument passing, `phi` and `select` preserve
+  every bit. Arithmetic uses the natural precision of each operation.
+- Each kernel output position gets 1,000,000 basic block entries by default.
+  Override this for a run with `--kernel-limit=N`. This counts the initial
+  block, repeated entries and blocks entered by callees before LLVM
+  optimization. A return in block N succeeds. Entering N+1 fails at
+  the corresponding `wait`. Generated checks do not consume the budget.
+
+## Reductions and dynamic reads
+
+[The reduction example](../examples/llo1-reduce.llo) contributes 3 and 4
+to a sum and a product. Both start at 2. Run it with `'--llvos-arg=sum=[2]'`,
+`'--llvos-arg=product=[2]'` and `--dump-arrays` to obtain 9 and 24.
+
+A reduction borrow only contributes values. A group starts from the current
+value of each element once. Compatible contributions fold in dynamic launch
+order and in formal parameter order within each launch. The last successful
+wait on a slice publishes its group. Disjoint slices commit independently.
+Integer extrema use `smax`, `smin`, `umax` or `umin`. Floating `min` and
+`max` propagate canonical NaNs and choose −0 and +0 respectively when
+the operands are zeros with opposite signs.
+
+[The gather example](../examples/llo1-gather.llo) branches around an invalid
+index. The CPU runner snapshots each slice that a kernel reads before running
+the lanes. This allows different numbers of loads on each rank. Snapshot
+memory scales with the length of the borrowed input slices. Aligned outputs
+use only local staging. Outputs with different partitions are redistributed
+before any of them can be published.

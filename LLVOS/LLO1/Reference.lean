@@ -44,6 +44,7 @@ def View.write (v : View) (mem : Array Words) (values : Words) : Array Words :=
     budget of the current output position, including on a loop backedge. -/
 def calculate (f : Function) (args : Words) (views : Array View) (mem : Array Words)
     (budget : Nat) (call : Call) : Except Fault (Words × Nat) := do
+  if budget == 0 then throw .limit
   let mut regs := args ++ Array.replicate (f.slots - args.size) 0
   let mut pc := 0
   let mut pred := 0

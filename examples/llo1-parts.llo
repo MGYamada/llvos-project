@@ -1,0 +1,15 @@
+llo 1
+
+define kernel @parts(&[i32] %x, i32 %d, &mut [i32] %q, &mut [i32] %r, &mut [double] %v) {
+  %a = load i32 %x, %index
+  %quotient = sdiv i32 %a, %d
+  %remainder = srem i32 %a, %d
+  %value = sitofp i32 %a to double
+  ret i32 %quotient, i32 %remainder, double %value
+}
+
+define llo @run(&[i32] %x, i32 %d, &mut [i32] %q, &mut [i32] %r, &mut [double] %v) system %size {
+  %t = launch @parts(%x, %d, %q, %r, %v)
+  wait %t
+  ret void
+}

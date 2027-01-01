@@ -55,6 +55,16 @@ theorem returned {s : State} (ok : finish s = .ok ()) :
 
 end Linear
 
+theorem divide_zero (signed rem : Bool) (bits : Nat) (x : UInt64) :
+    divide signed rem bits x 0 = .error .division := by
+  simp [divide]
+  rfl
+
+theorem signed_overflow (rem : Bool) (bits : Nat) :
+    divide true rem bits (SSA.signBit bits) (SSA.mask bits) = .error .division := by
+  simp [divide]
+  rfl
+
 namespace Ref
 
 def View.covers (v : View) (r index : Nat) : Prop :=
@@ -76,6 +86,20 @@ theorem failed_wait {s : State} {id : Nat} {message : String}
     (h : s.tickets[id]!.error = some message) :
     s.wait id = .error message := by
   simp [State.wait, h]
+  rfl
+
+/-- Appending another contribution starts from the staged value, even
+    after earlier tickets in the group have been consumed. -/
+theorem stage_next {s : State} {v : View} {g : Group} {xs : Words} {op : ABI.Access}
+    (has : s.groups.lookup v = some g) (contributes : xs.isEmpty = false)
+    (reduction : op ≠ .mut) (ty : SSA.Ty) :
+    (s.stage v ty op xs).groups.lookup v =
+      some ⟨g.values.zipWith (combine op ty) xs, g.pending + 1⟩ := by
+  simp [State.stage, has, contributes, reduction]
+
+theorem zero_budget (f : Function) (args : Words) (views : Array View) (mem : Array Words)
+    (caller : Call) : calculate f args views mem 0 caller = .error .limit := by
+  simp [calculate]
   rfl
 
 end Ref

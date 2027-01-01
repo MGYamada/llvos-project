@@ -134,7 +134,7 @@ private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Funct
     ir := ir ++ "  %second = alloca ptr\n  %budget = alloca i64\n  store i64 -1, ptr %budget\n"
     let width := p.kernels.foldl (fun n k => max n k.params.size) 1
     ir := ir ++ s!"  %handles = alloca ptr, i64 {width}\n  %args = alloca i64, i64 {width}\n" ++
-      s!"  %modes = alloca i64, i64 {width}\n"
+      s!"  %modes = alloca i64, i64 {width}\n  %reads = alloca i8, i64 {width}\n"
     for name in ABI.callbacks, slot in [:ABI.callbacks.size] do ir := ir ++ get "ops" "ptr" slot name
     for a in f.params, i in [:f.params.size] do
       if a.access != .scalar then
@@ -205,11 +205,14 @@ private def nativeAction (p : Program) (b : Binding) (site : String) (a : Action
         | .scalar ty v =>
           let (code, x) := pack ("pack" ++ name) ty v
           (code, x, "null", Access.scalar)
+      let reads := p.kernels[k]!.blocks.any fun block =>
+        block.body.any fun op => match op with | .load _ _ x _ => x == i | _ => false
+      ir := ir ++ put "reads" "i8" i ("read" ++ name) (if reads then "1" else "0")
       ir := ir ++ setup ++ put "args" "i64" i ("s" ++ name) scalar ++
         put "handles" "ptr" i ("a" ++ name) handle ++
         put "modes" "i64" i ("m" ++ name) (toString mode.code)
     ir := ir ++ s!"  %h{d} = call ptr %launch(ptr %ctx, ptr {p.kernels[k]!.name}, i64 {k}, " ++
-      s!"i64 {args.size}, ptr %handles, ptr %args, ptr %modes)\n"
+      s!"i64 {args.size}, ptr %handles, ptr %args, ptr %modes, ptr %reads)\n"
   | .wait t => ir := s!"  call void %wait(ptr %ctx, ptr %h{t})\n"
   | .release x => ir := s!"  call void %release(ptr %ctx, ptr %h{x})\n"
   | .load d ty x n =>

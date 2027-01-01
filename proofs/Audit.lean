@@ -399,3 +399,7 @@ import LLVOS.Device.Ownership
 #print axioms LLVOS.LLO1.Ref.split_partition
 #print axioms LLVOS.LLO1.Ref.staged_private
 #print axioms LLVOS.LLO1.Ref.failed_wait
+#print axioms LLVOS.LLO1.divide_zero
+#print axioms LLVOS.LLO1.signed_overflow
+#print axioms LLVOS.LLO1.Ref.stage_next
+#print axioms LLVOS.LLO1.Ref.zero_budget

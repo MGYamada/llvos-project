@@ -1,0 +1,21 @@
+llo 1
+
+; Some lanes need two loads, others only one. No MPI operation is issued
+; by an individual lane. A bad index is observed only if the load executes.
+define kernel @gather(&[i16] %src, &[i64] %indices, &mut [i16] %dst, i1 %guard) {
+  %j = load i64 %indices, %index
+  %outside = icmp uge i64 %j, %src.len
+  %skip = and i1 %outside, %guard
+  br i1 %skip, label %missing, label %read
+missing:
+  ret i16 0
+read:
+  %value = load i16 %src, %j
+  ret i16 %value
+}
+
+define llo @run(&[i16] %src, &[i64] %indices, &mut [i16] %dst, i1 %guard) system 2 {
+  %t = launch @gather(%src, %indices, %dst, %guard)
+  wait %t
+  ret void
+}

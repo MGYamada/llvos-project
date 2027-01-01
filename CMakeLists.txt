@@ -258,7 +258,8 @@ install(FILES native/include/llvos/llo1.h "${llo1_header}" DESTINATION include/l
 install(TARGETS llo1_cpu llvos_runtime ARCHIVE DESTINATION "${llvos_home}" COMPONENT SDK)
 install(FILES ${lean_archives} DESTINATION "${llvos_home}" COMPONENT SDK)
 install(FILES examples/hello.llo examples/profile.llo examples/parameters.llo examples/llo1-step.llo
-  examples/llo1-reverse.llo examples/llo1-wait.llo examples/llo1-carry.llo
+  examples/llo1-reverse.llo examples/llo1-wait.llo examples/llo1-carry.llo examples/llo1-parts.llo
+  examples/llo1-gather.llo examples/llo1-reduce.llo
   examples/device.llo examples/device-split.llo examples/device-llvm.llo DESTINATION share/llvos/examples COMPONENT SDK)
 
 set(installed_flags "")
@@ -298,17 +299,22 @@ if(BUILD_TESTING)
   add_test(NAME llo1 COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/llo1.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
   set_tests_properties(llo1 PROPERTIES TIMEOUT 180)
-  add_library(llo1_api_client OBJECT tests/llo1_api.c)
-  target_link_libraries(llo1_api_client PRIVATE MPI::MPI_C llo1_cpu)
-  add_custom_command(OUTPUT "${tool_bin}/llo1-api-test"
-    COMMAND "${leanc}" $<TARGET_OBJECTS:llo1_api_client> "$<TARGET_FILE:llo1_cpu>" ${llo1_flags}
-      -o "${tool_bin}/llo1-api-test"
-    DEPENDS llvos llo1_cpu llo1_api_client $<TARGET_OBJECTS:llo1_api_client> ${lean_archives}
-    COMMAND_EXPAND_LISTS VERBATIM)
-  add_custom_target(llo1_api_test ALL DEPENDS "${tool_bin}/llo1-api-test")
-  add_test(NAME llo1_ownership COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/llo1_ownership.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
-  set_tests_properties(llo1_ownership PROPERTIES TIMEOUT 240)
+  foreach(client api wire)
+    add_library(llo1_${client}_client OBJECT tests/llo1_${client}.c)
+    add_dependencies(llo1_${client}_client llo1_cpu)
+    target_link_libraries(llo1_${client}_client PRIVATE MPI::MPI_C llo1_cpu)
+    add_custom_command(OUTPUT "${tool_bin}/llo1-${client}-test"
+      COMMAND "${leanc}" $<TARGET_OBJECTS:llo1_${client}_client> "$<TARGET_FILE:llo1_cpu>" ${llo1_flags}
+        -o "${tool_bin}/llo1-${client}-test"
+      DEPENDS llvos llo1_cpu llo1_${client}_client $<TARGET_OBJECTS:llo1_${client}_client> ${lean_archives}
+      COMMAND_EXPAND_LISTS VERBATIM)
+    add_custom_target(llo1_${client}_test ALL DEPENDS "${tool_bin}/llo1-${client}-test")
+  endforeach()
+  foreach(suite llo1_ownership llo1_numeric llo1_reduce)
+    add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
+    set_tests_properties(${suite} PROPERTIES TIMEOUT 240)
+  endforeach()
   add_test(NAME version COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/version.py" "${PROJECT_VERSION}" "${tool_bin}" "${LLVM_VERSION}")
   add_test(NAME installation COMMAND "${Python3_EXECUTABLE}" -B

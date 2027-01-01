@@ -89,15 +89,28 @@ void Runtime::gather(Slice &s, Bytes &out, bool fromMemory) {
     }
 }
 
-void Runtime::commit(const Slice &s, const Bytes &in) {
+// Local staging is packed in the root's ascending chunk order. A split
+// changes only the covered coordinates. It never moves committed data.
+template<class F>
+static Word localPieces(const Slice &s, F &&visit) {
+    Word local = 0;
     const size_t w = width(s.root->type);
     for (auto &c : s.root->chunks) {
         const Word first = std::max(c.start, s.start);
         const Word last = std::min(c.start + c.bytes.size()/w, s.start + s.length);
-        if (first < last)
-            std::memcpy(c.bytes.data() + (first-c.start)*w,
-                        in.data() + (first-s.start)*w, (last-first)*w);
+        if (first < last) {
+            visit(c.bytes.data() + (first-c.start)*w, first - s.start, local, last - first);
+            local += last - first;
+        }
     }
+    return local;
+}
+
+void Runtime::commit(const Slice &s, const Bytes &in) {
+    const auto w = width(s.root->type);
+    localPieces(s, [&](Byte *dst, Word lane, Word, Word count) {
+        std::memcpy(dst, in.data()+lane*w, count*w);
+    });
 }
 
 namespace {
@@ -184,7 +197,7 @@ void release(Runtime *rt, Slice *s) { rt->slices.erase(s); }
 uint32_t status(Runtime *rt) { return rt->error ? 1 : 0; }
 
 Ticket *launch(Runtime *rt, Kernel kernel, Word /*kernelID*/, Word argc,
-               Slice *const *handles, Word *args, const Word *modes) {
+               Slice *const *handles, Word *args, const Word *modes, const Byte *reads) {
     Slice *primary = nullptr;
     for (size_t i = 0; i < argc; ++i) {
         if (modes[i] == LLVOS_ACCESS_SCALAR) continue;
@@ -197,6 +210,9 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word /*kernelID*/, Word argc,
         }
     }
     const Word n = primary->length;
+    const auto aligned = [primary](const Slice *s) {
+        return s->start == primary->start && s->root->length == primary->root->length;
+    };
     Ticket *job = nullptr;
     std::vector<Bytes> snapshots, outputs;
     std::vector<const Byte *> views;
@@ -214,15 +230,16 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word /*kernelID*/, Word argc,
             if (mode == LLVOS_ACCESS_SCALAR) continue;
             auto *s = handles[i];
             const auto bytes = s->length * width(s->root->type);
-            if (n && (mode == LLVOS_ACCESS_READ || mode == LLVOS_ACCESS_MUT)) {
+            if (n && reads[i]) {
                 snapshots[i].resize(bytes);
                 views[i] = snapshots[i].data();
             }
             if (mode == LLVOS_ACCESS_READ) continue;
             job->targets.push_back(s);
             operations.push_back(mode);
-            outputs.emplace_back(bytes);
-            s->staged.resize(bytes);
+            const auto local = localPieces(*s, [](Byte *, Word, Word, Word) {}) * width(s->root->type);
+            outputs.emplace_back(aligned(s) ? local : bytes);
+            if (mode != LLVOS_ACCESS_MUT || !aligned(s)) s->staged.resize(local);
         }
         row.resize(outputs.size());
     })) {
@@ -233,18 +250,20 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word /*kernelID*/, Word argc,
         if (!snapshots[i].empty()) rt->gather(*handles[i], snapshots[i], true);
     for (size_t i = 0; i < outputs.size(); ++i) {
         auto &s = *job->targets[i];
-        if (s.pending++ == 0 && operations[i] != LLVOS_ACCESS_MUT)
-            rt->gather(s, s.staged, true);
+        if (s.pending++ == 0 && operations[i] != LLVOS_ACCESS_MUT) {
+            const auto w = width(s.root->type);
+            localPieces(s, [&](Byte *src, Word, Word local, Word count) {
+                std::memcpy(s.staged.data()+local*w, src, count*w);
+            });
+        }
     }
 
     // Each lane is evaluated once, by the owner of the first output.
     // All loads, including nonlocal indirect loads, use the old snapshot.
-    for (auto &chunk : primary->root->chunks) {
-        const auto w = width(primary->root->type);
-        const Word first = std::max(chunk.start, primary->start);
-        const Word last = std::min(chunk.start + chunk.bytes.size()/w, primary->start + n);
-        for (Word pos = first; pos < last; ++pos) {
-            const Word lane = pos - primary->start;
+    localPieces(*primary, [&](Byte *, Word first, Word local, Word count) {
+        if (job->fault) return;
+        for (Word i = 0; i < count; ++i) {
+            const Word lane = first + i;
             Word budget = rt->limit;
             const uint32_t fault = kernel(lane, args, views.data(), row.data(), &budget);
             if (fault) {
@@ -254,11 +273,11 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word /*kernelID*/, Word argc,
             }
             for (size_t j = 0; j < outputs.size(); ++j) {
                 const auto size = width(job->targets[j]->root->type);
-                write(outputs[j].data() + lane*size, size, row[j]);
+                const Word slot = aligned(job->targets[j]) ? local + i : lane;
+                write(outputs[j].data() + slot*size, size, row[j]);
             }
         }
-        if (job->fault) break;
-    }
+    });
     // Discovering a fault and reporting it are separate events. The
     // smallest failing lane wins independently of physical placement.
     MPI_Allreduce(MPI_IN_PLACE, &job->index, 1, MPI_UINT64_T, MPI_MIN, rt->comm);
@@ -271,16 +290,22 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word /*kernelID*/, Word argc,
     for (size_t j = 0; j < outputs.size(); ++j) {
         auto &s = *job->targets[j];
         auto &values = outputs[j];
-        rt->gather(*primary, values, false);
-        if (operations[j] == LLVOS_ACCESS_MUT) {
+        if (!aligned(&s)) rt->gather(*primary, values, false);
+        else if (operations[j] == LLVOS_ACCESS_MUT) {
             s.staged.swap(values);
             continue;
         }
         const auto w = width(s.root->type);
-        for (size_t pos = 0; pos < values.size(); pos += w) {
-            auto *dst = s.staged.data() + pos;
-            write(dst, w, combine(s.root->type, operations[j], read(dst, w), read(values.data()+pos, w)));
-        }
+        localPieces(s, [&](Byte *, Word lane, Word local, Word count) {
+            auto *src = values.data() + (aligned(&s) ? local : lane)*w;
+            auto *dst = s.staged.data() + local*w;
+            if (operations[j] == LLVOS_ACCESS_MUT) {
+                std::memcpy(dst, src, count*w);
+                return;
+            }
+            for (Word i = 0; i < count; ++i, dst += w, src += w)
+                write(dst, w, combine(s.root->type, operations[j], read(dst, w), read(src, w)));
+        });
     }
     return job;
 }
@@ -296,7 +321,10 @@ void waitTicket(Runtime *rt, Ticket *job) {
     // commit. No rank can start publishing before all ranks report success.
     for (auto *s : job->targets) {
         if (--s->pending) continue;
-        rt->commit(*s, s->staged);
+        const auto w = width(s->root->type);
+        localPieces(*s, [&](Byte *dst, Word, Word local, Word count) {
+            std::memcpy(dst, s->staged.data() + local*w, count*w);
+        });
         Bytes().swap(s->staged);
     }
     rt->tickets.erase(job);
