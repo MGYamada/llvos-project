@@ -11,6 +11,9 @@ private def version := "LLVOS 0.1.4"
 private def usage := version ++ "\n\n" ++
   "  llvos --version\n" ++
   "  llvos --help\n" ++
+  "  llvos --emit-llo-ir FILE.llo [--entry=NAME] [--link-llvm=LIBRARY]...\n" ++
+  "  llvos --emit-image FILE.llo -o IMAGE [--entry=NAME] [--link-llvm=LIBRARY]...\n" ++
+  "  llvos --check-image IMAGE\n" ++
   "  " ++ Doctor.usage ++ "\n" ++
   "  llvos FILE.llo [-o OUTPUT]\n" ++
   "  llvos FILE.bc [-o OUTPUT] (LLVM or LLVOS bitcode, native build)\n" ++
@@ -52,8 +55,8 @@ private def number (s : String) : IO Nat :=
 private def readBytes (file : String) : IO ByteArray := do
   if file == "-" then (← IO.getStdin).readBinToEnd else IO.FS.readBinFile file
 
-private def readInput (file : String) (keepGraph := false) : IO Input := do
-  let (input, _) ← IO.ofExcept ((← Toolchain.read (← readBytes file) keepGraph).mapError
+private def decodeInput (file : String) (bytes : ByteArray) (keepGraph := false) : IO Input := do
+  let (input, _) ← IO.ofExcept ((← Toolchain.read bytes keepGraph).mapError
     (fun e => s!"{file}: {e}"))
   if let .control p := input then
     return .control { p with source := { p.source with file } }
@@ -79,11 +82,19 @@ private def report (status : String) (diagnostics : List Diagnostic)
   printResult (Json.mkObj fields).compress
   return if status == "accepted" then 0 else 1
 
-private def checkJson (args : List String) (params : Array String) : IO UInt32 := do
+private def checkJson (args : List String) (params : Array String) (opts : LLO1.Options) : IO UInt32 := do
   let [file, "--json"] := args | return ← report "error" [diagnostic .usageError usage]
   if file == "--json" then return ← report "error" [diagnostic .usageError usage]
   let bytes ← try readBytes file catch e =>
     return ← report "error" [diagnostic .inputError (toString e)]
+  if LLO1.isModule bytes || opts.entry.isSome || !opts.libraries.isEmpty then
+    match ← LLO1.compile file bytes opts with
+    | .error d => return ← report "rejected" [d]
+    | .ok (_, p) =>
+      if !params.isEmpty then
+        if let .error e := p.bind 1 (params.toList.map fun s => (s.drop "--llvos-arg=".length).toString) then
+          return ← report "rejected" [diagnostic .invalidArgument e]
+      return ← report "accepted" []
   let parsed ← try Toolchain.read bytes catch e =>
     return ← report "error" [diagnostic .inputError (toString e)]
   match parsed with
@@ -94,10 +105,12 @@ private def checkJson (args : List String) (params : Array String) : IO UInt32 :
     report "accepted" []
   | .error ds => report "rejected" (ds.primary :: ds.others)
 
-private def loadInput (file : String) (params : Array String) (keepGraph := false) : IO Execution := do
-  let input ← readInput file keepGraph
+private def prepareInput (input : Input) (params : Array String) : IO Execution := do
   IO.ofExcept (input.prepare params (← IO.getEnv "LLVOS_PLACEMENT") (← IO.getEnv "LLVOS_HOST_LIMIT_BYTES")
     (← IO.getEnv "LLVOS_WINDOW_DISABLE"))
+
+private def loadInput (file : String) (params : Array String) (keepGraph := false) : IO Execution := do
+  prepareInput (← decodeInput file (← readBytes file) keepGraph) params
 
 private def missingBoot : IO α :=
   throw <| IO.userError "distributed execution requires 'define llo @boot()' or an @boot with named integer parameters"
@@ -153,9 +166,15 @@ private def link (src output : String) : IO Unit := do
     if !result.stderr.isEmpty then IO.eprint result.stderr
     if result.exitCode != 0 then throw (IO.userError s!"link failed (exit {result.exitCode})")
 
-private def run (args : List String) (params : Array String) : IO Unit := do
+private def run (args : List String) (params : Array String) (opts : LLO1.Options) : IO Unit := do
   let replay := replay params
   let load := fun file => loadInput file params
+  let explicit := opts.entry.isSome || !opts.libraries.isEmpty
+  if explicit && !["--check", "--emit-llo-ir", "--emit-llvm", "--emit-image", "--run-ref"].contains (args.headD "") then
+    throw <| IO.userError "--entry and --link-llvm require an LLO 1 source command"
+  let compile := fun file bytes => do
+    IO.ofExcept ((← LLO1.compile file bytes opts).mapError fun e => s!"{file}: {e}")
+  let bindings := params.toList.map fun s => (s.drop "--llvos-arg=".length).toString
   if !params.isEmpty && !(args.headD "").startsWith "--" then
     throw <| IO.userError "link the unbound program and pass --llvos-arg to the executable"
   if !params.isEmpty && ["--help", "--version"].contains (args.headD "") then
@@ -163,6 +182,24 @@ private def run (args : List String) (params : Array String) : IO Unit := do
   match args with
   | ["--help"] | ["-h"] => printResult usage
   | ["--version"] => printResult version
+  | ["--emit-llo-ir", file] =>
+    unless params.isEmpty do throw <| IO.userError "IR emission does not bind launch arguments"
+    let (_, p) ← compile file (← readBytes file)
+    printResult (LLO1.emit p)
+  | ["--emit-image", file, "-o", output] =>
+    unless params.isEmpty do throw <| IO.userError "Image creation does not bind launch arguments"
+    let (im, _) ← compile file (← readBytes file)
+    if ← FilePath.pathExists output then
+      for input in file :: opts.libraries.toList do
+        if input != "-" && (← IO.FS.realPath input) == (← IO.FS.realPath output) then
+          throw <| IO.userError "refusing to overwrite an input"
+    IO.FS.writeFile output im.encode
+  | ["--check-image", file] =>
+    let image ← IO.ofExcept (LLO1.Image.decode (← IO.FS.readFile file))
+    let p ← IO.ofExcept ((LLO1.check {image}).mapError toString)
+    IO.ofExcept ((← Reader.check (LLO1.emit p).toUTF8).mapError toString)
+    unless bindings.isEmpty do discard <| IO.ofExcept (p.bind 1 bindings)
+    printResult s!"{file}: OK"
   | "--inspect" :: rest =>
     let json := rest.getLast? == some "--json"
     let (file, rank, dump) ← match (if json then rest.dropLast else rest) with
@@ -172,7 +209,12 @@ private def run (args : List String) (params : Array String) : IO Unit := do
       | _ => throw (IO.userError usage)
     printResult (← Inspect.render file params rank dump json)
   | ["--check", file] =>
-    let input ← readInput file
+    let bytes ← readBytes file
+    if explicit || LLO1.isModule bytes then
+      let (_, p) ← compile file bytes
+      unless bindings.isEmpty do discard <| IO.ofExcept (p.bind 1 bindings)
+      return ← printResult s!"{file}: OK"
+    let input ← decodeInput file bytes
     IO.ofExcept (input.checkArguments params)
     if let .template t _ := input then
       if params.isEmpty then
@@ -181,7 +223,12 @@ private def run (args : List String) (params : Array String) : IO Unit := do
     printResult s!"{file}: OK"
   | ["--run-ref", file, n] =>
     let size ← number n
-    let rows ← match ← load file with
+    let bytes ← readBytes file
+    if explicit || LLO1.isModule bytes then
+      let (_, p) ← compile file bytes
+      if let some v ← IO.ofExcept (LLO1.reference p size bindings) then printResult (toString v)
+      return
+    let rows ← match ← prepareInput (← decodeInput file bytes) params with
       | .llo p => IO.ofExcept (Reference.run p size)
       | .control p _ => IO.ofExcept ((Control.Reference.run p size).map (·.out))
       | .llvm .. => missingBoot
@@ -220,7 +267,13 @@ private def run (args : List String) (params : Array String) : IO Unit := do
   | ["--emit-llvm", file, n, rank] =>
     let size ← number n
     let r ← number rank
-    let ir ← Targets.rankIR (← load file) size r
+    let bytes ← readBytes file
+    if explicit || LLO1.isModule bytes then
+      let (_, p) ← compile file bytes
+      let (ir, _, _) ← IO.ofExcept (LLO1.specialize p size r bindings)
+      IO.ofExcept ((← Reader.check ir.toUTF8).mapError toString)
+      return ← printResult ir
+    let ir ← Targets.rankIR (← prepareInput (← decodeInput file bytes) params) size r
     writeStdout do (← IO.getStdout).write ir
   | ["--emit-object", file, n, rank, "--target", triple, "-o", output] =>
     Targets.emitObject (← load file) file (← number n) (← number rank) triple output
@@ -249,9 +302,10 @@ def main (args : List String) : IO UInt32 := do
       printResult message
       return if ok then 0 else 1
     let (parameters, args) := args.partition (fun arg => arg == "--llvos-arg" || arg.startsWith "--llvos-arg=")
+    let (opts, args) ← IO.ofExcept (LLO1.options args)
     if let "--check" :: rest := args then
-      if rest.contains "--json" then return ← checkJson rest parameters.toArray
-    run args parameters.toArray
+      if rest.contains "--json" then return ← checkJson rest parameters.toArray opts
+    run args parameters.toArray opts
     return 0
   catch e =>
     IO.eprintln s!"llvos: {e}"

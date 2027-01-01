@@ -1298,7 +1298,28 @@ private def testControl : IO Unit := do
   ensure ((← IO.ofExcept (SSA.enter swap 1 #[12, 23])) == #[23, 12]) "parallel phi swap"
   IO.println "Control image, back-edge loans, linear receipts, simultaneous phi and fuel passed"
 
+private def testLLO1 : IO Unit := do
+  let sample ← IO.FS.readFile "examples/llo1-step.llo"
+  let admit := fun text => (LLO1.parse text >>= LLO1.check).mapError toString
+  let src ← IO.ofExcept ((LLO1.parse sample).mapError toString)
+  let image ← IO.ofExcept (LLO1.Image.decode src.image.encode)
+  let p ← IO.ofExcept ((LLO1.check {image}).mapError toString)
+  for size in [1, 3] do
+    ensure ((← IO.ofExcept (LLO1.reference p size [])) == some 4) "LLO 1 reference result"
+  let parameterized := sample.replace "@run() system 2" "@run(i64 %P) system %P"
+  let dynamic ← IO.ofExcept (admit (parameterized.replace "alloc i64 4" "alloc i64 %P"))
+  let (logical, inputs) ← IO.ofExcept (dynamic.bind 4 ["P=8"])
+  ensure (logical == 8 && inputs == #[8, 4]) "LLO 1 logical count and MPI size are distinct"
+  rejects (dynamic.bind 4 ["P=8", "P=8"]) "expected one argument"
+  rejects (admit (sample.replace "wait %t" "wait %t\n  wait %t")) "already waited"
+  rejects (admit (sample.replace "wait %t" "release %x")) "outstanding mutable borrow"
+  rejects (admit (sample.replace "release %x" "%y = alloc i64 %r")) "known at startup"
+  let wrapped ← IO.ofExcept (admit (sample.replace "add i64 %index, 1" "add i64 -1, 1"))
+  ensure ((← IO.ofExcept (LLO1.reference wrapped 2 [])) == some 0) "LLO 1 i64 wrapping"
+  IO.println "LLO 1 binding, Image re-admission, linear tickets and reference execution passed"
+
 def main : IO Unit := do
+  testLLO1
   testSystems
   testMemory
   testCompiler

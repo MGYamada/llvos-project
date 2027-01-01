@@ -1,0 +1,15 @@
+llo 1
+
+define kernel @step(&mut [i64] %dst) {
+  %v = add i64 %index, 1
+  ret i64 %v
+}
+
+define llo @run() system 2 {
+  %x = alloc i64 4
+  %t = launch @step(%x)
+  wait %t
+  %r = load i64 %x, 3
+  release %x
+  ret i64 %r
+}
