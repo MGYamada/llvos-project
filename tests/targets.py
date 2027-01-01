@@ -12,6 +12,39 @@ from native import ROOT, check, rows, run
 from tile_ir import MASK, execute, read_tile
 
 
+def check_colab(meta):
+    """Check only the pinned input and CPU comparisons. Never run the driver or report cells."""
+    path = ROOT / "notebooks/ptx-smoke-test.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    check(notebook["nbformat"] == 4 and notebook["metadata"]["accelerator"] == "GPU", path)
+    cells = [c for c in notebook["cells"] if c["cell_type"] == "code"]
+    check([c["id"] for c in cells] == ["fixture", "checks", "driver", "report"], path)
+    offline = {}
+    for cell in cells:
+        check(not cell["outputs"] and cell["execution_count"] is None, cell["id"])
+        code = compile("".join(cell["source"]), f"{path}#{cell['id']}", "exec")
+        if cell["id"] in {"fixture", "checks"}:
+            exec(code, offline)
+    offline["check_fixture"]()
+    # The fixture records its own compiler revision. Compare the call layout,
+    # without requiring identical assembly formatting on every LLVM build.
+    for field in ("architecture", "threads", "kernels"):
+        check(offline["MANIFEST"][field] == meta[field], field)
+    check(offline["CPU"] == dict(reference=44870400, native=44870400), path)
+
+    guard = offline["GUARD"]
+    words = [guard, 7, guard, guard]
+    offline["check_words"]("offline", words, [7], 2)
+    for i in range(len(words)):
+        changed = words.copy()
+        changed[i] ^= 1
+        try:
+            offline["check_words"]("offline", changed, [7], 2)
+        except ValueError:
+            continue
+        raise AssertionError(f"undetected change to word {i}")
+
+
 def main(tools, llvm, mpi):
     cli, lli = tools / "llvos", tools / "llvos-lli"
     source = ROOT / "examples/device.llo"
@@ -103,6 +136,7 @@ def main(tools, llvm, mpi):
             return ir, text, meta
 
         ir, ptx, meta = emit(source, "--llvos-arg=N=513")
+        check_colab(meta)
         check("add i64 %start, %delta" in ir and ir.count("icmp ult i64 %offset, %count") == 2, ir)
         check("ld.global" in ptx and ".entry llvos_map_1(" in ptx and ".entry llvos_fill_0(" in ptx, ptx)
         check(emit(job, "--llvos-arg=N=1") == (ir, ptx, meta), "device emission depends on the host launch")
