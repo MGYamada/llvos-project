@@ -224,7 +224,13 @@ private def expression (regs : Names) (functions : Array Signature) (rhs : List 
       let .fp dst ← tyOf target | throw <| diagnostic .typeMismatch "expected a floating destination type"
       let width ← SSA.Text.width t
       return .intToFP (op == "sitofp") width dst (← value regs width x)
-  | "sqrt" :: _ => throw <| diagnostic .unknownInstruction "use call @llvm.sqrt.f32 or @llvm.sqrt.f64"
+  | "sqrt" :: _ =>
+    throw <| diagnostic .unknownInstruction "expected a square root intrinsic" []
+      (some "Use call float @llvm.sqrt.f32(float %x) or call double @llvm.sqrt.f64(double %x)")
+  | op :: flag :: _ =>
+    if ["exact", "nsw", "nuw"].contains flag then
+      throw <| diagnostic .malformedInstruction s!"unsupported scalar operation flag '{flag}' on {op}" []
+        (some "Use an unflagged operation. For a C loop try clang -O0 -fwrapv -S -emit-llvm")
   | _ => pure ()
   let e ← SSA.Text.expr regs rhs
   match e with
