@@ -233,6 +233,12 @@ The language generation and Runtime, Image and Trace versions are defined
 in [Lean](../LLVOS/ABI.lean). All four start at 1. The generated header
 also identifies scalar types, borrow modes, runtime callbacks and faults.
 
+During specialization, entry blocks longer than 256 actions are split
+into internal LLVM functions of at most 256 actions each. A launch counts
+as one action. The entry keeps the original branches, joins and Trace
+events. Each call checks its status before using any results or starting
+the next part, including when a kernel reports a failure at `wait`.
+
 ## Scalar computation and limits
 
 The scalar subset uses LLVM integer types from `i1` through `i64`, `float`

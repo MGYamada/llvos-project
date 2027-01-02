@@ -7,6 +7,7 @@ from xml.etree import ElementTree
 REQUIRED = {
     "lean", "diagnostics", "scaling", "version", "installation", "llvm_input", "llvm_cli",
     "llo1", "llo1_ownership", "llo1_numeric", "llo1_reduce", "llo1_distribution", "llo1_source", "llo1_helpers",
+    "llo1_codegen",
 }
 
 

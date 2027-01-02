@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.LLO1.Transfer
+import LLVOS.LLO1.Outline
 
 public section
 
@@ -126,16 +127,20 @@ private def tick (i : Nat) : String :=
   guardIR s!"fuel{i}" s!"%room{i}" (toString Fault.limit.code) ++
   s!"  %left{i} = sub i64 %fuel{i}, 1\n  store i64 %left{i}, ptr %budget\n"
 
+private def entryStorage (p : Program) : String := Id.run do
+  let width := p.kernels.foldl (fun n k => max n k.params.size) 1
+  let mut ir := "  %second = alloca ptr\n" ++
+    s!"  %handles = alloca ptr, i64 {width}\n  %args = alloca i64, i64 {width}\n" ++
+    s!"  %modes = alloca i64, i64 {width}\n  %reads = alloca i8, i64 {width}\n"
+  for name in ABI.callbacks, slot in [:ABI.callbacks.size] do ir := ir ++ get "ops" "ptr" slot name
+  return ir
+
 private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Function) : String := Id.run do
   let mut ir := ""
   match kind with
   | .entry =>
     ir := s!"define i32 @{ABI.entry}(ptr %ctx, ptr %out, ptr %ops) \"llvos.lowered\" " ++ "{\nstart:\n"
-    ir := ir ++ "  %second = alloca ptr\n  %budget = alloca i64\n  store i64 -1, ptr %budget\n"
-    let width := p.kernels.foldl (fun n k => max n k.params.size) 1
-    ir := ir ++ s!"  %handles = alloca ptr, i64 {width}\n  %args = alloca i64, i64 {width}\n" ++
-      s!"  %modes = alloca i64, i64 {width}\n  %reads = alloca i8, i64 {width}\n"
-    for name in ABI.callbacks, slot in [:ABI.callbacks.size] do ir := ir ++ get "ops" "ptr" slot name
+    ir := ir ++ entryStorage p ++ "  %budget = alloca i64\n  store i64 -1, ptr %budget\n"
     for a in f.params, i in [:f.params.size] do
       if a.access != .scalar then
         ir := ir ++ s!"  %h{i} = call ptr %external(ptr %ctx, i64 {i})\n"
@@ -231,11 +236,47 @@ private def nativeReturn (kind : Kind) (results : Array (Ty × Value)) (block : 
       ir := ir ++ conv ++ put "out" "i64" i ("out" ++ name) v
   return ir ++ "  ret i32 0\n"
 
+-- Each slot is an eight-byte cell. Load and store the actual LLVM type
+-- so narrow integers, floating payloads and pointers cross intact.
+private def frameIO (slots : Array Outline.Slot) (name : String) (read : Bool) : String := Id.run do
+  let mut ir := ""
+  for s in slots, i in [:slots.size] do
+    let (ty, reg) := match s with
+      | .value d t => (toString t, s!"%v{d}")
+      | .handle d => ("ptr", s!"%h{d}")
+    let addr := s!"%frame.{name}.{i}"
+    ir := ir ++ s!"  {addr} = getelementptr i64, ptr %frame, i64 {i}\n"
+    ir := ir ++ if read then s!"  {reg} = load {ty}, ptr {addr}\n"
+      else s!"  store {ty} {reg}, ptr {addr}\n"
+  return ir
+
+private def emitPart (p : Program) (b : Binding) (part : Outline.Part) (id : String) :
+    String × String := Id.run do
+  let args := "ptr %ctx, ptr %ops, ptr %frame, ptr %budget"
+  let sym := "@llvos.part." ++ id
+  let mut body := s!"define internal i32 {sym}({args}) noinline " ++ "{\nstart:\n" ++
+    entryStorage p ++ "  %scratch = alloca i64\n" ++ frameIO part.inputs "in" true
+  for a in part.body, j in [:part.body.size] do
+    body := body ++ match a with
+      | .calc d e => emitCalc p d e true
+      | _ => nativeAction p b (toString j) a
+  body := body ++ frameIO part.outputs "out" false ++ "  ret i32 0\n}\n"
+  -- The callee can return either a scalar fault or a runtime failure.
+  -- Test that status before touching any outputs or entering another part.
+  let code := s!"%part.{id}"
+  let call := frameIO part.inputs (id ++ ".in") false ++
+    s!"  {code} = call i32 {sym}({args})\n  %ok.{id} = icmp eq i32 {code}, 0\n" ++
+    guardIR ("part." ++ id) ("%ok." ++ id) code ++ frameIO part.outputs (id ++ ".out") true
+  return (body, call)
+
 private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : Option Binding) :
     String := Id.run do
+  let (plan, width) := if binding.isSome && kind == .entry then Outline.plan f else (#[], 0)
+  let mut helpers := ""
   let mut ir := match binding with
     | none => sourceHeader p kind f
     | some b => nativeHeader p b kind f
+  if width > 0 then ir := ir ++ s!"  %frame = alloca i64, i64 {width}\n"
   ir := ir ++ "  br label %b0\n"
   for block in f.blocks, i in [:f.blocks.size] do
     ir := ir ++ s!"b{i}:\n"
@@ -248,7 +289,14 @@ private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : O
     if binding.isSome then
       if kind == .entry then ir := ir ++ s!"  call void %visit(ptr %ctx, i64 {i})\n"
       else ir := ir ++ tick i
-    for a in block.body, j in [:block.body.size] do
+    let parts := plan[i]?.getD #[]
+    if let some b := binding then
+      for part in parts, j in [:parts.size] do
+        let (body, call) := emitPart p b part s!"{i}.{j}"
+        helpers := helpers ++ body
+        ir := ir ++ call
+    let actions := if parts.isEmpty then block.body else #[]
+    for a in actions, j in [:actions.size] do
       match a with
       | .calc dst e => ir := ir ++ emitCalc p dst e binding.isSome
       | .load dst ty x n =>
@@ -269,7 +317,7 @@ private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : O
       ir := ir ++ if binding.isSome then nativeReturn kind block.returns i else sourceReturn block.returns i
     else
       ir := ir ++ s!"  br label %edge{i}\nedge{i}:\n" ++ block.exit.llvm (fun j => s!"b{j}")
-  return ir ++ "}\n"
+  return helpers ++ ir ++ "}\n"
 
 def emit (p : Program) (binding : Option Binding) : String := Id.run do
   let mut ir := if binding.isSome then "" else declarations
