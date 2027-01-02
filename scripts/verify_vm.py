@@ -89,10 +89,10 @@ def verify(root, name):
     require(meta["revision"] == digest((setup / "project.tar.gz").read_bytes()) and
             meta["linking"] == "static" and meta["llvm"] == "23.1.7" and
             meta["ranks"] == 3 and meta["samples"] == 5 and
-            meta["sha256"] == digest(Path("examples/llvm-worker.llo").read_bytes()),
+            meta["sha256"] == digest(Path("examples/llo1-step.llo").read_bytes()),
             "Wrong Linux benchmark inputs")
     require(set(timing["series"]) == {"llvm", "llvos_cli", "embedded_default", "source",
-            "source_broadcast", "bc_o2", "bc_o2_broadcast", "embedded_o2", "bc_o2_cached"} and
+            "source_broadcast", "image_o0", "image_o2", "embedded_o2", "image_o2_cached"} and
             all("first" in series and len(series["repetitions"]) == meta["samples"]
                 for series in timing["series"].values()), "Incomplete Linux measurements")
     report = json.loads((campaign / "report.json").read_text())

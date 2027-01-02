@@ -21,3 +21,9 @@ root = "Main"
 [[lean_exe]]
 name = "tests"
 root = "Tests"
+
+# Only the non-installed regression fixtures build this executable.
+[[lean_exe]]
+name = "llvos_model_tests"
+srcDir = "tests/model"
+root = "Model"

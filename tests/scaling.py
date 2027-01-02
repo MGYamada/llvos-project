@@ -1,4 +1,4 @@
-"""Measure long checks and control loops, verifying diagnostics and results."""
+"""Measure long LLO 1 computations and wide groups of outstanding loans."""
 
 import json
 from pathlib import Path
@@ -11,134 +11,61 @@ from native import ROOT, check, run
 
 
 CLI = ROOT / ".lake/build/bin/llvos"
-
-
-def program(kind, lines):
-    yield "system @s = ring 4"
-    yield "define llo @boot() {"
-    if kind == "exchange":
-        yield "%start = spawn @identity(i64 %pid) on all"
-        yield "%v = wait %start"
-        for i in range(lines // 2):
-            yield f"%t{i} = iexchange i64 %v to next"
-            yield f"%result{i} = wait %t{i}"
-    else:
-        yield "%data = alloc i64 8 across all"
-        for i in range(lines // 5):
-            yield f"%w{i} = borrow.window read %data on 0"
-            yield f"%v{i} = window.sum i64 %w{i}"
-            yield f"close %w{i}"
-            yield f"%t{i} = spawn @identity(i64 %v{i}) on 0"
-            yield f"wait %t{i}"
-        yield "release %data"
-    yield "ret void"
-    yield "}"
-
-
-def outstanding(root, samples):
-    for kind in ("read", "add", "unjoined"):
-        path = root / f"{kind}.llo"
-        for n in (2000, 4000):
-            lines = ["system @s = ring 4", "define llo @boot() {"]
-            if kind == "unjoined":
-                for i in range(n):
-                    lines.extend([f"%g{i} = spawn @fill(i64 1) on all", f"%v{i} = wait %g{i}",
-                                  f"%t{i} = iexchange i64 %v{i} to next"])
-            else:
-                lines.append(f"%x = alloc i64 {n} across all")
-                lines.extend(f"%w{i} = borrow.window {kind} %x from {i} count 1 on 0" for i in range(n))
-                lines.extend(f"close %w{i}" for i in range(n))
-                lines.append("release %x")
-            path.write_text("\n".join(lines + ["ret void", "}"]))
-            times = []
-            for _ in range(samples):
-                start = perf_counter()
-                out, err = run([CLI, "--check", path, "--json"], success=kind != "unjoined",
-                               expected_exit=int(kind == "unjoined"))
-                times.append(perf_counter() - start)
-                items = json.loads(out)["diagnostics"]
-                check(not err and len(items) == (2 * n if kind == "unjoined" else 0), len(items))
-                if items:
-                    for i in range(n):
-                        ticket, field = items[2*(n-i-1):2*(n-i)]
-                        check((ticket["names"], ticket["line"], field["names"], field["line"]) ==
-                              ([f"%t{i}"], 5+3*i, [f"%v{i}", f"%t{i}"], 4+3*i), (ticket, field))
-            print(f"{kind} {n} outstanding, median {median(times):.3f} s", flush=True)
-
-
-def control_loop(root, samples):
-    source = """define llo @boot() {
-entry:
-  br label %loop
-loop:
-  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
-  %t = spawn @identity(i64 %pid) on all
-  %v = wait %t
-  %s = reduce.add i64 %v on all
-  %j = add i64 %i, 1
-  %c = icmp ult i64 %j, ITERATIONS
-  br i1 %c, label %loop, label %done
-done:
-  %u = spawn @identity(i64 %i) on 0
-  wait %u
-  ret void
+HEADER = """llo 1
+define kernel @count(&reduce(add) [i64] %x) {
+  ret i64 1
 }
+define llo @run() system %size {
+  %x = alloc i64 1
 """
-    path = root / "loop.llo"
-    for n in (8000, 24000):
-        path.write_text(source.replace("ITERATIONS", str(n)))
-        times = []
-        for _ in range(samples):
-            start = perf_counter()
-            out, err = run([CLI, "--run-ref", path, 2])
-            times.append(perf_counter() - start)
-            check(not err and out == f"rank=0 pid=0 site={3*n} result={n-1}\n", (out, err))
-        print(f"control {n} iterations, median {median(times):.3f} s", flush=True)
-
-
-def labeled_block(root, samples):
-    path = root / "block.llo"
-    for n in (15000, 30000):
-        body = "".join(f"%t{i} = spawn @identity(i64 {i}) on all\n%v{i} = wait %t{i}\nrelease %v{i}\n"
-                       for i in range(n))
-        for label in ("", "entry:\n"):
-            path.write_text("define llo @boot() {\n" + label + body + "ret void\n}\n")
-            times = []
-            for _ in range(samples):
-                start = perf_counter()
-                out, err = run([CLI, "--check", path])
-                times.append(perf_counter() - start)
-                check(out == f"{path}: OK\n" and not err, (out, err))
-            print(f"{label.strip() or 'implicit'} {3*n} instructions, median {median(times):.3f} s",
-                  flush=True)
 
 
 def exercise(root, samples):
-    run([CLI, "--version"])
-    control_loop(root, samples)
-    labeled_block(root, samples)
-    outstanding(root, samples)
-    for kind in ("exchange", "window"):
-        path = root / f"{kind}.llo"
-        for lines in (20_000, 40_000):
-            source = list(program(kind, lines))
-            path.write_text("\n".join(source))
-            times = []
-            for _ in range(samples):
-                start = perf_counter()
-                out, err = run([CLI, "--check", path])
-                times.append(perf_counter() - start)
-                check(out == f"{path}: OK\n" and not err, (out, err))
-            print(f"{kind} {lines} repeated instructions, median {median(times):.3f} s", flush=True)
+    path = root / "long.llo"
 
-        # A ticket consumed near the start must still be distinguished from
-        # an unknown ticket, even after 40,000 intervening instructions.
-        source.insert(-2, "wait %t0")
-        path.write_text("\n".join(source))
-        out, err = run([CLI, "--check", path, "--json"], success=False, expected_exit=1)
+    def measure(label, command, expected):
+        times = []
+        for _ in range(samples):
+            start = perf_counter()
+            out, err = run([CLI, *command], limit=90)
+            times.append(perf_counter() - start)
+            check(not err and out == expected, (label, out, err))
+        print(f"{label}, median {median(times):.3f} s", flush=True)
+
+    path.write_text("""llo 1
+define llo @run(i64 %n) system %size {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret i64 %next
+}
+""")
+    for n in (8000, 24000):
+        measure(f"{n} control iterations", ["--run-ref", path, 2, f"--llvos-arg=n={n}"], f"{n}\n")
+    for n in (20000, 40000):
+        ops = "".join(f"  %v{i+1} = add i64 %v{i}, 1\n" for i in range(n))
+        path.write_text(HEADER + "  %t = launch @count(%x)\n  wait %t\n  %v0 = load i64 %x, 0\n" +
+                        ops + f"  release %x\n  ret i64 %v{n}\n}}\n")
+        measure(f"{n} scalar instructions", ["--run-ref", path, 2], f"{n+1}\n")
+        path.write_text(path.read_text().replace("  release", "  wait %t\n  release"))
+        out, err = run([CLI, "--check", path, "--json"], success=False, expected_exit=1, limit=90)
         item, = json.loads(out)["diagnostics"]
         check(not err and (item["code"], item["line"], item["names"]) ==
-              ("already-waited", len(source) - 2, ["%t0"]), item)
+              ("already-waited", n + 10, ["%t"]), item)
+    for n in (2000, 4000):
+        launches = "".join(f"  %t{i} = launch @count(%x)\n" for i in range(n))
+        waits = "".join(f"  wait %t{i}\n" for i in reversed(range(n)))
+        path.write_text(HEADER + launches + waits + "  %r = load i64 %x, 0\n  release %x\n  ret i64 %r\n}\n")
+        measure(f"{n} pending reduction tickets", ["--run-ref", path, 2], f"{n}\n")
+        path.write_text(HEADER + launches + "  ret void\n}\n")
+        out, err = run([CLI, "--check", path, "--json"], success=False, expected_exit=1, limit=90)
+        item, = json.loads(out)["diagnostics"]
+        check(not err and item["code"] == "unjoined-operation" and item["line"] == n + 7, item)
 
 
 if __name__ == "__main__":

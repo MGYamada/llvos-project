@@ -138,11 +138,14 @@ int execute(Runtime &rt, int argc, char **argv, bool broadcast, bool invalidTime
         return 1;
     }
     if (!broadcast || !rt.rank) {
+        auto start = Clock::now();
         try { image = source.compile(); }
         catch (const std::exception &e) { error = e.what(); }
+        rt.timing.read = elapsed(start);
     }
     if (!agreed()) return 1;
     if (broadcast) {
+        auto start = Clock::now();
         Word n = image.size();
         MPI_Bcast(&n, 1, MPI_UINT64_T, 0, rt.comm);
         if (!rt.prepare([&] { image.resize(n); })) {
@@ -150,6 +153,7 @@ int execute(Runtime &rt, int argc, char **argv, bool broadcast, bool invalidTime
             return 1;
         }
         rt.broadcast(reinterpret_cast<Byte *>(image.data()), image.size(), 0);
+        rt.timing.broadcast = elapsed(start);
     }
     return runImage(rt, static_cast<int>(source.launch.size()), source.launch.data(),
                     image.data(), image.size(), "llvos-lli");
@@ -180,8 +184,10 @@ int main(int argc, char **argv) {
         }
     }
     int provided = 0;
+    auto start = llvos::cpu::Clock::now();
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
     llvos::cpu::Runtime rt(MPI_COMM_WORLD);
+    rt.timing.init = llvos::cpu::elapsed(start);
     const bool same = rt.same(broadcast ? "broadcast" : "per-rank");
     deadline.reset();
     int status = 1;

@@ -228,7 +228,7 @@ def floating(compiler, launcher, directory, env):
 
 
 def main(launcher, config, probe):
-    compiler = ROOT / ".lake/build/bin/llvos"
+    compiler = ROOT / ".lake/build/bin/llvos_model_tests"
     with tempfile.TemporaryDirectory(prefix="llvos protocol ") as tmp:
         directory = Path(tmp)
         # Only the first sum is observable in the program output.

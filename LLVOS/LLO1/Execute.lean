@@ -7,13 +7,27 @@ public section
 
 namespace LLVOS.LLO1
 
+private def explain (text : String) (d : Diagnostic) : Diagnostic := Id.run do
+  let some n := d.line | return d
+  let tokens := ((Parser.tokenize (((text.splitOn "\n")[n-1]?).getD "")).head?.map (·.words)).getD []
+  let names := if d.names.isEmpty then (tokens.filter (·.startsWith "%")).eraseDups else d.names
+  let hint := match d.code with
+    | .unknownTicket => some "Use the ticket returned by launch"
+    | .alreadyWaited => some "Wait exactly once on the live ticket on each path"
+    | .loanConflict => some "Wait for the outstanding ticket before reusing the slice"
+    | .unjoinedOperation => some "Wait for every launch before returning"
+    | .unreleasedAllocation => some "Merge any pieces and release each private allocation before returning"
+    | .unknownInstruction => some "Use a supported LLO 1 instruction"
+    | _ => none
+  return {d with names, suggestion := d.suggestion <|> hint}
+
 def checkedSource (bytes : ByteArray) (entry : Option String) (library : String) :
     Except Diagnostic (Image × Program) := do
   let some text := String.fromUTF8? bytes |
     throw <| diagnostic .syntaxError "expected UTF-8 LLO source"
   if text.contains '\x00' then throw <| diagnostic .syntaxError "embedded zero byte in source"
   let source ← parse text (if library.isEmpty then #[] else #[library]) entry
-  return (source.image, ← check source)
+  return (source.image, ← (check source).mapError (explain text))
 
 /-- Direct MPI input shares the source checker with the offline compiler.
     The resulting Image is checked again on every rank before specialization. -/
@@ -57,11 +71,11 @@ private def layout (p : Program) (inputs : Inputs) : String := Id.run do
 /-- Decode and check afresh, including on ranks with no output. Never accept
     executable IR from an Image or from a launch argument. -/
 @[export llvos_llo1_prepare]
-def prepare (text : String) (size rank generation runtime : UInt32) (argv : String) :
+def prepare (bytes : ByteArray) (size rank generation runtime : UInt32) (argv : String) :
     Except String (String × String × String) := do
   unless generation.toNat == ABI.generation && runtime.toNat == ABI.runtime do
     throw "incompatible LLO generation or Runtime version"
-  let im ← Image.decode text
+  let im ← Image.decodeBytes bytes
   let p ← (check {image := im}).mapError toString
   let args := if argv.isEmpty then [] else argv.splitOn "\n"
   let (ir, inputs) ← specialize p size.toNat rank.toNat args

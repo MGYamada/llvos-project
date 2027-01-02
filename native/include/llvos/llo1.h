@@ -45,7 +45,11 @@ typedef struct {
     llvos_scalar *results;
 } llvos_call;
 
-/* Collective on an initialized MPI intracommunicator. All processes call
+/* The generated header maps llvos_run_image to a symbol qualified by
+ * the language generation and Runtime version. A mismatched client fails
+ * to link before the runtime can interpret a descriptor.
+ *
+ * Collective on an initialized MPI intracommunicator. All processes call
  * from the main thread. The call borrows all buffers until it returns.
  * Status 0 returns typed scalar results. Status 1 rejects the launch and
  * leaves all buffers untouched. Status 2 retains committed array updates

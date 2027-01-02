@@ -62,6 +62,10 @@ def Image.decode (text : String) : Except String Image := do
   unless im.selected.encode == text do throw "noncanonical Image"
   return im
 
+def Image.decodeBytes (bytes : ByteArray) : Except String Image := do
+  let some text := String.fromUTF8? bytes | throw "invalid UTF-8 in Image"
+  Image.decode text
+
 /-- Source locations are diagnostic only and do not participate in Image identity. -/
 structure Locations where
   header : Nat := 0

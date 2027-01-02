@@ -9,7 +9,7 @@ BROADCAST, LOCAL = "--llvos-broadcast", "--llvos-per-rank"
 
 
 def test(t):
-    lli = t.tools / "llvos-source"
+    lli = t.tools / "llvos-lli"
     source = ROOT / "examples/llo1-step.llo"
     sample = source.read_text()
     renamed = t.work / "renamed.ll"

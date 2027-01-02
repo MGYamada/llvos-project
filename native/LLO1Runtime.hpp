@@ -2,6 +2,7 @@
 #include "llvos/llo1.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -96,8 +97,18 @@ struct Parameter {
 
 class Trace;
 
+using Clock = std::chrono::steady_clock;
+inline double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+struct Timing {
+    double init = 0, read = 0, broadcast = 0, specialize = 0, bind = 0, jit = 0;
+};
+
 struct Runtime : World {
     using World::World;
+    Timing timing;
     std::string entryName;
     Trace *trace = nullptr;
     Word processes = 0, limit = LLVOS_DEFAULT_LIMIT;

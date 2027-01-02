@@ -78,6 +78,9 @@ def test(tools, llvm, work, mpi=None):
 
     invoke(cli, "--emit-image", source, "-o", image)
     invoke(cli, "--check-image", image)
+    broken_utf8 = work / "malformed.image"
+    broken_utf8.write_bytes(image.read_bytes().replace(b"@step", b"@st\xffp"))
+    invoke(cli, "--check-image", broken_utf8, error="invalid UTF-8 in Image")
     damaged = work / "bad.image"
     for field in ("generation", "image"):
         damaged.write_text(image.read_text().replace(f'"{field}":1', f'"{field}":2'))
@@ -124,6 +127,7 @@ def test(tools, llvm, work, mpi=None):
     assert run(3, extra, placement="2,0") == "13"
     run(2, image, placement="0,2", error="invalid LLVOS_PLACEMENT")
     run(2, damaged, error="already waited")
+    run(2, broken_utf8, error="invalid UTF-8 in Image")
     run(2, linked, "--llvos-arg=P=2", error="entry load out of bounds")
     run(2, image, placement="0", error="placement length differs")
     runner = tools / "llvos-image"

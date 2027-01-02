@@ -64,7 +64,7 @@ def expected_calls(events):
 
 
 def main(launcher, config, probe):
-    compiler = ROOT / ".lake/build/bin/llvos"
+    compiler = ROOT / ".lake/build/bin/llvos_model_tests"
     with tempfile.TemporaryDirectory(prefix="llvos profile ") as tmp:
         directory = Path(tmp)
         source = directory / "profile.llo"

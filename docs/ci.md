@@ -36,12 +36,10 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
 * `lake build`, `lake test` and [`python3 -B tests/diagnostics.py`](../tests/diagnostics.py)
   run before the CMake build. The CLI tests cover checker codes, source
   lines, repair suggestions and exit status without MPI. The
-  [scaling test](../tests/scaling.py) generates 20,000 and 40,000 instructions
-  with exchanges or a mix of Windows and workers. CI checks the result and
-  the diagnostic for reusing an early ticket. It also checks thousands of
-  simultaneous windows and the precise order of missing-wait diagnostics.
-  The reference loop checks the final site and result after 8,000 and
-  24,000 iterations of spawn, wait and reduction on two ranks.
+  [scaling test](../tests/scaling.py) checks 20,000 and 40,000 scalar
+  instructions, the location of an invalid second wait, thousands of pending
+  reductions waited in reverse order and entry loops of 8,000 and 24,000
+  iterations.
   To compare median times
   locally, run `python3 -B tests/scaling.py 3` on an idle machine.
 * `INCOMPATIBLE_MPICC` must report a different MPI **standard** version.
@@ -50,17 +48,22 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
 * The positive build uses `mpicc`, `mpicxx` and `mpiexec` from `MPI_ROOT`,
   defaulting to `build/deps/mpi`. CI uses `LLVOS_STATIC_LLVM=ON` for
   both the launcher and the [concept regression](../concept/test.sh).
-* [CTest](../CMakeLists.txt) must run all 32 required suites, including
-  [Lake, CMake and version banners for all six compiler commands](../tests/version.py),
-  [LLVM reader and host parity](../tests/llvm_input.py),
-  [LLVOS command identity, PATH isolation and optional LLVM aliases](../tests/llvm_cli.py),
+* [CTest](../CMakeLists.txt) runs all suites in the
+  [required inventory](../scripts/check_ctest.py). The LLO 1 cases compare
+  the Lean reference runner and LLVM execution across ranks. They cover
+  [ownership](../tests/llo1_ownership.py), [numeric operations](../tests/llo1_numeric.py),
+  [reductions](../tests/llo1_reduce.py), [Images, Trace and cache](../tests/llo1_distribution.py),
+  [direct MPI input and LLVM libraries](../tests/llo1_source.py),
+  [LLVM reader and host parity](../tests/llvm_input.py), [command identity and PATH isolation](../tests/llvm_cli.py),
+  [SDK and runtime installation](../tests/installation.py) and
+  [installed C/C++, LSP and LLVM plugin clients](../tests/sdk_clients.py).
+  CMake separately registers the [v0.1.4 regression model](../tests/model/CMakeLists.txt).
+  Its tests include
   [distributed bitcode interoperability, optimizer stdin and output preservation](../tests/distributed_bitcode.py),
   [JIT execution, automatic startup timeouts and coordinated input refusals](../tests/lli_distributed.py),
   [boot parameters, bit-exact block sums and replay at multiple sizes](../tests/boot_args.py),
   [slice ownership, matrix and tensor elements, iterative solves and coordinated kernel failures](../tests/slices.py),
   [source annotations, rank predictions and observed JIT inlining](../tests/inspection.py),
-  [relocated SDK and runtime installations, license files, dependency diagnostics and linking](../tests/installation.py),
-  [installed C/C++, language server and LLVM plugin checks](../tests/sdk_clients.py),
   [separate worker modules](../tests/link_workers.py),
   [typed boot arguments](../tests/parameters.py),
   [JIT policies](../tests/policies.py), [ORC cache integrity and reuse](../tests/jit_cache.py),
@@ -111,27 +114,21 @@ python3 -B scripts/benchmark_toolchain.py --llvm "$("$LLVM_CONFIG" --bindir)" \
   --linking shared > build/native/toolchain-timing.json
 ```
 
-The [benchmark](../scripts/benchmark_toolchain.py) runs the ordinary
-worker prefix through stock LLVM and through `llvos-as`, `llvos-opt`
-and `llvos-lli`. It checks the full program against the reference on
-three local ranks. It compares a
-source-linked launcher, source and optimized bitcode with both input
-modes, an O2 executable and optimized bitcode with a private ORC cache.
-The last series requires a miss on the first run and hits on all measured
-repetitions. Pass `--baseline /path/to/old-worker`
-to use an earlier executable linked from the same example. Such a binary
-may lack phase instrumentation. The report retains the first run, five
-repetitions, their median and range, and per-rank timings on new builds.
+The [benchmark](../scripts/benchmark_toolchain.py) checks a host module
+with both LLVM and the LLVOS wrappers. It compares the [step program](../examples/llo1-step.llo)
+on three ranks against the Lean result. The runs cover direct source
+execution in both input modes, a standalone Image at O0 and O2, a binary
+linked from source, an embedded Image and the O2 Image with a private ORC
+cache. The cached series requires a miss on each rank before recording
+five hits per rank. Pass `--baseline /path/to/step` to compare an earlier
+executable built from the same program.
 
-Wall time includes command dispatch, MPI startup and shutdown. Rank
-timings start inside the common launcher. They cover input and checking,
-initial distribution, admission, specialization and JIT, and calculation.
-The driver can buffer input before MPI starts. The readiness vote and
-shutdown are outside the five rank timers. Ranks run concurrently, so
-their elapsed times should not be summed. `LLVOS phases` reports MPI
-initialization, argument binding and specialization. `LLVOS cache`
-separates lookup, compilation or loading, and storage. These finer timers
-overlap the original phases. Performance is recorded for comparison.
+Wall time includes dispatch, MPI startup and shutdown. Each rank reports
+input and broadcast time, admission and execution. Admission includes
+specialization, binding, JIT and collective readiness. JIT details include
+lookup, compilation or loading, and storage. MPI initialization has a
+separate timer. Avoid adding overlapping phases or summing the times
+of concurrently executing ranks.
 
 The v0.1.x jobs run on CPU only. They never enumerate GPUs or initialize
 CUDA. [Optional offline assembly](device-codegen.md#offline-assembly)

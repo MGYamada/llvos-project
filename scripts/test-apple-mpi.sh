@@ -12,10 +12,11 @@ setup="$root/builds/$name"
 container system status
 mkdir -p "$cache" "$root/builds"
 mkdir -m 700 "$setup"
-lake build llvos
-# The host re-imports this mixed module during reference execution and replay.
-.lake/build/bin/llvos --check examples/llvm-worker.llo
-.lake/build/bin/llvos --check examples/profile.llo --llvos-arg=N=512
+lake build llvos llvos_model_tests
+.lake/build/bin/llvos --check examples/llo1-step.llo
+# The archived VM suite still exercises the previous source model.
+.lake/build/bin/llvos_model_tests --check examples/llvm-worker.llo
+.lake/build/bin/llvos_model_tests --check examples/profile.llo --llvos-arg=N=512
 
 bash scripts/arm64-tools.sh fetch "$cache" native
 

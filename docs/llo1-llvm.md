@@ -17,6 +17,8 @@ cmake --build build/native --parallel 4
 export PATH="$PWD/build/native/bin:$PATH"
 llvos --check examples/llo1-step.llo
 llvos --run-ref examples/llo1-step.llo 3
+mpiexec -n 3 llvos-lli examples/llo1-step.llo
+mpiexec -n 3 llvos-lli --llvos-broadcast examples/llo1-step.llo
 llvos --emit-llo-ir examples/llo1-step.llo
 llvos --emit-llvm examples/llo1-step.llo 3 2
 llvos --emit-image examples/llo1-step.llo -o build/step.image
@@ -39,6 +41,65 @@ compile time. Bind scalar arguments with `--llvos-arg=P=8` at execution.
 Use `--link-llvm=FILE.ll` or `--link-llvm=FILE.bc` to supply ordinary
 calculation functions within the checked scalar subset. Neither a generated
 LLVM module nor a library can serve as a distributed source.
+
+## Direct launch and LLVM helpers
+
+On a shared filesystem `llvos-lli` can read a `.llo` file on each rank.
+For explicit control, put `--llvos-per-rank` or `--llvos-broadcast` before
+the source. The latter makes rank zero read the source and all libraries,
+then distribute the selected Image. It also accepts `-` for standard
+input. All ranks must agree on the input mode, entry and number of
+libraries. A missing file on any required reader vetoes the launch.
+In automatic mode the startup timeout defaults to five seconds. Set
+`LLVOS_MPI_START_TIMEOUT_SECONDS` to a positive integer to change it.
+
+For example, supply a scalar function in an ordinary LLVM module.
+
+```sh
+cat > build/inc.ll <<'EOF'
+define i64 @inc(i64 %x) {
+  %next = add i64 %x, 1
+  ret i64 %next
+}
+EOF
+sed 's/add i64 %index, 1/call i64 @inc(i64 %index)/' examples/llo1-step.llo > build/call.llo
+llvos-as build/inc.ll -o build/inc.bc
+llvos --check build/call.llo --link-llvm=build/inc.ll
+llvos-link build/call.llo build/inc.bc -o build/call.image
+mpiexec -n 3 llvos-image build/call.image
+mpiexec -n 3 llvos-lli --llvos-broadcast build/call.llo --link-llvm=build/inc.ll
+```
+
+Both launches print `4`. LLVM parses and verifies the libraries before
+linking and verifies the linked module. Lean checks the reachable
+computation. Helpers use direct calls and the default calling convention.
+Use external linkage for visible functions. Internal and private helpers
+can be called inside their library. Global data, reserved LLVOS names
+and attributes, inline assembly and indirect calls are rejected. Apply
+optimizations after the LLVOS checks and lowering.
+
+## Inspect a program
+
+```sh
+llvos --inspect examples/llo1-step.llo --json
+llvos --inspect build/step.image 3 2 --jit-dump build/step-rank2 --json
+llvos --emit-object examples/llo1-step.llo 3 2 \
+  --target aarch64-unknown-linux-gnu -o build/step.o
+```
+
+The first command reports the entry, kernels, functions and four version
+numbers. Adding a size and a rank resolves the process count and entry
+symbol. Supply a new directory for `--jit-dump`. It contains the checked
+logical module (`source.ll`), the lowered module (`rank.ll`) and its
+verified optimization with `opt` (`rank-O2.ll`). The installed
+`LLVOSPass.so` also provides `llvos-kernels` to optimize only marked
+computation functions in lowered IR.
+
+The object command emits position-independent code and a `.json` manifest
+with the callback order, target and ABI. It also supports
+`x86_64-unknown-linux-gnu` and `arm64-apple-macosx`. A rank object needs
+matching runtime callbacks. Use an Image or an embedded executable to
+launch a complete program.
 
 ## External arrays
 
@@ -67,7 +128,9 @@ bit patterns in decimal. Floating results print as `f0x` followed by 8 or
 
 An MPI application can call [llvos_run_image](../native/include/llvos/llo1.h)
 on its communicator. The [C test client](../tests/llo1_api.c) uses multiple
-buffers, including a rank with no data. Any overlapping local buffers that
+buffers, including a rank with no data. Compile against the installed
+`llvos/llo1.h` and its generated `LLO1ABI.h`. The header selects a linker
+symbol that includes the generation and Runtime version. Any overlapping local buffers that
 involve a writable part are rejected before the entry starts. The caller
 retains ownership and receives committed updates in the original buffers.
 
@@ -183,7 +246,9 @@ extension leaves these numbers unchanged.
 
 For repeated runs, set `LLVOS_JIT_CACHE` to an absolute path to a private
 directory owned by the current user. Treat cached objects as executable
-code. `LLVOS_TIMING=1` reports cache status per rank on standard error.
+code. `LLVOS_TIMING=1` reports per-rank input, MPI startup, admission,
+specialization, binding, JIT, cache and execution times on standard error.
+Some phases overlap. See the [benchmark guide](ci.md#toolchain-measurements).
 The key includes the checked computation, specialization, target, runtime
 entry, code generator and optimization level. Each rank rechecks its Image
 and generated IR before using a cached object.

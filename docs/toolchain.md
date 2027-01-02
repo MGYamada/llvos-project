@@ -1,4 +1,8 @@
-# Using LLVOS commands with LLVM
+# v0.1.4 toolchain archive
+
+> See the [current CLI guide](llo1-llvm.md) for LLO 1, LLVM linking,
+> Images and MPI execution. The following commands document the previous
+> release and its [test fixtures](../tests/model/).
 
 After the [native build](../README.md#build-the-native-compiler-and-runtime),
 prepend `$PWD/build/native/bin` to `PATH`. This adds `llvos`, `llvos-as`,

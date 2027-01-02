@@ -80,8 +80,11 @@ struct Jit {
         LLVMSetTarget(raw, LLVMOrcLLJITGetTripleString(engine));
         LLVMSetDataLayout(raw, LLVMOrcLLJITGetDataLayoutStr(engine));
         verify(raw);
+        auto lookup = Clock::now();
         const bool hit = cache.lookup(engine, ir, {LLVOS_ENTRY_NAME, optimize ? "O2" : "O0",
                                                     logicalIR, rt.ranks, rt.rank, "cpu"});
+        double lookupMs = elapsed(lookup);
+        auto codegen = Clock::now();
         if (!hit && optimize) {
             auto options = LLVMCreatePassBuilderOptions();
             auto err = LLVMRunPasses(raw, "default<O2>", nullptr, options);
@@ -98,9 +101,13 @@ struct Jit {
         }
         LLVMOrcExecutorAddress address = 0;
         check(LLVMOrcLLJITLookup(engine, &address, LLVOS_ENTRY_NAME));
+        double codegenMs = elapsed(codegen);
+        auto save = Clock::now();
         if (!hit) cache.commit(rt.rank);
+        double storeMs = elapsed(save);
         if (auto report = std::getenv("LLVOS_TIMING"); report && std::string_view(report) == "1")
-            std::fprintf(stderr, "LLVOS cache rank=%d status=%s\n", rt.rank, cache.status());
+            std::fprintf(stderr, "LLVOS cache rank=%d status=%s lookup_ms=%.3f %s_ms=%.3f store_ms=%.3f\n",
+                         rt.rank, cache.status(), lookupMs, hit ? "load" : "compile", codegenMs, storeMs);
         return reinterpret_cast<Entry>(address);
     }
 };
@@ -187,6 +194,12 @@ void initialize() {
     if (!ready) throw std::runtime_error("Lean initialization failed");
 }
 
+lean_object *byteArray(const std::string &bytes) {
+    auto input = lean_alloc_sarray(1, bytes.size(), bytes.size());
+    std::memcpy(lean_sarray_cptr(input), bytes.data(), bytes.size());
+    return input;
+}
+
 void show(const Runtime &rt, bool dump) {
     if (dump) {
         for (const auto &p : rt.params) {
@@ -211,11 +224,11 @@ int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) 
     Entry entry = nullptr;
     std::string layout, settings, logicalIR;
     Trace trace;
+    auto start = Clock::now();
     try {
         if (!error.empty()) throw std::runtime_error(error);
-        if (opts.image.find('\0') != opts.image.npos) throw std::runtime_error("invalid Image");
         initialize();
-        auto res = llvos_llo1_prepare(lean_mk_string(opts.image.c_str()), rt.ranks, rt.rank,
+        auto res = llvos_llo1_prepare(byteArray(opts.image), rt.ranks, rt.rank,
                                       LLVOS_GENERATION, LLVOS_RUNTIME, lean_mk_string(opts.arguments.c_str()));
         if (!lean_obj_tag(res)) {
             std::string message(lean_string_cstr(lean_ctor_get(res, 0)));
@@ -228,6 +241,8 @@ int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) 
         layout.assign(lean_string_cstr(lean_ctor_get(info, 0)));
         logicalIR.assign(lean_string_cstr(lean_ctor_get(info, 1)));
         lean_dec_ref(res);
+        rt.timing.specialize = elapsed(start);
+        auto bind = Clock::now();
         rt.limit = opts.limit;
         rt.configure(layout, opts.placement);
         if (call) rt.bind(*call);
@@ -236,7 +251,10 @@ int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) 
         settings = std::to_string(opts.limit) + (opts.optimize ? " O2 " : " O0 ");
         settings += opts.trace.empty() ? "off" : opts.replay ? "replay" : "record";
         for (int rank : rt.placement) settings += "," + std::to_string(rank);
+        rt.timing.bind = elapsed(bind);
+        auto compile = Clock::now();
         entry = jit.compile(ir, logicalIR, rt, opts.optimize);
+        rt.timing.jit = elapsed(compile);
     } catch (const std::exception &e) { error = e.what(); }
     if (!rt.unanimous(entry != nullptr)) {
         if (error.empty()) error = "launch preparation failed on another rank";
@@ -258,7 +276,17 @@ int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) 
             return 1;
         }
     }
+    double admission = elapsed(start);
+    auto execute = Clock::now();
     int status = rt.execute(entry);
+    if (auto report = std::getenv("LLVOS_TIMING"); report && std::string_view(report) == "1") {
+        const auto &t = rt.timing;
+        std::fprintf(stderr, "LLVOS timing rank=%d read_ms=%.3f broadcast_ms=%.3f admission_ms=%.3f "
+                     "jit_ms=%.3f execute_ms=%.3f\n",
+                     rt.rank, t.read, t.broadcast, admission, t.jit, elapsed(execute));
+        std::fprintf(stderr, "LLVOS phases rank=%d mpi_init_ms=%.3f bind_ms=%.3f specialize_ms=%.3f\n",
+                     rt.rank, t.init, t.bind, t.specialize);
+    }
     if (rt.trace) {
         try { trace.finish(rt); }
         catch (const std::exception &e) { error = e.what(); }
@@ -280,9 +308,7 @@ int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) 
 
 std::string compileSource(const std::string &bytes, const std::string &entry, const std::string &library) {
     initialize();
-    auto input = lean_alloc_sarray(1, bytes.size(), bytes.size());
-    std::memcpy(lean_sarray_cptr(input), bytes.data(), bytes.size());
-    auto r = llvos_llo1_source(input, lean_mk_string(entry.c_str()), lean_mk_string(library.c_str()));
+    auto r = llvos_llo1_source(byteArray(bytes), lean_mk_string(entry.c_str()), lean_mk_string(library.c_str()));
     std::string result(lean_string_cstr(lean_ctor_get(r, 0)));
     bool ok = lean_obj_tag(r);
     lean_dec_ref(r);
@@ -306,8 +332,10 @@ extern "C" int llvos_run_image(MPI_Comm comm, const llvos_call *call, char *erro
 int runImage(Runtime &rt, int argc, char **argv, const char *image, size_t length, const char *tool) {
     Options opts;
     std::string error;
+    auto start = Clock::now();
     try { opts.parse(argc, argv, image, length); }
     catch (const std::exception &e) { error = e.what(); }
+    rt.timing.read += elapsed(start);
     int status = run(rt, opts, nullptr, error);
     if (status == 1)
         std::fprintf(stderr, "%s rank %d: %s\n", tool, rt.rank, error.c_str());
@@ -317,8 +345,10 @@ int runImage(Runtime &rt, int argc, char **argv, const char *image, size_t lengt
 }
 
 extern "C" int LLVOS_IMAGE_MAIN(int argc, char **argv, const char *image, size_t length) {
+    auto start = Clock::now();
     MPI_Init(&argc, &argv);
     Runtime rt(MPI_COMM_WORLD);
+    rt.timing.init = elapsed(start);
     int status = 1;
     if (rt.same("image")) status = runImage(rt, argc, argv, image, length, "llvos-image");
     else if (!rt.rank) std::fputs("llvos-image: inconsistent input modes across ranks\n", stderr);

@@ -130,7 +130,7 @@ private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Funct
   let mut ir := ""
   match kind with
   | .entry =>
-    ir := s!"define i32 @{ABI.entry}(ptr %ctx, ptr %out, ptr %ops) " ++ "{\nstart:\n"
+    ir := s!"define i32 @{ABI.entry}(ptr %ctx, ptr %out, ptr %ops) \"llvos.lowered\" " ++ "{\nstart:\n"
     ir := ir ++ "  %second = alloca ptr\n  %budget = alloca i64\n  store i64 -1, ptr %budget\n"
     let width := p.kernels.foldl (fun n k => max n k.params.size) 1
     ir := ir ++ s!"  %handles = alloca ptr, i64 {width}\n  %args = alloca i64, i64 {width}\n" ++
@@ -143,7 +143,7 @@ private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Funct
       ir := ir ++ unpack i t (toString bind.inputs[i]!)
     ir := ir ++ unpack f.params.size (.int 64) (toString bind.size)
   | .kernel =>
-    ir := s!"define internal i32 {f.name}(i64 %v{f.params.size}, ptr %args, ptr %views, ptr %out, ptr %budget) " ++
+    ir := s!"define internal i32 {f.name}(i64 %v{f.params.size}, ptr %args, ptr %views, ptr %out, ptr %budget) \"llvos.compute\" " ++
       "{\nstart:\n"
     for a in f.params, i in [:f.params.size] do
       ir := ir ++ get "args" "i64" i s!"arg{i}"
@@ -151,7 +151,7 @@ private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Funct
       else ir := ir ++ unpack i (.int 64) s!"%arg{i}" ++ get "views" "ptr" i s!"view{i}"
   | .helper =>
     let args := joined (#["ptr %budget", "ptr %out"] ++ f.params.mapIdx formal)
-    ir := s!"define internal i32 {f.name}({args}) " ++ "{\nstart:\n"
+    ir := s!"define internal i32 {f.name}({args}) \"llvos.compute\" " ++ "{\nstart:\n"
   return ir ++ "  %scratch = alloca i64\n"
 
 private def emitCalc (p : Program) (d : Nat) (e : Expr) (native : Bool) : String := Id.run do

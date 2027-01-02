@@ -20,9 +20,9 @@ import protocol_profile
 import window_profile
 
 
-COMPILER = ROOT / ".lake/build/bin/llvos"
+COMPILER = ROOT / ".lake/build/bin/llvos_model_tests"
 PROJECT = Path("/opt/llvos")
-BUILD = PROJECT / "build/native"
+BUILD = PROJECT / "build/native/tests/model"
 LAYOUTS = [(1,), (2,), (1, 1), (2, 1)]
 TRACES = ("WINDOW", "PROTOCOL", "LIFETIME", "HOST")
 PROBES = {"window": "mpi", "protocol": "protocol", "lifetime": "lifetime", "fp": "protocol"}
@@ -301,7 +301,7 @@ class Campaign:
         self.report["kernel"] = [execute(g.name, "uname", "-rm") for g in self.guests]
         self.report["lean"] = execute(self.leader, "/opt/lean/bin/lean", "--version")
         self.report["llvm"] = execute(self.leader, "/opt/llvm/bin/llvm-config", "--version")
-        self.report["llvos"] = execute(self.leader, PROJECT / ".lake/build/bin/llvos", "--version")
+        self.report["llvos"] = execute(self.leader, PROJECT / ".lake/build/bin/llvos_model_tests", "--version")
         version, _ = run([COMPILER, "--version"], env=BASE_ENV)
         check(version.strip() == self.report["llvos"], "host and guest versions differ")
         self.save()
@@ -367,11 +367,11 @@ class Campaign:
         if probe:
             obj = PROBES[probe] + "_probe"
             flags = execute(self.leader, "cat", link).splitlines()
-            flags.insert(1, str(BUILD / f"CMakeFiles/llvos_{obj}.dir/tests/{obj}.c.o"))
+            flags.insert(1, str(BUILD / f"CMakeFiles/llvos_{obj}.dir/__/{obj}.c.o"))
             link = self.work / (key + ".link")
             (self.out / link.name).write_text("\n".join(flags) + "\n")
             run(["container", "cp", self.out / link.name, f"{self.leader}:{link}"])
-        execute(self.leader, "env", f"LLVOS_LINK_CONFIG={link}", PROJECT / ".lake/build/bin/llvos",
+        execute(self.leader, "env", f"LLVOS_LINK_CONFIG={link}", PROJECT / ".lake/build/bin/llvos_model_tests",
                 program, "-o", binary, limit=self.limit)
         identity["sha256"] = self.transfer(binary)
         self.report["binaries"][key] = identity

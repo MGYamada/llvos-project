@@ -4,7 +4,9 @@ import sys
 from xml.etree import ElementTree
 
 
-REQUIRED = {"lean", "llo1", "llo1_ownership", "llo1_numeric", "llo1_reduce", "llo1_distribution", "llo1_source", "version", "llvm_input", "llvm_worker", "control", "native", "launch", "grid", "window_profile",
+REQUIRED = {"lean", "llo1", "llo1_ownership", "llo1_numeric", "llo1_reduce", "llo1_distribution", "llo1_source",
+            "version", "llvm_input", "llvm_worker", "control", "native", "launch", "grid", "window_profile",
+            "model_diagnostics", "model_scaling",
             "llvm_cli", "distributed_bitcode", "lli_distributed", "boot_args", "inspection", "installation",
             "link_workers", "device_plan", "targets", "parameters", "jit_cache", "policies",
             "shards", "stdout", "field_add", "floating", "life", "shard_ops", "stencil", "slices",

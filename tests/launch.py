@@ -17,7 +17,7 @@ class Campaign:
         self.empty = directory / "empty"
         self.empty.mkdir()
         self.launcher = launcher.absolute()
-        self.compiler = ROOT / ".lake/build/bin/llvos"
+        self.compiler = ROOT / ".lake/build/bin/llvos_model_tests"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("LLVOS_")}
         self.env["LLVOS_LINK_CONFIG"] = str(config.absolute())
         self.count = 0

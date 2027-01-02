@@ -2,10 +2,11 @@
 
 import json
 from pathlib import Path
+import platform
 import re
 import subprocess
 
-from native import ROOT, check, rows
+from native import check
 
 
 def clients(cmake, cwd, prefix, invoke):
@@ -58,12 +59,12 @@ int main(int argc, char **argv) {
     invoke(cmake, "-S", cwd, "-B", "clients", f"-DCMAKE_PREFIX_PATH={prefix}")
     invoke(cmake, "--build", "clients", "--parallel", 2, limit=90)
     cli = prefix / "bin/llvos"
-    good = prefix / "share/llvos/examples/parameters.llo"
-    bad = ROOT / "tests/invalid/partial-cotangent.llo"
-    flags = ["--llvos-arg=N=2", "--llvos-arg=M=5", "--llvos-arg=seed=4", "--llvos-arg=enabled=1"]
-    job = cwd / "compiler output.bc"
-    invoke("llvos-as", good, "-o", job)
-    for src, args, success in [(bad, [], False), (good, [], True), (job, flags, True), (job, flags[:-1], False)]:
+    good = prefix / "share/llvos/examples/llo1-reverse.llo"
+    bad = cwd / "double-wait.llo"
+    bad.write_text(good.read_text().replace("wait %t", "wait %t\n  wait %t"))
+    flags = ["--llvos-arg=data=[3,5,7]"]
+    for src, args, success in [(bad, [], False), (good, [], True), (good, flags, True),
+                               (good, flags + flags, False)]:
         reference, _ = invoke(cli, "--check", src, "--json", *args, success=success)
         for name in ("check-file", "check-buffer"):
             out, err = invoke(cwd / "clients" / name, cli, src, *args, success=success, expected_exit=int(not success))
@@ -110,52 +111,62 @@ def language_server(cwd, prefix, env, invoke, good, bad):
         check(msg["params"]["diagnostics"] == [] and msg["params"]["uri"] == uri, msg)
 
 
-def plugin(cwd, prefix, llvm, mpi, env, invoke):
+def plugin(cwd, prefix, llvm, invoke):
     plugin = prefix / "lib/llvos/LLVOSPass.so"
     opt = llvm / "opt"
-    src, bc, converted = ROOT / "examples/llvm-worker.llo", cwd / "pass.bc", cwd / "pass-o2.bc"
-    invoke("llvos-as", src, "-o", bc)
-    apply = [opt, f"-load-pass-plugin={plugin}"]
-    invoke(*apply, "-passes=llvos-jit-o2,verify", bc, "-o", converted)
-    report = json.loads(invoke("llvos", "--inspect", converted, "--json")[0])
-    check(report["policy"] == "O2", report)
-    capture = cwd / "pass replay"
-    capture.mkdir()
-    mode = dict(env, LLVOS_TRACE="1")
-    for key in ("PROTOCOL", "WINDOW", "LIFETIME"):
-        mode[f"LLVOS_{key}_TRACE"] = str(capture)
-    out, trace = invoke(mpi, "-n", 3, "llvos-lli", "--llvos-broadcast", converted, env=mode)
-    check(rows(out) == rows(invoke("llvos", "--run-ref", src, 3)[0]) and trace.count("policy=O2") == 3, trace)
-    invoke("llvos", "--check-traces", src, 3, capture, "--lifetime")
+    src = prefix / "share/llvos/examples/llo1-step.llo"
+    apply = [opt, f"-load-pass-plugin={plugin}", "-passes=llvos-kernels,verify"]
     rank = cwd / "specialized.ll"
     ir = invoke("llvos", "--emit-llvm", src, 3, 0)[0]
     rank.write_text(ir)
     before = invoke(opt, "-passes=verify", rank, "-S", "-o", "-")[0]
-    after = invoke(*apply, "-passes=llvos-kernels,verify", rank, "-S", "-o", "-")[0]
+    after = invoke(*apply, rank, "-S", "-o", "-")[0]
 
     def entry(text):
-        return re.search(r"define void @llvos_entry.*?\n}", text, re.S)[0]
+        return re.search(r"define i32 @llvos_entry_v1_1.*?\n}", text, re.S)[0]
 
     check(entry(before) == entry(after) and before != after, "kernel pass changed control or did no work")
-    for path, stage in [(rank, "llvos-jit-o2"), (bc, "llvos-kernels")]:
-        _, err = invoke(*apply, f"-passes={stage}", path, "-disable-output", success=False)
-        check("requires" in err and stage in err, err)
-    matrix_ir = invoke("llvos", "--emit-llvm", ROOT / "examples/matmul.llo", 3, 1)[0]
-    rank.write_text(matrix_ir)
-    optimized = invoke(*apply, "-passes=llvos-kernels,verify", rank, "-S", "-o", "-")[0]
-    check("define internal void @slice" in optimized and "define void @llvos_entry" in optimized, optimized[-750:])
-    for old, new in [('!"12"', '!"11"'), ('!"23.1.7"', '!"99.0.1"')]:
-        rank.write_text(ir.replace(old, new))
-        _, err = invoke(*apply, "-passes=llvos-kernels", rank, "-disable-output", success=False)
-        check("expected rank ABI 12 and LLVM 23.1.7" in err, err)
-    malformed = invoke(llvm / "llvm-dis", bc, "-o", "-")[0].replace("|P|0|", "|P|9|")
-    rank.write_text(malformed)
-    _, err = invoke(*apply, "-passes=llvos-jit-o2", rank, "-disable-output", success=False)
-    check("unknown JIT policy" in err, err)
+    for invalid in [ir.replace("llvos_entry_v1_1", "llvos_entry_v1_2"),
+                    ir.replace('"llvos.lowered"', ''), invoke("llvos", "--emit-llo-ir", src)[0]]:
+        rank.write_text(invalid)
+        _, err = invoke(*apply, rank, "-disable-output", success=False)
+        check("requires specialized rank IR" in err, err)
+    for name in ["llo1-gather", "llo1-parts", "llo1-reduce"]:
+        source = src.with_name(name + ".llo")
+        ir = invoke("llvos", "--emit-llo-ir", source)[0]
+        rank.write_text(ir)
+        invoke(opt, "-passes=verify", rank, "-disable-output")
+
+
+def rank_object(cwd, prefix, invoke):
+    sample = prefix / "share/llvos/examples/llo1-step.llo"
+    host = ("arm64-apple-macosx" if platform.system() == "Darwin" else
+            "x86_64-unknown-linux-gnu" if platform.machine() == "x86_64" else "aarch64-unknown-linux-gnu")
+    desc = json.loads(invoke("llvos", "--inspect", sample, 3, 1, "--json")[0])
+    for triple, magic in [("arm64-apple-macosx", b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"),
+                          ("aarch64-unknown-linux-gnu", b"\x7fELF\x02"),
+                          ("x86_64-unknown-linux-gnu", b"\x7fELF\x02")]:
+        obj = cwd / f"{triple}.o"
+        invoke("llvos", "--emit-object", sample, 3, 1, "--target", triple, "-o", obj)
+        meta = json.loads(obj.with_suffix(".o.json").read_text())
+        raw = obj.read_bytes()
+        check(raw.startswith(magic) and meta["target"].startswith(triple) and
+              meta["bytes"] == len(raw) and meta["entry"] == desc["symbol"] and
+              meta["entry"].encode() in raw, meta)
+        if magic.startswith(b"\x7fELF"):
+            check(int.from_bytes(raw[18:20], "little") == (183 if triple.startswith("aarch64") else 62), raw[:20])
+        for key in ("generation", "runtime", "image", "trace", "rank", "size", "processes"):
+            check(meta[key] == desc[key], (key, meta))
+        if triple == host:
+            exe = cwd / "test-entry"
+            invoke("cc", "-std=c11", "-I", prefix / "include", Path(__file__).with_name("llo1_object.c"),
+                   obj, "-o", exe)
+            invoke(exe)
 
 
 def exercise(cmake, cwd, prefix, llvm, mpi, env, invoke):
     good, bad = clients(cmake, cwd, prefix, invoke)
     language_server(cwd, prefix, env, invoke, good, bad)
-    plugin(cwd, prefix, llvm, mpi, env, invoke)
-    print("Installed C, C++, LSP and opt clients passed", flush=True)
+    plugin(cwd, prefix, llvm, invoke)
+    rank_object(cwd, prefix, invoke)
+    print("Installed C, C++, LSP, object and opt clients passed", flush=True)

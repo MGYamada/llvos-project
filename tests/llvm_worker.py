@@ -6,7 +6,7 @@ from random import Random
 import sys
 import tempfile
 
-from diagnostics import report as check_report
+from model.diagnostics import report as check_report
 from launch import Campaign
 from native import ROOT, check, rows, run
 

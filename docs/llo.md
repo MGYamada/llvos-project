@@ -1,4 +1,8 @@
-# LLO 1 • implemented CPU fragment
+# v0.1.4 distributed language archive
+
+> For LLO 1, see the [current language and execution guide](llo1-llvm.md).
+> The examples on this page use the historical regression model in
+> [tests/model](../tests/model/).
 
 This page describes distributed instructions. See [LLVM input and control
 flow](control.md) for standalone modules, worker import, basic blocks,

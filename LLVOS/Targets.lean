@@ -21,7 +21,7 @@ def kernels (e : Execution) : IO (Array Device.Kernel) := do
   | .llo p => IO.ofExcept (Device.kernels p.program)
   | .control p _ => IO.ofExcept (Device.kernels p.program)
 
-private def codegen (input : ByteArray) (args : Array String) : IO ByteArray := do
+def codegen (input : ByteArray) (args : Array String) : IO ByteArray := do
   let t ← Reader.tools
   IO.FS.withTempDir fun dir => do
     IO.FS.writeBinFile (dir / "module.ll") input
@@ -37,7 +37,8 @@ private def codegen (input : ByteArray) (args : Array String) : IO ByteArray := 
 
 /-- Emit a sidecar only after the backend has succeeded. Never silently
     replace an input module with either output. -/
-def save (src output : String) (bytes : ByteArray) (metadata : List (String × Json)) : IO Unit := do
+def save (src output : String) (bytes : ByteArray) (metadata : List (String × Json))
+    (versions := [("adapter", toJson adapterVersion)]) : IO Unit := do
   if output.isEmpty || output == "-" then throw <| IO.userError "specify a file for -o OUTPUT and its .json manifest"
   let manifest := output ++ ".json"
   for file in [output, manifest] do
@@ -48,8 +49,7 @@ def save (src output : String) (bytes : ByteArray) (metadata : List (String × J
       unless info.type == .file do throw <| IO.userError s!"output {file} must be a regular file"
       if src != "-" && (← IO.FS.realPath src) == (← IO.FS.realPath file) then
         throw <| IO.userError "refusing to overwrite the input program"
-  let fields := [("version", toJson 1), ("adapter", toJson adapterVersion), ("llvm", toJson "23.1.7"),
-    ("bytes", toJson bytes.size)]
+  let fields := [("version", toJson 1), ("llvm", toJson "23.1.7"), ("bytes", toJson bytes.size)] ++ versions
   -- Stage both files next to their destinations. Replacing a directory
   -- entry by rename also preserves the source behind a hard link.
   let dir := ((FilePath.mk output).parent.getD ".") /

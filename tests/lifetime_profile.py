@@ -88,7 +88,7 @@ def compare(directory, n):
 
 
 def main(launcher, config, probe):
-    compiler = ROOT / ".lake/build/bin/llvos"
+    compiler = ROOT / ".lake/build/bin/llvos_model_tests"
     with tempfile.TemporaryDirectory(prefix="llvos lifetime ") as tmp:
         directory = Path(tmp)
         flags = config.read_text().splitlines()
