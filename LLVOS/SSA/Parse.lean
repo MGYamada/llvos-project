@@ -91,17 +91,25 @@ def value (names : Names) (b : Nat) (s : String) : Except Diagnostic Value := do
   if s.startsWith "%" then return .reg (← lookup names s)
   return .lit (← literal b s)
 
-def signatureType (s : String) : Except Diagnostic ScalarType :=
+def signatureType (s : String) : Except Diagnostic ScalarType := do
   match s with
-  | "float" => .ok .f32
-  | "double" => .ok .f64
-  | "i64" => .ok .i64
-  | _ => .error <| diagnostic .typeMismatch s!"expected i64, float or double, got {s}"
+  | "i64" => return .i64
+  | "float" => return .f32
+  | "double" => return .f64
+  | "f32" | "f64" =>
+    let t := if s == "f32" then "float" else "double"
+    throw <| diagnostic .typeMismatch s!"invalid floating-point type {s}" []
+      (some s!"Use {t} for operand and result types. Keep .{s} in intrinsic names such as @llvm.sqrt.{s}")
+  | _ => throw <| diagnostic .typeMismatch s!"expected i64, float or double, got {s}"
 
 private def floatType (s : String) : Except Diagnostic ScalarType := do
   let t ← signatureType s
   unless t.isFloat do throw <| diagnostic .typeMismatch s!"expected float or double, got {s}"
   return t
+
+def tyOf (s : String) : Except Diagnostic Ty := do
+  if s.startsWith "i" then return .int (← width s)
+  return .fp (← floatType s)
 
 private def scalarValue (regs : Names) (ty : ScalarType) (s : String) : Except Diagnostic Value := do
   if ty == .i64 then return ← value regs 64 s
@@ -140,12 +148,12 @@ def expr (regs : Names) (rhs : List String) : Except Diagnostic Expr := do
     let t ← width ty
     return .cmp p t (← value regs t a) (← value regs t b)
   | ["select", "i1", c, ",", t, x, ",", u, y] =>
-    unless t == u do throw <| diagnostic .typeMismatch "select requires matching types"
-    if t == "float" || t == "double" then
-      let ty ← floatType t
-      return .fpSelect ty (← value regs 1 c) (← scalarValue regs ty x) (← scalarValue regs ty y)
-    let b ← width t
-    return .select b (← value regs 1 c) (← value regs b x) (← value regs b y)
+    unless t == u do
+      throw <| diagnostic .typeMismatch "select requires matching types" []
+        (some "Use the same type on both arms, for example select i1 %c, double 0.0, double %x")
+    match ← tyOf t with
+    | .fp ty => return .fpSelect ty (← value regs 1 c) (← scalarValue regs ty x) (← scalarValue regs ty y)
+    | .int b => return .select b (← value regs 1 c) (← value regs b x) (← value regs b y)
   | [op, ty, a, ",", b] =>
     if let some fp := Parser.fpOp? op then
       let t ← floatType ty
@@ -175,13 +183,12 @@ def incoming (lbl : Names) : List String → Except Diagnostic (List (Nat × Str
   | _ => .error <| diagnostic .syntaxError "expected phi [ VALUE, %predecessor ], ..."
 
 def phi (regs lbl : Names) (dst ty : String) (xs : List String) : Except Diagnostic Phi := do
-  if ty == "float" || ty == "double" then
-    let t ← floatType ty
-    let inputs ← (← incoming lbl xs).mapM fun (j, x) => do return (j, ← scalarValue regs t x)
-    return ⟨← lookup regs dst, .fp t, inputs.toArray⟩
-  let b ← width ty
-  let inputs ← (← incoming lbl xs).mapM fun (j, x) => do return (j, ← value regs b x)
-  return ⟨← lookup regs dst, .int b, inputs.toArray⟩
+  let t ← tyOf ty
+  let parse := match t with
+    | .fp f => scalarValue regs f
+    | .int b => value regs b
+  let inputs ← (← incoming lbl xs).mapM fun (j, x) => do return (j, ← parse x)
+  return ⟨← lookup regs dst, t, inputs.toArray⟩
 
 private def casesOf (lbl : Names) (ty : String) (bits : Nat) :
     List String → Except Diagnostic (List (UInt64 × Nat))

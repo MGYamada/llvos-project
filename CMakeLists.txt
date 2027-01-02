@@ -266,7 +266,7 @@ install(TARGETS llo1_cpu ARCHIVE DESTINATION "${llvos_home}" COMPONENT SDK)
 install(FILES ${lean_archives} DESTINATION "${llvos_home}" COMPONENT SDK)
 install(FILES examples/llo1-step.llo
   examples/llo1-reverse.llo examples/llo1-wait.llo examples/llo1-carry.llo examples/llo1-parts.llo
-  examples/llo1-gather.llo examples/llo1-reduce.llo examples/llo1-history.llo
+  examples/llo1-gather.llo examples/llo1-reduce.llo examples/llo1-history.llo examples/llo1-scale.llo
   DESTINATION share/llvos/examples COMPONENT SDK)
 
 set(installed_flags "")

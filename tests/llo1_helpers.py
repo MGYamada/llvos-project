@@ -91,6 +91,8 @@ define llo @run(&mut [double] %out, i64 %n, float %a, double %b, i32 %c) system 
 
 
 def calls(t):
+    t.compile((ROOT / "examples/llo1-scale.llo").read_text(), "scale")
+    t.compare("out=[" + "f0x0000000000000000," * 4 + "f0x3fd0000000000000]", ["out=[9,8,7,6,5]"])
     args = ["out=[0,0,0,0]", "n=1", "a=2.0", "b=3.0", "c=3"]
     expected = "out=[" + ",".join("f0x" + struct.pack(">d", x).hex() for x in [3, 2, 4, 6]) + "]"
     t.compile(MIXED)

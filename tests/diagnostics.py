@@ -24,7 +24,36 @@ def report(status, *args):
     return obj
 
 
+def kernel_hints(path):
+    scale = (ROOT / "examples/llo1-scale.llo").read_text()
+    launch = "launch @scale(%out, 0.125)"
+    sqrt = "call double @llvm.sqrt.f64(double %i)"
+    select = "select i1 %c, double 0.0, double %x"
+    for valid, invalid, hint in [
+        (launch, "launch @scale(%out, %index, 0.125)", launch),
+        (launch, "launch @scale(f64 %index, f64 0.125) write %out", launch),
+        (sqrt, "call f64 @llvm.sqrt.f64(f64 %i)", "Use double"),
+        (sqrt, "call float @llvm.sqrt.f64(double %i)", sqrt),
+        (select, "select i1 %c, f64 0.0, f64 %x", "Use double"),
+        (select, "select i1 %c, float 0.0, double %x", select),
+    ]:
+        source = scale.replace(valid, invalid)
+        path.write_text(source)
+        d, = report("rejected", path)["diagnostics"]
+        check(invalid in source.splitlines()[d["line"] - 1] and hint in d["suggestion"], d)
+        if valid == launch:
+            check("%index" in d["names"] and "kernel" in d["suggestion"], d)
+        path.write_text(source.replace(invalid, valid))
+        report("accepted", path)
+    path.write_text(scale.replace("double", "float").replace(".f64", ".f32"))
+    report("accepted", path)
+    path.write_text(path.read_text().replace("float", "f32"))
+    d, = report("rejected", path)["diagnostics"]
+    check("Use float" in d["suggestion"], d)
+
+
 def exercise(path):
+    kernel_hints(path)
     shifts = """llo 1
 define i64 @halve(i64 %v, i64 %n) {
   %a = lshr i64 %v, %n

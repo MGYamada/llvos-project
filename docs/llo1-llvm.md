@@ -119,8 +119,22 @@ remaining memory operation or unsupported attribute prevents import.
 Optimizing the C source first can introduce `exact`, `nsw` or `nuw`. These
 flags can produce poison and are outside LLO 1. Apply optimization after
 LLVOS checking and lowering. The [helper tests](../tests/llo1_helpers.py)
-also show how to call multi-argument functions and use `select` and
-`@llvm.sqrt.f64` in a kernel that only needs scalar inputs and `%index`.
+also show how to call multi-argument functions.
+
+### Generate values without an input slice
+
+The [scale kernel](../examples/llo1-scale.llo) uses `%index` inside its
+body. The entry passes the output and a uniform factor with
+`launch @scale(%out, 0.125)`. The kernel computes `0.125 * sqrt(index)`
+and uses `select` to suppress results below 0.25. Use `float` and `double`
+as the operand and result types. The suffixes `.f32` and `.f64` belong
+to intrinsic names such as `@llvm.sqrt.f64`.
+
+```sh
+mpiexec -n 3 llvos-lli examples/llo1-scale.llo '--llvos-arg=out=[0,0,0,0,0]' --dump-arrays
+```
+
+This prints four zeros and 0.25, each in hexadecimal floating-point bits.
 
 ## Inspect a program
 
