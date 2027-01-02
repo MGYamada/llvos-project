@@ -41,20 +41,29 @@ void Runtime::configure(const std::string &layout, const char *option) {
         }
         if (!rank) a.parts.push_back({0, a.value, a.buffers.back().data()});
     }
+    size_t kernels = 0;
+    stream >> kernels;
+    kernelNames.resize(kernels);
+    for (auto &name : kernelNames) stream >> name;
     if (!stream || !processes) throw std::runtime_error("invalid checked launch metadata");
     if (!option) return;
     const auto end = option + std::strlen(option);
+    const auto entries = option == end ? 0 : 1 + std::count(option, end, ',');
+    if (static_cast<Word>(entries) != processes)
+        throw std::runtime_error("LLVOS_PLACEMENT needs one entry for each of " +
+            std::to_string(processes) + " logical PID" + (processes == 1 ? "" : "s") + ", got " +
+            std::to_string(entries) + (entries == 1 ? " entry" : " entries"));
     for (;;) {
-        int id = -1;
-        auto r = std::from_chars(option, end, id);
-        if (r.ec != std::errc{} || id < 0 || id >= ranks || placement.size() >= processes)
-            throw std::runtime_error("invalid LLVOS_PLACEMENT");
+        const auto stop = std::find(option, end, ',');
+        int id;
+        auto r = std::from_chars(option, stop, id);
+        if (r.ec != std::errc{} || r.ptr != stop || id < 0 || id >= ranks)
+            throw std::runtime_error("invalid LLVOS_PLACEMENT for PID " + std::to_string(placement.size()) +
+                ": rank '" + std::string(option, stop) + "' outside MPI world of size " + std::to_string(ranks));
         placement.push_back(id);
-        if (r.ptr == end) break;
-        if (*r.ptr != ',') throw std::runtime_error("invalid LLVOS_PLACEMENT");
-        option = r.ptr + 1;
+        if (stop == end) break;
+        option = stop + 1;
     }
-    if (placement.size() != processes) throw std::runtime_error("placement length differs from system count");
 }
 
 void Runtime::bind(const llvos_call &call) {

@@ -89,7 +89,7 @@ def available (defs : Defs) (idx : Index) (block pos : Nat) (ty : Ty) : Value â†
 def use (defs : Defs) (idx : Index) (block pos : Nat) (ty : Ty) (v : Value) :
     Except String Unit := do
   unless available defs idx block pos ty v do
-    throw s!"invalid {ty} operand {repr v} in block {block} (type or dominance)"
+    throw s!"invalid {ty} operand in block {block} (type or dominance)"
 
 def legal : Expr â†’ Bool
   | .cast op b d _ => if op == .trunc then d < b else b < d

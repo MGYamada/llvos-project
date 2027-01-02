@@ -137,7 +137,10 @@ def State.launch (s : State) (p : Program) (dst k : Nat) (args : Array Argument)
   for i in [:n] do
     match calculate f (inputs.push i.toUInt64) views s.mem budget call with
     | .error fault =>
-      error := some s!"kernel failed at wait: output index {i}: {fault.message}"
+      let detail := if fault == .limit then
+          s!" in {f.name} (basic block entries per output index limited to {budget}, set --kernel-limit=N)"
+        else ""
+      error := some s!"kernel failed at wait: output index {i}: {fault.message}{detail}"
       break
     | .ok (row, _) =>
       for j in [:out.size] do results := results.modify j (·.push row[j]!)
@@ -180,7 +183,8 @@ def State.step (s : State) (p : Program) (limit : Nat) (a : Action) : Except Str
   | .split l r src cut =>
     let v := s.views[src]!
     let k := (cut.read s.regs).toNat
-    unless 0 < k && k < v.length do throw "split must be strictly inside the slice"
+    unless 0 < k && k < v.length do
+      throw s!"split must be strictly inside the slice (offset {k}, length {v.length})"
     let (left, right) := v.split k
     return {s with views := (s.views.set! l left).set! r right}
   | .merge dst l r =>
@@ -208,15 +212,18 @@ def run (p : Program) (inputs : Inputs) (limit : Nat) (entryFuel := 2^64-1) : Ex
   for _ in [:entryFuel] do
     let b := f.blocks[pc]!
     s ← s.enter b pred
-    for a in b.body do
+    for a in b.body, i in [:b.body.size] do
       match s.step p limit a with
       | .ok next => s := next
-      | .error msg => return ⟨#[], s.mem.extract 0 f.params.size, some msg⟩
+      | .error msg =>
+        let line := b.lines[i]?.getD 0
+        let msg := if line != 0 && (a matches .split ..) then s!"{msg} at line {line}" else msg
+        return ⟨#[], s.mem.extract 0 f.params.size, some msg⟩
     let some next := b.exit.next s.regs |
       return ⟨b.returns.map (fun (_, v) => v.read s.regs), s.mem.extract 0 f.params.size, none⟩
     pred := pc
     pc := next
-  throw "reference entry exhausted its instruction limit"
+  throw s!"reference entry {f.name} exhausted its limit of {entryFuel} basic block entries (reference only)"
 
 end Ref
 

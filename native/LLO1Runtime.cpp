@@ -52,7 +52,7 @@ Slice *Runtime::view(std::shared_ptr<Storage> root, Word start, Word length) {
     return handle;
 }
 
-Slice *Runtime::create(Word length, unsigned type, Word initial) {
+Slice *Runtime::create(Word length, unsigned type, Word initial, Word *request) {
     auto root = std::make_shared<Storage>();
     root->id = nextRegion++;
     root->type = type;
@@ -63,7 +63,9 @@ Slice *Runtime::create(Word length, unsigned type, Word initial) {
     for (Word p = placement.empty() ? rank : 0; p < std::min(processes, length); p += stride) {
         if (host(p) != rank) continue;
         const Word first = q*p + std::min(p, r), n = q + (p < r);
+        if (request) *request = n*w;
         root->chunks.push_back({first, Bytes(n*w)});
+        if (request) *request = 0;
         if (initial) {
             auto &data = root->chunks.back().bytes;
             for (Word i = 0; i < n; ++i) write(data.data() + i*w, w, initial);
@@ -144,17 +146,20 @@ Slice *allocate(Word processes, Word rank, Word ranks, Word n, Word init, Word t
         rt->error = "invalid allocation length";
         return nullptr;
     }
-    Slice *s = nullptr;
-    if (!rt->prepare([&] { s = rt->create(n, type, init); })) rt->error = "allocation failed";
-    return s;
+    return rt->allocateRegion(n * width(type), [&](Word &request) {
+        return rt->create(n, type, init, &request);
+    });
 }
 
 Slice *external(Runtime *rt, Word id) { return rt->params[id].handle; }
 
 Slice *split(Runtime *rt, Slice *s, Word cut, Slice **second) {
     rt->event("split", {s->root->id, s->start, s->length, cut});
+    ++rt->splitNumber;
     *second = nullptr;
     if (!cut || cut >= s->length) {
+        rt->badOffset = cut;
+        rt->badLength = s->length;
         rt->error = "split must be strictly inside the slice";
         return nullptr;
     }
@@ -190,7 +195,11 @@ void release(Runtime *rt, Slice *s) {
     rt->event("release", {s->root->id});
     rt->slices.erase(s);
 }
-void visit(Runtime *rt, Word b) { rt->event("block", {b}); }
+void visit(Runtime *rt, Word b) {
+    rt->currentBlock = b;
+    rt->splitNumber = 0;
+    rt->event("block", {b});
+}
 uint32_t status(Runtime *rt) { return rt->error ? 1 : 0; }
 
 Ticket *launch(Runtime *rt, Kernel kernel, Word kernelID, Word argc,
@@ -222,6 +231,7 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word kernelID, Word argc,
         auto t = std::make_unique<Ticket>();
         job = t.get();
         job->id = rt->nextTicket++;
+        job->kernel = kernelID;
         rt->tickets.emplace(job, std::move(t));
         snapshots.resize(argc);
         views.resize(argc);
@@ -316,6 +326,7 @@ void waitTicket(Runtime *rt, Ticket *job) {
         rt->event("failure", {job->id, job->index, job->fault});
         rt->fault = job->fault;
         rt->failedIndex = job->index;
+        rt->failedKernel = job->kernel;
         rt->error = "kernel failed at wait";
         return;
     }
@@ -357,12 +368,30 @@ int Runtime::execute(Entry entry) {
     return error ? 2 : 0;
 }
 
-std::string Runtime::message() const {
+std::string Runtime::message(bool detailed) const {
     if (!error) return {};
     std::string msg = error;
     if (failedIndex != UINT64_MAX)
         msg += ": output index " + std::to_string(failedIndex) + ":";
     if (fault) msg += " " + std::string(llvos_fault_message(fault));
+    if (!detailed) return msg;
+    if (allocation.rank >= 0) {
+        msg += " on MPI rank " + std::to_string(allocation.rank) + " for region " +
+               std::to_string(allocation.region) + " (" + std::to_string(allocation.bytes) + " bytes total";
+        if (allocation.chunk) msg += ", requested chunk " + std::to_string(allocation.chunk) + " bytes";
+        msg += ")";
+    }
+    if (badLength != UINT64_MAX) {
+        msg += " (offset " + std::to_string(badOffset) + ", length " + std::to_string(badLength) + ")";
+        if (currentBlock < splitLines.size() && splitNumber <= splitLines[currentBlock].size())
+            msg += " at line " + std::to_string(splitLines[currentBlock][splitNumber - 1]);
+        else
+            msg += " in " + entryName + " block " + std::to_string(currentBlock) +
+                   ", split " + std::to_string(splitNumber);
+    }
+    if (fault == LLVOS_FAULT_LIMIT && failedKernel < kernelNames.size())
+        msg += " in " + kernelNames[failedKernel] + " (basic block entries per output index limited to " +
+               std::to_string(limit) + ", set --kernel-limit=N)";
     return msg;
 }
 

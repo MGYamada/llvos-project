@@ -1,0 +1,42 @@
+llo 1
+
+; Accumulate step i + 1 in element i. Each launch borrows just one cell.
+define kernel @record(&reduce(add) [i64] %cell, i64 %i) {
+  %value = add i64 %i, 1
+  ret i64 %value
+}
+
+define llo @history(&mut [i64] %data) system %size {
+entry:
+  %short = icmp ult i64 %data.len, 2
+  br i1 %short, label %single, label %start
+single:
+  %only = launch @record(%data, 0)
+  wait %only
+  ret void
+start:
+  %last = sub i64 %data.len, 1
+  %first, %rest = split %data at 1
+  %init = launch @record(%first, 0)
+  wait %init
+  %initial = merge %first, %rest
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %start ], [ %next, %middle ]
+  %all = phi region [ %initial, %start ], [ %joined, %middle ]
+  %left, %right = split %all at %i
+  %done = icmp eq i64 %i, %last
+  br i1 %done, label %finish, label %middle
+middle:
+  %cell, %tail = split %right at 1
+  %t = launch @record(%cell, %i)
+  wait %t
+  %suffix = merge %cell, %tail
+  %joined = merge %left, %suffix
+  %next = add i64 %i, 1
+  br label %loop
+finish:
+  %final = launch @record(%right, %i)
+  wait %final
+  ret void
+}

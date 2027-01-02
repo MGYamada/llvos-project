@@ -78,6 +78,8 @@ private def testLLO1 : IO Unit := do
   rejects (LLO1.prepare (image.encode.toUTF8.push 255) 1 0 1 1 "") "invalid UTF-8 in Image"
   for size in [1, 3] do
     ensure ((← IO.ofExcept (LLO1.runReference p size [])).results == #[4]) "LLO 1 reference result"
+  rejects (LLO1.Ref.run p (← IO.ofExcept (p.inputs 1 [])) 1 0)
+    "reference entry @run exhausted its limit of 0 basic block entries (reference only)"
   let parameterized := sample.replace "@run() system 2" "@run(i64 %P) system %P"
   let dynamic ← IO.ofExcept (admit (parameterized.replace "alloc i64 4" "alloc i64 %P"))
   let (logical, inputs) ← IO.ofExcept (dynamic.bind 4 ["P=8"])

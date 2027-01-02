@@ -237,7 +237,10 @@ private def expression (regs : Names) (functions : Array Signature) (rhs : List 
   | .binary op b _ y =>
     if [.shl, .lshr, .ashr].contains op then
       if let .lit n := y then
-        if n.toNat >= b then throw <| diagnostic .invalidRange "invalid shift count"
+        if n.toNat >= b then
+          throw <| diagnostic .invalidRange
+            s!"invalid shift count in {String.intercalate " " rhs}" []
+            (some s!"Use a {op.mnemonic} count from 0 through {b-1} for i{b}")
   | _ =>
     unless SSA.legal e do throw <| diagnostic .typeMismatch "invalid scalar operation or cast"
   return .pureOp e
@@ -367,7 +370,7 @@ def parseBody (d : Definition) (loc : Locations) (kind : Kind) (sig : Signature)
       else do
         let term ← (SSA.Text.terminator s.scalars labels b.term.words).mapError (·.onLine b.term.number)
         pure (term, #[])
-    blocks := blocks.push (Block.mk phis moves body exit results)
+    blocks := blocks.push (Block.mk phis moves body exit results rows)
     positions := positions.push (Positions.mk rows b.term.number)
   return (⟨sig, s.slots, blocks⟩, positions)
 

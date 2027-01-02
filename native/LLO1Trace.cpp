@@ -135,7 +135,8 @@ void Trace::finish(const Runtime &rt) {
     record["events"] = std::move(events);
     record["results"] = std::move(scalars);
     record["arrays"] = std::move(arrays);
-    record["error"] = rt.message();
+    // Source locations and hints can change independently of the trace.
+    record["error"] = rt.message(false);
     if (replay) {
         // Only the generation and Trace version gate replay. The producer's
         // runtime and Image version are retained as provenance.

@@ -54,7 +54,12 @@ private def operands (f : Function) (kind : Kind) (rows : Array Positions) (idx 
     for a in b.body, k in [1:b.body.size+1] do
       let row := rows[i]!.body[k-1]!
       for (ty, v) in a.uses do
-        (asDiagnostic (SSA.use defs idx i k ty v)).mapError (·.onLine row)
+        if let .error msg := SSA.use defs idx i k ty v then
+          if let .calc _ (.pureOp (.binary op bits _ count)) := a then
+            if [.shl, .lshr, .ashr].contains op && count == v then
+              throw <| (diagnostic .typeMismatch s!"{op.mnemonic}: {msg}" []
+                (some s!"Define an i{bits} shift count from 0 through {bits-1} before this use")).onLine row
+          throw <| (diagnostic .typeMismatch msg).onLine row
       match a with
       | .load _ ty owner _ =>
         if kind == .kernel then
