@@ -80,19 +80,26 @@ private def validate (f : Function) (kind : Kind) (rows : Array Positions) : Exc
 
 private def checkCalls (functions : Array Function) : Except Diagnostic Unit := do
   -- Acyclic calls bound the native call stack independently of loop fuel.
+  let callees := functions.map fun f => f.blocks.flatMap fun b => b.body.filterMap fun a =>
+    match a with
+    | .calc _ (.call j ..) => some j
+    | _ => none
   let mut done := Array.replicate functions.size false
   for _ in [:functions.size] do
     let mut changed := false
-    for f in functions, i in [:functions.size] do
+    for calls in callees, i in [:functions.size] do
       if done[i]! then continue
-      let ready := f.blocks.all fun b => b.body.all fun a => match a with
-        | .calc _ (.call j ..) => done[j]!
-        | _ => true
-      if ready then
+      if calls.all (fun j => done[j]!) then
         done := done.set! i true
         changed := true
     if !changed then break
-  unless done.all id do throw <| diagnostic .invalidReference "recursive calculation function"
+  if let some first := done.findIdx? (!·) then
+    -- A caller may depend on a cycle without being part of it. Follow
+    -- unresolved edges far enough to enter the cycle before naming it.
+    let mut i := first
+    for _ in [:functions.size] do
+      i := (callees[i]!.find? (fun j => !done[j]!)).getD i
+    throw <| diagnostic .invalidReference s!"recursive calculation function {functions[i]!.name}"
 
 def check (source : Source) : Except Diagnostic Program := do
   let im := source.image

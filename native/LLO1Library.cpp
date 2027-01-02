@@ -2,6 +2,7 @@
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
@@ -10,6 +11,8 @@
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
 #include <map>
 #include <stdexcept>
 
@@ -33,11 +36,42 @@ void rejectDistributed(const llvm::AttributeList &attrs) {
                 throw std::runtime_error("expected an ordinary calculation library, found a reserved LLVOS attribute");
 }
 
+// A helper is rechecked as scalar SSA, then compiled for the launch
+// target. Never forward a source CPU, optimizer promise or call ABI.
+bool importable(llvm::Attribute a) {
+    if (a.isStringAttribute()) {
+        auto k = a.getKindAsString(), v = a.getValueAsString();
+        if (k == "min-legal-vector-width" || k == "stack-protector-buffer-size")
+            return !v.empty() && v.find_first_not_of("0123456789") == llvm::StringRef::npos;
+        return k == "target-cpu" || k == "target-features" || k == "tune-cpu" ||
+               k == "frame-pointer" || (k == "no-trapping-math" && v == "true");
+    }
+    using A = llvm::Attribute;
+    switch (a.getKindAsEnum()) {
+    case A::NoUndef: case A::Range:
+    case A::NoFree: case A::NoSync: case A::NoRecurse: case A::NoUnwind:
+    case A::MustProgress: case A::WillReturn: case A::Memory:
+    case A::AlwaysInline: case A::NoInline: case A::OptimizeNone:
+    case A::StackProtect: case A::StackProtectReq: case A::StackProtectStrong: case A::UWTable:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void checkAttributes(llvm::AttributeList attrs, const std::string &label) {
+    rejectDistributed(attrs);
+    for (auto index : attrs.indexes())
+        for (auto attr : attrs.getAttributes(index))
+            if (!importable(attr))
+                throw std::runtime_error("unsupported attribute " + attr.getAsString() + " in " + label);
+}
+
 struct Interfaces {
     std::string triple, layout;
     struct Symbol {
-        llvm::FunctionType *type;
-        bool defined;
+        llvm::Type *type;
+        std::string first, strong;
     };
     std::map<std::string, Symbol> symbols;
 
@@ -47,11 +81,36 @@ struct Interfaces {
         old = value;
     }
 
-    void add(llvm::Module &m) {
+    void symbol(const llvm::GlobalValue &g, const std::string &path) {
+        if (g.hasLocalLinkage()) return;
+        auto name = g.getName().str();
+        auto [it, fresh] = symbols.try_emplace(name, Symbol{g.getValueType(), path, {}});
+        auto &s = it->second;
+        if (!fresh && s.type != g.getValueType()) {
+            auto *a = llvm::dyn_cast<llvm::StructType>(s.type);
+            auto *b = llvm::dyn_cast<llvm::StructType>(g.getValueType());
+            if (!a || !b || !a->isLayoutIdentical(b))
+                throw std::runtime_error("type mismatch for @" + name + " (also in " + s.first + ")");
+        }
+        if (g.isDeclarationForLinker() || g.isWeakForLinker()) return;
+        if (!s.strong.empty())
+            throw std::runtime_error("duplicate definition @" + name + " (also in " + s.strong + ")");
+        s.strong = path;
+    }
+
+    void add(llvm::Module &m, const std::string &path) {
         property(triple, m.getTargetTriple().str(), "target triple");
         property(layout, m.getDataLayoutStr(), "data layout");
-        if (!m.global_empty() || !m.alias_empty() || !m.ifunc_empty() || !m.getModuleInlineAsm().empty())
+        if (!m.alias_empty() || !m.ifunc_empty() || !m.getModuleInlineAsm().empty())
             throw std::runtime_error("expected only ordinary calculation functions in LLVM library");
+        // LLVM may link unused data declarations from C/C++ translation
+        // units. No load, initializer dependency or constructor may use it.
+        for (auto &g : m.globals()) {
+            if (!g.use_empty() || reserved(g.getName()) || g.getName().starts_with("llvm.") ||
+                g.getName().starts_with("llo.private."))
+                throw std::runtime_error("unsupported global data @" + g.getName().str());
+            symbol(g, path);
+        }
         for (const auto &md : m.named_metadata())
             if (reserved(md.getName())) throw std::runtime_error("reserved LLVOS metadata");
         for (auto &f : m) {
@@ -65,21 +124,16 @@ struct Interfaces {
                     throw std::runtime_error("unsupported intrinsic " + label);
                 continue;
             }
-            if ((!f.hasExternalLinkage() && !f.hasLocalLinkage()) || f.getAddressSpace() || f.isVarArg() ||
-                f.getCallingConv() != llvm::CallingConv::C || !f.getAttributes().isEmpty())
-                throw std::runtime_error("unsupported linkage, calling convention or attributes for " + label);
-            if (!f.hasLocalLinkage()) {
-                auto [it, fresh] = symbols.emplace(name.str(), Symbol{f.getFunctionType(), !f.isDeclaration()});
-                if (!fresh) {
-                    if (it->second.type != f.getFunctionType()) throw std::runtime_error("type mismatch for " + label);
-                    if (it->second.defined && !f.isDeclaration()) throw std::runtime_error("duplicate definition " + label);
-                    it->second.defined |= !f.isDeclaration();
-                }
-            }
+            if ((!f.hasExternalLinkage() && !f.hasLocalLinkage() && !f.hasLinkOnceLinkage() &&
+                 !f.hasWeakLinkage() && !f.hasAvailableExternallyLinkage()) ||
+                f.getAddressSpace() || f.isVarArg() || f.getCallingConv() != llvm::CallingConv::C)
+                throw std::runtime_error("unsupported linkage or calling convention for " + label);
+            checkAttributes(f.getAttributes(), label);
+            symbol(f, path);
             for (auto &block : f)
                 for (auto &inst : block)
                     if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
-                        rejectDistributed(call->getAttributes());
+                        checkAttributes(call->getAttributes(), label);
                         auto *callee = call->getCalledFunction();
                         if (!callee || call->getCallingConv() != llvm::CallingConv::C ||
                             call->getFunctionType() != callee->getFunctionType())
@@ -104,6 +158,36 @@ std::unique_ptr<llvm::Module> read(llvm::LLVMContext &ctx, llvm::StringRef path)
     return m;
 }
 
+void scalarSSA(llvm::Function &f) {
+    // Bring Clang's unoptimized, non-escaping scalar locals into SSA.
+    // Leave all other memory operations for the scalar checker to reject.
+    llvm::SmallVector<llvm::AllocaInst *> locals;
+    for (auto &inst : f.getEntryBlock()) {
+        auto *a = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+        if (!a || a->isArrayAllocation() || !llvm::isAllocaPromotable(a)) continue;
+        auto *type = a->getAllocatedType();
+        if (type->isIntegerTy() || type->isFloatTy() || type->isDoubleTy()) locals.push_back(a);
+    }
+    if (!locals.empty()) {
+        llvm::DominatorTree tree(f);
+        llvm::PromoteMemToReg(locals, tree);
+    }
+    f.setAttributes({});
+    f.setComdat(nullptr);
+    f.setLinkage(llvm::GlobalValue::ExternalLinkage);
+    f.setDSOLocal(false);
+    f.setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
+    for (auto &block : f)
+        for (auto &inst : block) {
+            if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+                call->setAttributes({});
+                if (call->getTailCallKind() == llvm::CallInst::TCK_Tail)
+                    call->setTailCallKind(llvm::CallInst::TCK_None);
+            }
+            if (inst.isTerminator()) inst.setMetadata(llvm::LLVMContext::MD_loop, nullptr);
+        }
+}
+
 } // namespace
 
 std::string linkLibraries(const std::vector<std::string> &paths) {
@@ -120,7 +204,7 @@ std::string linkLibraries(const std::vector<std::string> &paths) {
     for (const auto &path : paths) {
         try {
             inputs.push_back(read(context, path));
-            abi.add(*inputs.back());
+            abi.add(*inputs.back(), path);
         } catch (const std::exception &e) {
             throw std::runtime_error(path + ": " + e.what());
         }
@@ -129,6 +213,13 @@ std::string linkLibraries(const std::vector<std::string> &paths) {
     for (auto &input : inputs) {
         if (!abi.triple.empty()) input->setTargetTriple(llvm::Triple(abi.triple));
         if (!abi.layout.empty()) input->setDataLayout(abi.layout);
+        // LLVM cannot see calls from .llo. Keep discardable definitions
+        // alive through linking even when they occur in a later module.
+        // Only functions are exported to Lean, never this retention list.
+        llvm::SmallVector<llvm::GlobalValue *> visible;
+        for (auto &f : *input)
+            if (f.hasLinkOnceLinkage()) visible.push_back(&f);
+        if (!visible.empty()) llvm::appendToCompilerUsed(*input, visible);
     }
     for (size_t i = 1; i < inputs.size(); ++i)
         if (llvm::Linker::linkModules(linked, std::move(inputs[i])))
@@ -137,22 +228,25 @@ std::string linkLibraries(const std::vector<std::string> &paths) {
     std::string text;
     llvm::raw_string_ostream out(text);
     for (auto &f : linked) {
-        if (f.isDeclaration()) continue;
+        if (f.isDeclarationForLinker()) continue;
         if (f.hasLocalLinkage()) {
             // A private helper is available through the module's own calls
             // only. Its imported name is outside the source namespace.
             f.setName("llo.private." + f.getName());
         }
+        scalarSSA(f);
     }
+    verify(linked);
     for (auto &f : linked) {
-        if (f.isDeclaration()) continue;
+        if (f.isDeclarationForLinker()) continue;
         // Stabilize implicit LLVM slot numbers, including the entry label of
         // a loop. The importer treats all blocks as explicitly named.
         for (auto &p : f.args()) if (!p.hasName()) p.setName("arg");
         for (auto &block : f) {
             if (!block.hasName()) block.setName("block");
             for (auto &inst : block)
-                if (!inst.getType()->isVoidTy() && !inst.hasName()) inst.setName("value");
+                if (!inst.getType()->isVoidTy() && (!inst.hasName() || inst.getName().starts_with(".")))
+                    inst.setName("value");
         }
         f.print(out);
         out << '\n';

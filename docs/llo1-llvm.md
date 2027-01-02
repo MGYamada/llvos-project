@@ -78,12 +78,47 @@ linking and verifies the linked module. Lean checks the reachable
 computation. Helpers use direct calls and the default calling convention.
 Use external linkage for visible functions. Internal and private helpers
 can be called inside their library. Private functions receive stable
-names in order of first use from the selected entry. Reordering libraries
-or adding an unused library preserves the Image and Trace identity, even
-when several private functions have the same name.
-Global data, reserved LLVOS names
-and attributes, inline assembly and indirect calls are rejected. Apply
-optimizations after the LLVOS checks and lowering.
+names in order of first use from the selected entry. The LLVM linker
+resolves weak and link-once definitions. Two strong definitions of the
+same symbol or inconsistent function signatures fail with both file names.
+Use equivalent definitions when relying on a mergeable symbol. If its
+resolution is unchanged, reordering libraries or adding an unused library
+preserves the Image and Trace identity, even when several private functions
+have the same name. Unused globals may accompany a library. References to
+global data, constructors, reserved LLVOS names and attributes, inline
+assembly and indirect calls are rejected.
+
+### C helpers with loops
+
+Use the matching Clang to retain scalar operations and control flow.
+For example, this loop counts the steps from 3 to 1.
+
+```sh
+cat > build/count.c <<'EOF'
+unsigned long collatz(unsigned long n) {
+    unsigned long steps = 0;
+    while (n > 1) {
+        n = (n & 1) ? 3 * n + 1 : n >> 1;
+        steps++;
+    }
+    return steps;
+}
+EOF
+clang -O0 -fwrapv -S -emit-llvm build/count.c -o build/count.ll
+sed 's/add i64 %index, 1/call i64 @collatz(i64 %index)/' examples/llo1-step.llo > build/count.llo
+llvos --run-ref build/count.llo 3 --link-llvm=build/count.ll
+mpiexec -n 3 llvos-lli build/count.llo --link-llvm=build/count.ll -O2
+```
+
+Both runs print `7`. The importer promotes non-escaping scalar locals to
+SSA. It drops recognized compilation hints, including Clang's numeric
+`min-legal-vector-width`, before checking the scalar instructions. A
+remaining memory operation or unsupported attribute prevents import.
+Optimizing the C source first can introduce `exact`, `nsw` or `nuw`. These
+flags can produce poison and are outside LLO 1. Apply optimization after
+LLVOS checking and lowering. The [helper tests](../tests/llo1_helpers.py)
+also show how to call multi-argument functions and use `select` and
+`@llvm.sqrt.f64` in a kernel that only needs scalar inputs and `%index`.
 
 ## Inspect a program
 
