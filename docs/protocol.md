@@ -1,5 +1,8 @@
 # Checked programs and communication on FinSystem
 
+> Historical design and [source snapshot](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096).
+> For the current compiler, see [LLO 1 on LLVM and MPI](llo1-llvm.md).
+
 The CPU compiler checks a symbolic program once before linking and repeats
 the numeric checks when reading the embedded image. MPI supplies the world
 size at launch. Only then can LLVOS bind a concrete logical system and
@@ -13,7 +16,7 @@ program or on a selected path through a graph.
 
 ## Inspect a projection
 
-[protocol.llo](../examples/protocol.llo) places seven logical processes on a
+[protocol.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/protocol.llo) places seven logical processes on a
 ring. Each sends two fields in the same direction, waits for the second
 exchange first and reduces both fields. The sums are 21 and 721.
 
@@ -41,13 +44,13 @@ means local delivery. The source and destination PIDs remain meaningful.
 
 ### Static admission
 
-[Program](../LLVOS/IR.lean) is serializable, structurally typed data.
-[CheckedProgram](../LLVOS/Checked.lean) holds the numeric program, evidence
+[Program](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/IR.lean) is serializable, structurally typed data.
+[CheckedProgram](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Checked.lean) holds the numeric program, evidence
 that `Check.validate` succeeded and a proof that its abstract lifecycle
 ends in `World.closed`. The checker enforces fresh consecutive sites,
 defined worker registers, field membership, matching tickets, live storage,
 range loans, accumulation epoch identities, last-close commit and teardown.
-The source [verifier](../LLVOS/Verify.lean) additionally handles names,
+The source [verifier](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Verify.lean) additionally handles names,
 lexical SSA and the split and merge operations erased from the image.
 The [ownership proof](ownership.md) relates every source prefix to the
 numeric checker and recovers a source prefix at every rank-plan boundary.
@@ -58,7 +61,7 @@ Use `LLVOS.compile` for straight-line LLO, `Program.check` for constructed IR an
 the numeric IR. The straight-line interpreter, specializer and LLVM emitter require a
 `CheckedProgram`. The raw `Program.decode` function is for data inspection.
 The versioned image stores the numeric IR without Lean proof terms.
-[Scalar validation](../LLVOS/Types.lean) checks the worker registers,
+[Scalar validation](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Types.lean) checks the worker registers,
 input and result types, and the high bits of `f32` literals. It reserves
 the result type of each ticket at issue time. Waiting out of order
 preserves site types. A typed region's allocation, views, workers and
@@ -68,10 +71,10 @@ one-word loads must agree. Additive windows and shard operations require
 ### Logical protocol and physical placement
 
 `Protocol.bind p n` checks launch bounds and returns a plan indexed by
-`Protocol.system n p.program.layout`. Each [FinSystem port](../FinSystem/Port.lean)
+`Protocol.system n p.program.layout`. Each [FinSystem port](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/FinSystem/Port.lean)
 has two partial functions, `target` and `source`. Each defined target has
 an edge witness. PID x sends to y exactly when y receives from x. A
-[permutation exchange](../FinSystem/Protocol.lean) embeds as a port with
+[permutation exchange](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/FinSystem/Protocol.lean) embeds as a port with
 all endpoints present. Each grid direction lifts one axis of the box
 product. An open boundary can remove a send, a receive or both.
 
@@ -83,7 +86,7 @@ means a local copy. An absent source supplies zero. A missing destination
 produces no send. [Grid semantics](llo.md#grid-neighbors) also specify the
 result and the limits of participation.
 
-[LLVOS.Protocol](../LLVOS/Protocol.lean) interprets this global sequence
+[LLVOS.Protocol](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Protocol.lean) interprets this global sequence
 through a placement into `flat n`. A `Direct` placement carries an injective
 PID numbering and evidence that each path has at most one edge. Built-in
 placements supply these proofs without enumerating Flat edges. The optional
@@ -98,8 +101,8 @@ that each bucket equals the logical node list filtered by rank, in order.
 
 `Plan.project` creates a rank's local PIDs, site types, exchange channels,
 completion sites, reduction roots, floating-point pair tables and logical
-memory commands. [LLVM lowering](../LLVOS/Specialize.lean)
-consumes this projection. [Storage planning](../LLVOS/Storage.lean) resolves
+memory commands. [LLVM lowering](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Specialize.lean)
+consumes this projection. [Storage planning](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Storage.lean) resolves
 the [window protocol](window-protocol.md), checks a compact schedule and
 emits the physical descriptors. Inspect that stage separately with
 `llvos --emit-windows examples/epochs.llo 3 1`.
@@ -129,7 +132,7 @@ fixes the canonical scheduling order.
 
 ### Native agreement
 
-Every rank using this [launcher](../native/Launch.cpp) first agrees on MPI
+Every rank using this [launcher](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Launch.cpp) first agrees on MPI
 5.0 and the required thread support. Before any image-dependent communicator
 split, rank 0 broadcasts an adapter revision, shared-storage and capture
 flags, the image length and the global image in bounded chunks. Each rank compares all
@@ -153,7 +156,7 @@ Each exchange carries the direction and one five-word row per local PID
 in the order PID, source PID, destination PID, receive rank, send rank.
 An absent endpoint or remote rank is encoded as the all-ones i64 word.
 When [process](protocol-traces.md), [Window](window-traces.md),
-[lifetime](lifetime-traces.md) or [host](multihost.md) recording is enabled,
+[lifetime](lifetime-traces.md) or [host](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/multihost.md) recording is enabled,
 ranks agree on a common run identifier before user code.
 
 With `reduce.add … on all`, the ordinary reduction publishes a temporary
@@ -161,11 +164,11 @@ at PID 0. With `window.sum … on all`, the temporary belongs to the
 borrowing PID. Its owner broadcasts the result with `MPI_Bcast` on World
 using `MPI_UINT32_T` for `f32` and `MPI_UINT64_T` otherwise. The adapter
 copies the bits to each member of its local PID table and releases the
-temporary. [CheckedTrace.broadcast](../LLVOS/Protocol/VerifyTrace.lean)
+temporary. [CheckedTrace.broadcast](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Protocol/VerifyTrace.lean)
 checks the logical root and relates each publication to the source bits.
 Combined replay checks the window result against the concrete read.
 
-The [adapter](../native/Runtime.cpp) uses World tag 0 and one unsigned
+The [adapter](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Runtime.cpp) uses World tag 0 and one unsigned
 element per shift message, `MPI_UINT32_T` for `f32` and `MPI_UINT64_T` for
 `f64` and `i64`. Both ends post in increasing logical source
 order within an exchange. The global issue order distinguishes exchanges
@@ -223,12 +226,12 @@ remain outstanding while these stages run. Its tag and buffers are separate.
 | `Aligned.fpStatuses`, `fpReceiveFits`, `exchangeReceiveFits` | Packet headers agree across peers and received words fit their checked widths. |
 | `CheckedTrace.fpField`, `fpReduce`, `fpReduce_eq` | Observed pointwise arithmetic, each floating addition and the single root agree with the tree. Equal PID-indexed inputs at the same precision give equal output bits across placements. |
 
-See the [axiom audit](../proofs/Audit.lean), [Lean tests](../Tests.lean) and
-[MPI tests](../tests/native.py). The latter compare JSON projections and LLVM
+See the [axiom audit](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/proofs/Audit.lean), [Lean tests](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/Tests.lean) and
+[MPI tests](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/native.py). The latter compare JSON projections and LLVM
 tables with independent expected endpoints and launch deliberately mismatched
 images. [Replay a captured execution](protocol-traces.md) to obtain these
 statements for a particular family of rank streams. The
-[PMPI fixture](../tests/protocol_profile.py) compares the runtime records
+[PMPI fixture](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/protocol_profile.py) compares the runtime records
 with the MPI call arguments and completed data at the profiling interface.
 
 The [window proofs](window-protocol.md#what-the-proof-counts) extend this
@@ -238,7 +241,7 @@ obligations and exact owner application of additive contributions. The
 observations to these projections and to the original program. The
 parser, serialization, LLVM emitter, JIT, native adapter and MPI progress
 remain trusted. The tree proofs assume the supplied binary operation.
-[Bit-pattern tests](../tests/floating.py) check the Lean and native
+[Bit-pattern tests](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/floating.py) check the Lean and native
 floating primitives against independent expectations. Refinement of native memory visibility and full program
 behavior, general communicator subgroups, relay execution and deadlock
 freedom remain open.

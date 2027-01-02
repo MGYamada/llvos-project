@@ -51,8 +51,7 @@ placement or neighbor instructions are needed inside a kernel.
 
 Use CMake 3.24 or later, C++17, LLVM 23.1.7 with
 `llvm-config`, `llvm-as`, `llvm-dis`, `opt`, `lli` and `llc`, and an implementation
-of **MPI standard 5.0**. CTest also uses `llvm-link`, `llvm-extract` and
-Python 3.9 or later. The reference build uses MPICH 5.0.3. A product version
+of **MPI standard 5.0**. CTest also uses Python 3.9 or later. The reference build uses MPICH 5.0.3. A product version
 such as Open MPI 5.0.11 does not establish support for MPI standard 5.0.
 
 The optional [bootstrap script](scripts/build-mpich.sh) downloads a pinned
@@ -90,9 +89,8 @@ occasionally blocked during MPICH finalization. Select its TCP provider for
 this configuration with `export FI_PROVIDER=tcp` before launching or testing.
 Use the site's provider configuration on a cluster.
 
-Set `-DBUILD_TESTING=OFF` to build just the public toolchain. With tests
-enabled, CMake also builds a separate [regression model](tests/model/)
-for the v0.1.4 fixtures. The model has no installed commands.
+Set `-DBUILD_TESTING=OFF` to skip test clients and CTest registration.
+Both configurations build the same compiler and CPU runtime.
 
 ## Run distributed programs with LLVOS
 
@@ -171,19 +169,21 @@ checks the listed declarations. The native compiler, LLVM, MPI and the
 foreign function interface remain trusted. Use trusted programs and
 dependencies.
 
-The [v0.1.4 release notes](docs/v0.1.4-release-notes.md), [previous language
-guide](docs/llo.md), [previous toolchain guide](docs/toolchain.md) and
-[original concept](concept/) describe historical work. The public CPU
-commands use the new LLO 1 grammar. The old programs and saved files
-belong to the regression model.
+The [SDK guide](docs/sdk.md) covers the C and C++ checking APIs, the
+language server and the LLVM pass plugin. See [diagnostics](docs/diagnostics.md)
+for the checker report and [multi-host testing](docs/multihost.md) for the
+optional Linux VM checks.
 
-The long-term goal is to pool [distributed GPU memory](docs/distributed-gpu-memory.md).
-The [offline device tools](docs/device-codegen.md) retain their own
-fixtures. LLO 1 execution currently targets CPUs.
+## Scope and history
 
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/MGYamada/llvos-project/blob/main/notebooks/ptx-smoke-test.ipynb)
-For v0.2.0 development, try the [standalone PTX smoke test](docs/device-codegen.md#v020-colab-smoke-test)
-on one NVIDIA GPU with compute capability 8.0 or higher.
+LLO 1 currently targets CPUs. The [GPU memory design](docs/distributed-gpu-memory.md)
+and [standalone PTX experiment](notebooks/ptx-smoke-test.ipynb) document
+earlier GPU research. The notebook uses artifacts from a pinned revision.
+
+The previous compiler, runtime, examples and offline device commands
+are available in the [v0.1.4 source tree](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096).
+See the [release notes](docs/v0.1.4-release-notes.md) for that release.
+Rebuild distributed programs from LLO 1 sources for the current toolchain.
 
 ## License
 

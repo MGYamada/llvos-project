@@ -1,5 +1,8 @@
 # LLVOS の LLVM 互換性と開発体験の設計
 
+> 旧仕様の設計資料です。[当時のソース](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096)と
+> [現行の LLO 1 仕様](llo1-llvm.md)を参照してください。
+
 **ワーカーの計算は通常の LLVM 関数で書く。配置・通信・所有権・同期・再生は LLVOS が担う。**
 1本の `.llo` で大きさの異なる問題を扱えるようにする。ビットコードは一度だけ生成し、起動ごとに問題サイズ `N` と MPI ランク数を独立に選ぶ。
 
@@ -7,10 +10,10 @@
 [公開済みの v0.1.3](v0.1.3-release-notes.md) に続き、[PR #69](https://github.com/MGYamada/llvos-project/pull/69) で当初の P0 の再現例を修正した。
 以下の「現行」は基準コミットでの挙動を指す。現在使える構文は [ツールチェーンガイド](toolchain.md) に従う。
 
-**ABI 9 での進捗**　[固定長の実行例](../examples/window-blocks.llo) では、LLVM の平方根と動的な読み取り窓を組み合わせて下記の計算を実行できる。
-[浮動小数点ワーカー](control.md#llvm-workers)、[複数入力と上書き](../examples/leapfrog.llo)、[領域の残差による停止](../examples/region-converge.llo) も利用できる。
+**ABI 9 での進捗**　[固定長の実行例](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/window-blocks.llo) では、LLVM の平方根と動的な読み取り窓を組み合わせて下記の計算を実行できる。
+[浮動小数点ワーカー](control.md#llvm-workers)、[複数入力と上書き](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/leapfrog.llo)、[領域の残差による停止](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/region-converge.llo) も利用できる。
 
-**ABI 10 での進捗**　[起動時にサイズを選ぶ実行例](../examples/profile.llo)を追加した。
+**ABI 10 での進捗**　[起動時にサイズを選ぶ実行例](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/profile.llo)を追加した。
 同じビットコードとリンク済み実行ファイルに `--llvos-arg=N=512` などを渡せる。
 固定長のプログラムは ABI 9 のまま保存する。
 
@@ -23,9 +26,9 @@ ABI 8 の入力も読み込んで再検査する。保存済みプログラム�
 
 | 機能 | 実装した契約 | 確認用のプログラム |
 | --- | --- | --- |
-| 共通レジスタ | `reduce.add` と `window.sum` に `on all` を付けると、`i64`・`f32`・`f64` の値を論理 PID のないランクでも使える。フィールドを解放してもレジスタは残る。`@boot` の係数や許容誤差も浮動小数点で指定できる。 | [残差で停止](../examples/region-converge.llo) |
-| 浮動小数点の加算窓 | 一つの窓では命令の実行順、同一命令内は論理 PID 順に寄与を並べ、`reduce.add` と同じ木で集約する。最後の `close` で借用順に所有者の値へ加える。 | [勾配降下](../examples/gradient-descent.llo) |
-| 引数別の借用 | `define kernel` の各引数を `read`・`write`・`add` で宣言する。入力をスライス内の任意位置から読み、各出力の `%index` に1要素ずつ書き込む。 | [行列積](../examples/matmul.llo)・[テンソル縮約](../examples/tensor-contract.llo) |
+| 共通レジスタ | `reduce.add` と `window.sum` に `on all` を付けると、`i64`・`f32`・`f64` の値を論理 PID のないランクでも使える。フィールドを解放してもレジスタは残る。`@boot` の係数や許容誤差も浮動小数点で指定できる。 | [残差で停止](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/region-converge.llo) |
+| 浮動小数点の加算窓 | 一つの窓では命令の実行順、同一命令内は論理 PID 順に寄与を並べ、`reduce.add` と同じ木で集約する。最後の `close` で借用順に所有者の値へ加える。 | [勾配降下](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/gradient-descent.llo) |
+| 引数別の借用 | `define kernel` の各引数を `read`・`write`・`add` で宣言する。入力をスライス内の任意位置から読み、各出力の `%index` に1要素ずつ書き込む。 | [行列積](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/matmul.llo)・[テンソル縮約](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/tensor-contract.llo) |
 
 [スライスカーネル](slice-kernels.md) の CPU 実装では、最初の出力の所有者が計算する。
 計算するランクには読み取りスライス全体を用意するため、大きな入力では複製コストが発生する。
@@ -33,7 +36,7 @@ ABI 8 の入力も読み込んで再検査する。保存済みプログラム�
 範囲外アクセスやゼロ除算は出力を公開する前に全ランクで検知する。
 スライスの `add` は出力位置ごとに異なる寄与を受け取る。加算窓の `window.add` は窓全体に同じ集約値を加える。
 
-[Richardson 反復法の例](../examples/richardson.llo) では3機能を組み合わせて `4x + y = 6`、`x + 3y = 7` を解く。
+[Richardson 反復法の例](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/richardson.llo) では3機能を組み合わせて `4x + y = 6`、`x + 3y = 7` を解く。
 `--llvos-arg=rate=0.25 --llvos-arg=tol=1e-6` を渡すと17回の更新で残差ノルムが約 `5.82e-7` になり、
 解は `(1.00000013, 1.99999979)` に近づく。停止条件を満たさない場合の更新上限は100回とした。
 
@@ -57,7 +60,7 @@ ABI 8 の入力も読み込んで再検査する。保存済みプログラム�
 Haldane 模型の例では、1回の `launch` で65,536要素を計算し、256要素ずつ集約して256個のチャーン数を得る。
 [#79](https://github.com/MGYamada/llvos-project/issues/79) ではワーカーの1,197命令のうち680命令を平方根の計算に使い、
 [#82](https://github.com/MGYamada/llvos-project/issues/82) では結果を読む4命令を256回、計1,024行に展開している。
-次の例は同じ形の処理を平方根で単純化したもの。[実行手順](../README.md#run-one-program-at-several-sizes)では1回のビルドで3種類のサイズを試せる。
+次の例は同じ形の処理を平方根で単純化したもの。[実行手順](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md#run-one-program-at-several-sizes)では1回のビルドで3種類のサイズを試せる。
 
 ```llvm
 declare double @llvm.sqrt.f64(double)
@@ -114,8 +117,8 @@ GPU の実機確認には上記のリリース条件を適用する。
 | 9 | P3 | C/C++ API・パスプラグイン・IDE 連携 | 未見積もり | 検査 API v1、標準 `opt` 用プラグイン、LSP の診断配信に対応 |
 
 項目3と項目7の[読み取り窓の位置](#動的な読み取り窓)・[起動時の `N`](#起動時のサイズ指定)を組み合わせ、
-冒頭の例を[単一モジュールの統合試験](../tests/boot_args.py)にした。
-[複数モジュールの試験](../tests/link_workers.py)では、通常の LLVM 関数を別ファイルに置いた場合にも同じ検査と実行結果を維持する。
+冒頭の例を[単一モジュールの統合試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/boot_args.py)にした。
+[複数モジュールの試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/link_workers.py)では、通常の LLVM 関数を別ファイルに置いた場合にも同じ検査と実行結果を維持する。
 
 ## 互換性を判断する基準
 
@@ -140,7 +143,7 @@ GPU の実機確認には上記のリリース条件を適用する。
 
 ### 起動時の入力欠落
 
-[自動判定](../native/Run.cpp)では分散入力と判定した後、MPI 初期化から最初の全ランク投票までを既定で5秒に制限する。
+[自動判定](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Run.cpp)では分散入力と判定した後、MPI 初期化から最初の全ランク投票までを既定で5秒に制限する。
 `LLVOS_MPI_START_TIMEOUT_SECONDS` で変更できる。検査、JIT、実行中の停止を検出する機能は含まない。
 タイムアウト時のジョブ終了値と後処理の出力は MPI ランチャーに依存する。
 
@@ -166,11 +169,11 @@ PR #69 でファイル、明示した `-`、入力名省略の間で、当時未
 
 **PR #85 で対応した修正単位**
 
-1. [#70](https://github.com/MGYamada/llvos-project/issues/70) と [#71](https://github.com/MGYamada/llvos-project/issues/71) で、[引数解析](../native/Command.cpp)と[入力判定](../native/Driver.cpp)を揃える。オプション値を入力ファイルと誤認して通常の LLVM に素通ししない。標準入力を指すパスでは判定用の先読みで本体の読み取り位置を進めない。拒否時に既存の出力を変更しない。
-2. [#72](https://github.com/MGYamada/llvos-project/issues/72) と [#73](https://github.com/MGYamada/llvos-project/issues/73) で、[Lean 側の読み取り](../LLVOS/Toolchain.lean)と[ネイティブ側](../native/Bitcode.cpp)の判定・エラー処理を揃える。通常 IR のコメントのバイト列を保ち、壊れた分散イメージや検査可能な深さを超える入力は診断付きで拒否する。明示した分散起動では結果を出す前に全ランクで拒否する。
+1. [#70](https://github.com/MGYamada/llvos-project/issues/70) と [#71](https://github.com/MGYamada/llvos-project/issues/71) で、[引数解析](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Command.cpp)と[入力判定](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Driver.cpp)を揃える。オプション値を入力ファイルと誤認して通常の LLVM に素通ししない。標準入力を指すパスでは判定用の先読みで本体の読み取り位置を進めない。拒否時に既存の出力を変更しない。
+2. [#72](https://github.com/MGYamada/llvos-project/issues/72) と [#73](https://github.com/MGYamada/llvos-project/issues/73) で、[Lean 側の読み取り](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Toolchain.lean)と[ネイティブ側](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Bitcode.cpp)の判定・エラー処理を揃える。通常 IR のコメントのバイト列を保ち、壊れた分散イメージや検査可能な深さを超える入力は診断付きで拒否する。明示した分散起動では結果を出す前に全ランクで拒否する。
 3. [#74](https://github.com/MGYamada/llvos-project/issues/74)・[#75](https://github.com/MGYamada/llvos-project/issues/75)・[#76](https://github.com/MGYamada/llvos-project/issues/76) は次のワーカー対応にも使う。修正候補を実際に再検査し、通常ビットコードの `--emit-llvm` から一時パス由来の差を除き、未対応のシフトでは命令・制約・呼び出し位置を併記する。
 
-[CLI 比較](../tests/llvm_cli.py)、[ビットコード](../tests/distributed_bitcode.py)、[分散起動](../tests/lli_distributed.py)を回帰試験にする。
+[CLI 比較](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/llvm_cli.py)、[ビットコード](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/distributed_bitcode.py)、[分散起動](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/lli_distributed.py)を回帰試験にする。
 通常入力では同じオプションを標準 LLVM と比較する。分散入力では終了値に加えて、保存された方針、JIT 時の方針、出力先の有無と内容を検査する。
 
 ## 3　LLVM 関数を計算ワーカーとして取り込む
@@ -181,8 +184,8 @@ Clang の一般的な C/C++ プログラム、任意のポインタ、外部呼�
 
 ### 最初の受け入れ例
 
-[ネイティブビルド](../README.md#build-the-native-compiler-and-runtime)の後、設定済み LLVM と同じディレクトリに Clang 23.1.7 がある環境で実行する。
-同じ C 関数を通常の LLVM モジュールとして検査し、その後で[既存の例](../examples/llvm-worker.llo)から分散エントリーだけを加える。
+[ネイティブビルド](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md#build-the-native-compiler-and-runtime)の後、設定済み LLVM と同じディレクトリに Clang 23.1.7 がある環境で実行する。
+同じ C 関数を通常の LLVM モジュールとして検査し、その後で[既存の例](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/llvm-worker.llo)から分散エントリーだけを加える。
 
 ```sh
 (
@@ -213,31 +216,31 @@ Clang の一般的な C/C++ プログラム、任意のポインタ、外部呼�
 | Clang `-O2` | 戻り値に `range` が付く。診断は `unsupported linkage or return attributes` | 同左 |
 | Clang `-O0` | 最初の拒否は `ssp` | 最初の拒否は `"frame-pointer"` |
 
-**計算1の実装結果**　[macOS ARM64 向け](../tests/fixtures/clang/macos.ll)と[Linux ARM64 向け](../tests/fixtures/clang/linux.ll)の
+**計算1の実装結果**　[macOS ARM64 向け](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/clang/macos.ll)と[Linux ARM64 向け](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/clang/linux.ll)の
 `-O2` 版 `@twice` はどちらも取り込める。両者は同じ数値 SSA に変換され、片方のトレースをもう一方で再生できる。
-[属性検査](../LLVOS/SSA/Attributes.lean)は、空でない `range(i64 0, U)` に対し、各戻り値が整数リテラルか
+[属性検査](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/SSA/Attributes.lean)は、空でない `range(i64 0, U)` に対し、各戻り値が整数リテラルか
 フラグなしの定数左シフトの直接の結果であり、符号なしの上限が `U` 未満だと確認できる場合に限って受理する。
 補助関数の `ret` がインライン化で消える前に検査対象を記録し、展開後の SSA 検証を通した上で判定する。
 `returnBound_sound` は上限を返せた式について、LLVOS の評価結果がその上限以下であることを Lean で証明する。
-LLVM からの変換や実機での結果は、[C の直接実行との比較](../tests/llvm_worker.py)と[分散 JIT の試験](../tests/lli_distributed.py)で確認する。
+LLVM からの変換や実機での結果は、[C の直接実行との比較](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/llvm_worker.py)と[分散 JIT の試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/lli_distributed.py)で確認する。
 
-**計算2の実装結果**　[macOS ARM64 向け](../tests/fixtures/clang/macos-o0.ll)と[Linux ARM64 向け](../tests/fixtures/clang/linux-o0.ll)の
-`-O0` 版では、[取り込み時](../LLVOS/SSA/Inline.lean)に1個の局所変数に対する保存と読み取りを検査し、読み取った値を元の引数に置き換える。
+**計算2の実装結果**　[macOS ARM64 向け](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/clang/macos-o0.ll)と[Linux ARM64 向け](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/clang/linux-o0.ll)の
+`-O0` 版では、[取り込み時](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/SSA/Inline.lean)に1個の局所変数に対する保存と読み取りを検査し、読み取った値を元の引数に置き換える。
 同じ検査を補助関数にも適用し、変換前の命令数で展開上限を判定する。変換後の `@twice` は手書きの `add` 版と同じ数値 SSA になる。
 
 ### 取り込みの設計案
 
-1. **診断と試験を先に固定する。** [混合モジュールの読み取り](../LLVOS/Mixed.lean)で、LLVM 部分全体の検証と、`@boot` から到達する関数の取り込みを分けたままにする。関数名、呼び出し元、拒否した属性または命令を保持する。`--check --json` の既存の `line` は呼び出し位置を維持し、定義位置は対応が取れるときだけ別に示す。正規化後の行番号を元のソース位置として返さない。
-2. **まず `-O2` の整数演算に対応する。** [属性と直接呼び出しの処理](../LLVOS/SSA/Inline.lean)で、属性グループと引数を構造的に読む。戻り値の `range(i64 0, -1)` は全ビットが1の値を除外する。この例のフラグなし `shl i64 %x, 1` は最下位ビットが常に0なので条件を満たす。すべての戻り経路で成立を確認できる場合に限って取り込む。確認できない `range` は拒否する。範囲外の値は poison になり得るためである。[LLVM の引数・戻り値属性](https://llvm.org/docs/LangRef.html#parameter-attributes)
+1. **診断と試験を先に固定する。** [混合モジュールの読み取り](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Mixed.lean)で、LLVM 部分全体の検証と、`@boot` から到達する関数の取り込みを分けたままにする。関数名、呼び出し元、拒否した属性または命令を保持する。`--check --json` の既存の `line` は呼び出し位置を維持し、定義位置は対応が取れるときだけ別に示す。正規化後の行番号を元のソース位置として返さない。
+2. **まず `-O2` の整数演算に対応する。** [属性と直接呼び出しの処理](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/SSA/Inline.lean)で、属性グループと引数を構造的に読む。戻り値の `range(i64 0, -1)` は全ビットが1の値を除外する。この例のフラグなし `shl i64 %x, 1` は最下位ビットが常に0なので条件を満たす。すべての戻り経路で成立を確認できる場合に限って取り込む。確認できない `range` は拒否する。範囲外の値は poison になり得るためである。[LLVM の引数・戻り値属性](https://llvm.org/docs/LangRef.html#parameter-attributes)
 3. **次に `-O0` の局所変数を扱う。** 最初は単一ブロックの `alloca i64` に引数を1回保存し、その後で同じ場所から読む形に限る。アドレスが外に出ず、型・サイズ・整列が整合し、すべての読み取りが初期化後であることを確認して値に置き換える。別名を介するアクセス、未初期化の読み取り、`volatile`、`atomic` は拒否する。
-4. **変換後に再検査する。** `ssp`、`optnone`、ターゲット指定などは個別に扱い、取り込む計算への影響と生成側の扱いを定義できたものだけ許可する。[LLVM の関数属性](https://llvm.org/docs/LangRef.html#function-attributes)を一括で削除しない。未知の属性、意味を扱えない `nsw`・`nuw`、再帰や間接呼び出しは引き続き拒否する。変換後は[数値 SSA の検査](../LLVOS/SSA/Check.lean)と保存イメージ読み込み時の再検査を通す。
+4. **変換後に再検査する。** `ssp`、`optnone`、ターゲット指定などは個別に扱い、取り込む計算への影響と生成側の扱いを定義できたものだけ許可する。[LLVM の関数属性](https://llvm.org/docs/LangRef.html#function-attributes)を一括で削除しない。未知の属性、意味を扱えない `nsw`・`nuw`、再帰や間接呼び出しは引き続き拒否する。変換後は[数値 SSA の検査](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/SSA/Check.lean)と保存イメージ読み込み時の再検査を通す。
 
 **完了条件**　両 OS で同じ C ソースから生成した2種類の IR と固定した手書き IR を検査する。
 Clang の生成時に指定した最適化レベルと `llvos-opt` の JIT 方針は独立に組み合わせる。
 
 - 5 PID で `spawn` の結果が PID 順に `0, 2, 4, 6, 8`、`launch` 後の Window の合計が `20` になる。元の三角数の例も合計は20なので、合計だけの一致では合格にしない。
 - C の直接実行と、参照実行・ORC・リンク済み実行の整数結果を比較する。0、1、最上位ビットだけが立った値、全ビットが1の値を含める。ランク間の表示順に依存せず、論理 PID と出力箇所ごとに照合してトレースを再生する。
-- 条件を満たさない属性や局所変数の反例では、通常 LLVM として有効でも分散取り込みを拒否し、対象関数と理由を示す。既存の [ワーカー試験](../tests/llvm_worker.py) と [診断試験](../tests/diagnostics.py) に加える。
+- 条件を満たさない属性や局所変数の反例では、通常 LLVM として有効でも分散取り込みを拒否し、対象関数と理由を示す。既存の [ワーカー試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/llvm_worker.py) と [診断試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/diagnostics.py) に加える。
 
 ### 浮動小数点を LLVM 関数で記述する
 
@@ -271,13 +274,13 @@ LLVM 側の `float` と `double` をそれぞれ LLO の `f32` と `f64` に対�
 | 超越関数 | [`sin`](https://llvm.org/docs/LangRef.html#llvm-sin-intrinsic)・[`exp`](https://llvm.org/docs/LangRef.html#llvm-exp-intrinsic) などの直接呼び出しは初期対象外 | ライブラリや実行先による最終ビットの違いを許容しない。許可済み命令だけで書いた同一モジュールの実装なら、補助関数として検査できる |
 | 丸めや特殊値を変える指定 | [fast-math フラグ](https://llvm.org/docs/LangRef.html#fast-math-flags)、近似平方根、再結合、暗黙の積和融合、非正規化数のゼロ化を拒否 | 取り込み時と最適化後の両方で契約を維持する。未対応の演算を別の精度やホストの数学ライブラリに切り替えない |
 
-[参照側](../LLVOS/Floating.lean)と[コード生成側](../LLVOS/Specialize.lean)で、演算由来の NaN は
+[参照側](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Floating.lean)と[コード生成側](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Specialize.lean)で、演算由来の NaN は
 `f32` で `0x7fc00000`、`f64` で `0x7ff8000000000000` に正規化する。
 [#77 の正規化削減](https://github.com/MGYamada/llvos-project/issues/77)は独立した最適化とする。
 例えば `select` で片方が入力のコピー、もう片方が演算結果なら、最後に一律正規化するとコピー側のビットが壊れる。
 正規化の移動は、全経路でこの違いを維持できる場合に限る。
 
-**完了条件**　[浮動小数点試験](../tests/floating.py)に両精度で ±0、最小非正規化数、丸め境界に近い値、負数、±∞、ペイロードの異なる NaN を加える。
+**完了条件**　[浮動小数点試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/floating.py)に両精度で ±0、最小非正規化数、丸め境界に近い値、負数、±∞、ペイロードの異なる NaN を加える。
 平方根の有限な正の入力には、整数演算で隣り合う表現可能な値の中点を二乗して丸め先を判定する独立の期待値を用意する。
 期待値と、参照実行、既定・O2 の ORC、リンク済み実行のビット列を照合する。
 補助関数と有界ループを含む同じ関数を `spawn` と `launch` で使い、禁止した指定では命令と呼び出し位置を示す。
@@ -293,12 +296,12 @@ LLVM 側の `float` と `double` をそれぞれ LLO の `f32` と `f64` に対�
 | どのランクがどの計算を持つか | `llvos --inspect job.bc 3 0` | 指定した配置でのランク0の PID、呼び出し位置、生成関数。引数付きのプログラムには `--llvos-arg=N=512` などを渡す |
 | JIT で何が変わったか | `llvos --inspect job.bc 3 0 --jit-dump DIR` | [実行時の記録](toolchain.md#inspecting-a-run)から共有メモリのドメイン、パスの適用先、関数別の命令数の変化、インライン化先を得る |
 
-**実装結果**　[検査処理](../LLVOS/Inspect.lean)は検査済みイメージから制御フロー、領域、借用、呼び出し先を取得する。
+**実装結果**　[検査処理](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Inspect.lean)は検査済みイメージから制御フロー、領域、借用、呼び出し先を取得する。
 `!llvos.calls.v1` は名前と行番号を表示するための補助情報で、実行や再生の同一性に含めない。
-`LLVOS_JIT_DUMP` の指定時だけ [JIT](../native/Jit.cpp) がランク別 IR と `rank-N.jit.json` を出力する。
+`LLVOS_JIT_DUMP` の指定時だけ [JIT](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Jit.cpp) がランク別 IR と `rank-N.jit.json` を出力する。
 検査時にイメージ、束縛値、起動設定、JIT 方針、ランク数、ランク番号を照合する。
 
-[回帰試験](../tests/inspection.py)では `@triangular` が `@range3` にインライン化され、`spawn` 用の `@worker3` が残ることを確認する。
+[回帰試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/inspection.py)では `@triangular` が `@range3` にインライン化され、`spawn` 用の `@worker3` が残ることを確認する。
 `profile.llo` の `@sample` は `launch` だけで使用するため独立した定義が消える。
 判定には `always-inline` 前後の直接呼び出しの差分を使う。全パスの判断理由や実行速度は推定しない。
 JIT の記録は実行準備の段階で作る。実際に通った経路や完了は[トレースの再生](control.md#inspection-and-replay)で確認する。
@@ -309,7 +312,7 @@ JIT の記録は実行準備の段階で作る。実際に通った経路や完�
 
 ## 5　インストール・環境診断・SDK
 
-[導入手順](../README.md#install-and-check-the-tools)に従って `cmake --install build/native --prefix DIR` を実行する。
+[導入手順](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md#install-and-check-the-tools)に従って `cmake --install build/native --prefix DIR` を実行する。
 [CMake](../CMakeLists.txt) は `bin` に LLVOS 名のコマンド、`compat/bin` に互換名を置く。
 内部の実行ファイルとリンク用アーカイブは `lib/llvos` にまとめる。
 ドライバーの実体と `llvos.link` の場所を基準に LLVOS 自身のファイルを探すため、導入先をディレクトリごと移動できる。
@@ -324,7 +327,7 @@ LLVM、MPI、Lean などの外部依存はビルド時に選択した環境に�
 | リンク済みアプリの実行環境 | `application` | このビルドのランナーを使い、ライブラリの互換性を確認する。アプリ自体は LLVOS や Lean のインストールなしで実行できる |
 
 **実装結果**　実行ノードには `--component Runtime` を選べる。
-[診断処理](../LLVOS/Doctor.lean)は MPI を初期化せず、ランナーとリーダーを個別に起動してライブラリ読み込み時の問題を報告する。
+[診断処理](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Doctor.lean)は MPI を初期化せず、ランナーとリーダーを個別に起動してライブラリ読み込み時の問題を報告する。
 `--json` でバージョン1の診断結果を返し、失敗した項目には修復方法を付ける。
 実際のアプリの動作や複数ノードの通信は、別途起動して検証する。
 
@@ -334,7 +337,7 @@ LLVM、MPI、Lean などの外部依存はビルド時に選択した環境に�
 
 **完了条件**　`llvos doctor --json` で導入単位ごとの不足、実際の解決先、互換性、修復手順を取得できる。
 両 OS のクリーンな環境でインストール先を移し、元のビルドツリーを参照せずに検査、JIT、リンク、実行が通る。
-[導入試験](../tests/installation.py)で標準 LLVM のコマンドの解決先が変わらないことや、依存ツールが欠けた場合の案内も検査する。
+[導入試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/installation.py)で標準 LLVM のコマンドの解決先が変わらないことや、依存ツールが欠けた場合の案内も検査する。
 
 ## 6　複数モジュールを1つの検査済みプログラムにする
 
@@ -350,7 +353,7 @@ LLVM、MPI、Lean などの外部依存はビルド時に選択した環境に�
 未解決のワーカー、重複定義、複数の `@boot`、型やターゲットの不一致には、入力名と原因を示して出力前に拒否する。
 
 **再生に使う入力**　リンク後のビットコードを実行記録と一緒に保存する。
-[平方根の例](../examples/profile.llo)を `define llo` の直前で分けると、動的な窓の行番号が19から9に変わる。
+[平方根の例](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/profile.llo)を `define llo` の直前で分けると、動的な窓の行番号が19から9に変わる。
 範囲エラーのために保存する行番号もイメージに含まれるので、分割前のソースでの再生は拒否される。
 分割後のビットコードを使い、3ランク、`N=65536`、6種類の最適化レベルと3種類のパス指定で、
 キャッシュ初回と再利用時の各256件を整数による期待値とビット単位で照合し、通信・窓・寿命の再生を確認した。
@@ -368,10 +371,10 @@ LLVM、MPI、Lean などの外部依存はビルド時に選択した環境に�
 この段階では既存の LLO で `%index` を `f64` に変換して返すワーカーを使う。`@boot()` の領域長とループ上限はともに65,536に固定する。
 これで浮動小数点の LLVM 関数や起動時引数の取り込みを待たずに、1,024行の読み取りを1つのループに置き換えられる。
 
-1. **静的検査。** [制御グラフ](../LLVOS/Control/Protocol.lean)で全ランクが同じ順で窓に到達し、オフセットが一様であることを確認する。`%rank` に依存する位置は拒否する。検査上は位置にかかわらず、指定されたスライス全体を `close` まで読み取り借用する。重なる書き込みを拒否し、より狭い借用が必要なら先に `split` する。
-2. **範囲の確定。** オフセット `o` はスライス先頭からの要素数とする。スライス長 `L`、窓長 `c` に対し、符号なしで `0 < c ≤ L` を確認した後で `o ≤ L - c` を検査する。加算の桁あふれを避け、成功時だけ絶対要素位置とバイト範囲に変換する。現在の[格納単位](../LLVOS/IR.lean)は `f32` を含め1要素8バイト。
-3. **実行と拒否。** [特殊化](../LLVOS/Control/Specialize.lean)ではスライスとオフセットの取得元を保持する。実行時に各ランクが具体的な範囲を検査し、合意してから[該当する分割片](../LLVOS/Memory.lean)を求める。失敗した反復の転送を開始せず、全ランクで停止する。診断には借用行、反復、`o`、`c`、`L` を含める。静的に予約した全範囲を転送したり集計したりしない。
-4. **証明と再生。** 具体化した窓が予約したスライスに含まれることを[既存の包含条件](../LLVOS/Verify.lean)につなぐ。反復ごとの動的な窓 ID、領域の世代、実際の位置・長さ、転送片、返却を記録する。[再生](../LLVOS/Control/Replay.lean)では制御の実行から位置を再計算し、記録の取り違えや範囲のずれを拒否する。
+1. **静的検査。** [制御グラフ](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Protocol.lean)で全ランクが同じ順で窓に到達し、オフセットが一様であることを確認する。`%rank` に依存する位置は拒否する。検査上は位置にかかわらず、指定されたスライス全体を `close` まで読み取り借用する。重なる書き込みを拒否し、より狭い借用が必要なら先に `split` する。
+2. **範囲の確定。** オフセット `o` はスライス先頭からの要素数とする。スライス長 `L`、窓長 `c` に対し、符号なしで `0 < c ≤ L` を確認した後で `o ≤ L - c` を検査する。加算の桁あふれを避け、成功時だけ絶対要素位置とバイト範囲に変換する。現在の[格納単位](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/IR.lean)は `f32` を含め1要素8バイト。
+3. **実行と拒否。** [特殊化](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Specialize.lean)ではスライスとオフセットの取得元を保持する。実行時に各ランクが具体的な範囲を検査し、合意してから[該当する分割片](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Memory.lean)を求める。失敗した反復の転送を開始せず、全ランクで停止する。診断には借用行、反復、`o`、`c`、`L` を含める。静的に予約した全範囲を転送したり集計したりしない。
+4. **証明と再生。** 具体化した窓が予約したスライスに含まれることを[既存の包含条件](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Verify.lean)につなぐ。反復ごとの動的な窓 ID、領域の世代、実際の位置・長さ、転送片、返却を記録する。[再生](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Replay.lean)では制御の実行から位置を再計算し、記録の取り違えや範囲のずれを拒否する。
 
 **比較基準**　57cc43c で、値を `f64` に変換した絶対インデックスとする簡単な展開版を確認した。
 0始まりのブロック `k` について、256要素の和は `65536 × k + 32640` となる。
@@ -410,10 +413,10 @@ macOS ARM64 の1・3ランクで、参照実行とビットコードの ORC 実�
 | --- | --- | --- |
 | ソースの検査・保存 | パラメータの名前・型・用途と未束縛のプログラムを保存する。具体的な値に依存する条件を区別する | 未宣言・重複・型違いを拒否する。形だけの検査を特定の `N` での起動保証と表示しない |
 | 起動・参照実行 | 同じ規則で値を解析し、領域長として `1 ≤ N ≤ 2^60 − 1` を要求する。MPI 起動時は入力配布方式にかかわらず全ランクで名前・型・値を照合する | 不足、余分な指定、値の不一致、上限超過を割り当て前に拒否する。大きな値を丸めたり切り詰めたりしない |
-| 具体化と配置 | `N` を束縛してスライス範囲と所有権を再検査し、配置、要素からバイトへの換算、ランク別・ホスト別の[メモリ予算](../LLVOS/Control/Budget.lean)を検査する | どこかのランクが準備できなければ計算を開始しない。予算不足と範囲外を区別する |
+| 具体化と配置 | `N` を束縛してスライス範囲と所有権を再検査し、配置、要素からバイトへの換算、ランク別・ホスト別の[メモリ予算](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Budget.lean)を検査する | どこかのランクが準備できなければ計算を開始しない。予算不足と範囲外を区別する |
 | 記録・再生 | 元のプログラムと束縛値を対にして記録する。実行時の値と配置から同じ具体的な計画を再構成する | 別の `N` のトレースの取り違えを拒否する。特殊化結果が異なる場合はキャッシュを共有しない |
 
-**保存と再検査**　[テンプレート](../LLVOS/Control/Template.lean)は `LLVOS|1|T` で保存する。
+**保存と再検査**　[テンプレート](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Template.lean)は `LLVOS|1|T` で保存する。
 名前・型、分割と借用が要求する最小長、固定幅か末尾までかを区別したスライス、制御グラフを持つ。
 `--check --json` は値がなければ構造を検査して `unbound` を返す。このとき検査に使う最大長は領域長として保存しない。
 `%N` に依存する分岐は値が確定するまで両方の経路を残し、具体化後に所有権とプロトコルを再検査する。
@@ -444,33 +447,33 @@ Lean では `Parameter.exact`、`Template.View.valid`、`Template.bind_exact` �
 
 macOS ARM64 で `@sample` だけを標準 `lli` で実行し、最適化前と標準 `opt -O2` 後の65,536件を整数演算で求めた期待値と照合した。
 集約は別途 Python で行い、整数演算で各加算の丸めを再現した全256件と一致した。
-ABI 9 では [統合テスト](../tests/control.py) で固定長の実行例を MPI で動かし、全256件をループ展開した参照実行および Python での対ごとの加算と比較する。上表の3件もビット単位で検査する。
+ABI 9 では [統合テスト](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/control.py) で固定長の実行例を MPI で動かし、全256件をループ展開した参照実行および Python での対ごとの加算と比較する。上表の3件もビット単位で検査する。
 
-ABI 10 の[統合テスト](../tests/boot_args.py)は平方根と各段の加算を整数演算で個別に丸め、すべてのブロックの期待値を求める。
+ABI 10 の[統合テスト](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/boot_args.py)は平方根と各段の加算を整数演算で個別に丸め、すべてのブロックの期待値を求める。
 1・3ランク × 3種類の `N` × 既定の ORC・O2 の ORC・リンク済み実行の全18通りで、参照実行と出力順・ビット列を比較し、通信・窓・寿命を再生する。
-[複数ホスト試験](multihost.md#distributed-input-delivery)では2台に3ランクを配置し、ビットコードの配布とリンク済み実行で `N=256, 512` を切り替える。
+[複数ホスト試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/multihost.md#distributed-input-delivery)では2台に3ランクを配置し、ビットコードの配布とリンク済み実行で `N=256, 512` を切り替える。
 
 ### 最適化と一般の実行時引数
 
 [最適化方針](toolchain.md#choosing-optimizer-passes)には `-O0`、`-O1`、`-O2`、`-O3`、`-Os`、`-Oz` と
 `instcombine`、`simplifycfg`、その順での両パスを選べる。明示的な `-O0` は LLVOS の IR 最適化を省く。
 既定では一部の計算ループを最適化する。`-passes=verify` と標準 LLVM の往復で既存の方針を保つ。
-[回帰試験](../tests/policies.py)で保存、実行時の表示、検証、出力、再生を照合する。
+[回帰試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/policies.py)で保存、実行時の表示、検証、出力、再生を照合する。
 
 [ORC キャッシュ](toolchain.md#reusing-orc-objects)は既定で無効。`LLVOS_JIT_CACHE` で本人のみアクセスできる絶対パスを指定する。
 特殊化済みの IR、引数と配置、ランク、対象 CPU と LLVM、生成器、ABI、最適化方針をキーに含める。
-再利用時も入力、合意、所有権、予算と IR を毎回検査する。[破損、差し替え、権限違反の試験](../tests/jit_cache.py)を行う。
+再利用時も入力、合意、所有権、予算と IR を毎回検査する。[破損、差し替え、権限違反の試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/jit_cache.py)を行う。
 
-[複数引数の例](../examples/parameters.llo)は `N=5, M=3, seed=7, enabled=true` で 35 と 3 を返す。
+[複数引数の例](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/parameters.llo)は `N=5, M=3, seed=7, enabled=true` で 35 と 3 を返す。
 `--llvos-arg=NAME=VALUE` を宣言ごとに1回指定する。指定順は自由で、合意と再生には宣言順を使う。
 領域長は `i64` の正の値に限り、上限は 2^60 − 1。単一の `i64` も従来の範囲を使う。
 その他のスカラーは `i1`〜`i64` の符号なし範囲を使う。`i1` では `true` と `false` も受理する。
 `Template.validate_exact` と `Template.bind_exact` で各引数の範囲と検査対象グラフの一致を証明する。
-[分散試験](../tests/parameters.py)では入力不足、型違い、ランク間不一致と異なる束縛での再生も拒否する。
+[分散試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/parameters.py)では入力不足、型違い、ランク間不一致と異なる束縛での再生も拒否する。
 
 ### キャッシュの計測
 
-[計測スクリプト](../scripts/benchmark_toolchain.py)で、[967 バイトの入力](../examples/llvm-worker.llo)を
+[計測スクリプト](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/scripts/benchmark_toolchain.py)で、[967 バイトの入力](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/llvm-worker.llo)を
 `llvos-opt -O2` でビットコードに変換し、1ホスト3ランクで `llvos-lli` を起動した。
 LLVM 23.1.7、Lean 4.36.0、MPICH 5.0.3 を使用。各条件で初回を別に記録し、続く5回の中央値を示す。
 全体はランチャーを含む経過時間。各工程は毎回3ランクの最大値を採ってから中央値を求めた。単位は ms。
@@ -485,7 +488,7 @@ LLVM 23.1.7、Lean 4.36.0、MPICH 5.0.3 を使用。各条件で初回を別に�
 空キャッシュへの初回は macOS が全体 97.05 ms、JIT 9.631 ms、Linux が全体 23.42 ms、JIT 5.785 ms。
 各環境内で再利用の効果を比較する。OS、仮想化、リンク方式が異なるため、環境間の差から優劣は判断できない。
 全ランクで初回の生成と後続の再利用を確認した。引数束縛、検索、生成、保存、読み込みの時間は
-[計測の JSON](ci.md#toolchain-measurements) に残す。この小さな計算の処理時間をリリース条件にはしない。
+[計測の JSON](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/ci.md#toolchain-measurements) に残す。この小さな計算の処理時間をリリース条件にはしない。
 
 表はライセンス同梱と引数診断の修正を含む最終ビルドで測定した。
 修正前に同じ Mac で行った5回の中央値は、無効時が全体 57.24 ms、JIT 4.680 ms、
@@ -508,19 +511,19 @@ PR #69 では macOS ARM64 で通常の 2,072 バイトのビットコードを�
 | --- | --- |
 | `--emit-object` | ランク別の `llvos_entry` オブジェクトと引数契約。macOS ARM64 の Mach-O、Linux ARM64 と x86-64 の ELF に対応。ARM64 は両 OS、x86-64 は Linux ARM64 上の QEMU で `spawn` と `wait` を実行 |
 | `--emit-device-llvm`、`--emit-ptx` | `i64` 単項関数を使う定数書き込み、絶対位置 `%index`、別領域からの `element` 読み取り。NVPTX 向け LLVM IR を検証し、PTX と引数・権限・幅の記録を出力 |
-| `--emit-tile` | 同じ権限と境界条件を使う Tile IR 13.2。通常の LLVM 関数は単一の直線ブロックに限定し、[独立した読み取り試験](../tests/tile_ir.py)で各要素の値とアクセスを確認 |
+| `--emit-tile` | 同じ権限と境界条件を使う Tile IR 13.2。通常の LLVM 関数は単一の直線ブロックに限定し、[独立した読み取り試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/tile_ir.py)で各要素の値とアクセスを確認 |
 | `--emit-device-plan`、`--check-device-trace` | ランク別の貸し出し範囲、転送、完了待ちを生成し、合成記録と照合。世代違い、完了前の再利用、別配置の記録を拒否 |
 
-[分割例](../examples/device-split.llo)では2ランクで左右の書き込みを別々に待つ。
+[分割例](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/device-split.llo)では2ランクで左右の書き込みを別々に待つ。
 `N` を513から515へ変えると、6要素を読む Window のローカル分と転送分が3対3から4対2へ変わる。
-[回帰試験](../tests/device_plan.py)は参照実行と CPU 上の MPI 実行で 768、1292 の出力を照合し、通信、窓、寿命を再生する。
+[回帰試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/device_plan.py)は参照実行と CPU 上の MPI 実行で 768、1292 の出力を照合し、通信、窓、寿命を再生する。
 
-[所有権の証明](../LLVOS/Device/Ownership.lean)は、分割した借用の両立性、要素ごとの一意な書き込み、
-空の分割、先頭位置と端数を含むアドレス対応を扱う。[完了の検査](../LLVOS/Device/Contract.lean)は、
+[所有権の証明](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Device/Ownership.lean)は、分割した借用の両立性、要素ごとの一意な書き込み、
+空の分割、先頭位置と端数を含むアドレス対応を扱う。[完了の検査](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Device/Contract.lean)は、
 ランク・デバイス・コンテキスト・ストリーム・チケット・領域・世代・イベントが一致し、記録、完了、可視性、必要な MPI 操作の完了が
 揃ったときに限り、貸し出した権利を一度だけ戻す。ドライバが正しい事実を報告することは前提に残る。
 
-[オフラインのアセンブル試験](../scripts/verify_device_codegen.py)では CPU ホスト上で
+[オフラインのアセンブル試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/scripts/verify_device_codegen.py)では CPU ホスト上で
 CUDA 13.4.92 の `ptxas`、`tileirdisasm`、`tileiras` を使用し、`sm_80` 向けの両形式を検査した。
 
 ### v0.2.0 のリリース必須条件
@@ -537,7 +540,7 @@ CPU への切り替え、シミュレーション、オフラインの生成、�
 
 ## 9　C/C++ API・パスプラグイン・IDE
 
-[SDK のガイドと最小例](sdk.md)に従い、インストール先を移動した後も使える形で提供する。
+[SDK のガイドと最小例](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/sdk.md)に従い、インストール先を移動した後も使える形で提供する。
 
 - **検査 API v1**　CMake の `LLVOS::Check` から C と C++17 でファイルやメモリ上の入力を検査できる。
   明示した `llvos` 実行ファイルの診断 JSON を返す。C はハンドルを解放し、C++ は所有オブジェクトの寿命内で参照する。
@@ -545,7 +548,7 @@ CPU への切り替え、シミュレーション、オフラインの生成、�
 - **LLVM 23.1.7 用プラグイン**　`llvos-jit-o2` は分散イメージを再検査して JIT 方針を更新する。
   `llvos-kernels` は ABI 12 のランク別 IR でスライスを含む計算関数だけを変換し、`llvos_entry` の MPI 制御を保つ。
 
-[インストール試験](../tests/sdk_clients.py)は SDK だけを使って C/C++ のクライアントをビルドする。
+[インストール試験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/sdk_clients.py)は SDK だけを使って C/C++ のクライアントをビルドする。
 CLI・API・エディタの診断を比較し、プラグインの適用段階と版の不一致、変換後の LLVM 検証と実行記録の再生を検査する。
 
 ## 直近の実装単位
@@ -566,8 +569,8 @@ CLI・API・エディタの診断を比較し、プラグインの適用段階�
 | 領域2 | `N` の宣言、保存、起動時の束縛と再検査 | 同じビットコードと実行ファイルでサイズを切り替え、異なる `N` の記録を取り違えない |
 | 統合 | 平方根を計算して256要素ごとに集約する | 1・3ランク、3種類の `N` で参照実行、既定・O2 の ORC、リンク済み実行の出力順とビット列を[期待値](#統合例の期待値)と照合し、実行記録を再生できる |
 
-各変更は[既存の CI](ci.md)に回帰試験を加え、動作変更と同じ PR で利用ガイドを更新する。
-起動・配布・通信に触れる変更は[複数ホストでの実行と再生](multihost.md)も確認する。
+各変更は[既存の CI](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/ci.md)に回帰試験を加え、動作変更と同じ PR で利用ガイドを更新する。
+起動・配布・通信に触れる変更は[複数ホストでの実行と再生](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/multihost.md)も確認する。
 Lean で確認した性質、LLVM や MPI に置く前提、実行試験で比較した範囲は区別して記録する。
 
 ## ABI 11 のローカル検証記録
@@ -577,12 +580,12 @@ Linux の2台は同じ Mac 上の独立した ARM64 仮想マシンである。
 
 | 範囲 | 確認内容 |
 | --- | --- |
-| [単一ホスト](ci.md#native) | macOS ARM64 と Linux ARM64 で各31スイートが成功。スキップなし。SDK とランタイムの移設、ライセンスの同梱を含む |
-| [複数ホスト](multihost.md#distributed-input-delivery) | スイート7の101件を実行し、保存後の再検査にも成功。2ホストの通常実行68件、1ホスト16件、協調拒否10件、障害注入5件、記録なしの比較2件。別途、不整合を加えた記録10件を拒否 |
-| [Lean](../proofs/Audit.lean) | 368件の公理依存を監査。検出した公理は `propext`、`Quot.sound`、`Classical.choice` |
+| [単一ホスト](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/ci.md#native) | macOS ARM64 と Linux ARM64 で各31スイートが成功。スキップなし。SDK とランタイムの移設、ライセンスの同梱を含む |
+| [複数ホスト](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/multihost.md#distributed-input-delivery) | スイート7の101件を実行し、保存後の再検査にも成功。2ホストの通常実行68件、1ホスト16件、協調拒否10件、障害注入5件、記録なしの比較2件。別途、不整合を加えた記録10件を拒否 |
+| [Lean](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/proofs/Audit.lean) | 368件の公理依存を監査。検出した公理は `propext`、`Quot.sound`、`Classical.choice` |
 | [オフライン生成](device-codegen.md) | 4例の PTX と Tile IR をアセンブル。別の検査で整数幅 `i1`〜`i64` の演算を CPU で評価し、32,896個の値を Clang `-O2` の結果と照合 |
 
-公開前には[同じコミットからのリリース検査](ci.md)を行う。GPU の実行結果はこの記録に含めない。
+公開前には[同じコミットからのリリース検査](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/ci.md)を行う。GPU の実行結果はこの記録に含めない。
 
 ## ABI 12 のローカル検証記録
 
@@ -591,10 +594,10 @@ Linux の2台は同じ Mac 上の独立した ARM64 仮想マシンである。
 
 | 範囲 | 確認内容 |
 | --- | --- |
-| [単一ホスト](ci.md#native) | macOS ARM64 の共有リンクと Linux ARM64 の静的リンクで各32スイートが成功。スキップなし。起動・JIT など9項目の時間を両 OS で記録した |
-| [計算結果](../tests/slices.py) | 行列積の全4要素、テンソル縮約と勾配の各4要素を照合。追加試験では両 OS で Richardson 反復法の収束と上限到達、NaN のコピーと変換、負のゼロ、停止しないカーネルの協調拒否を確認した |
-| [加算順序](../tests/floating.py) | 桁落ちを起こす入力と異なる配置で丸めを検査。別途、論理 PID 数を1・2・3・6・7・9・17、ランク数を1・3・4に変えた `f32`・`f64` 計42回の実行で、重なる窓の全462要素が独立した計算とビット単位で一致した |
-| [複数ホスト](multihost.md#distributed-input-delivery) | 同じ Mac 上の Linux ARM64 仮想マシン2台でスイート8の104件を実行し、保存後の再検査も成功。2ホストの通常実行71件、1ホスト16件、協調拒否10件、障害注入5件、記録なしの比較2件。別途、不整合を加えた記録10件を拒否した |
-| [Lean](../proofs/Audit.lean) | 370件の公理依存を監査。検出した公理は `propext`、`Quot.sound`、`Classical.choice` |
+| [単一ホスト](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/ci.md#native) | macOS ARM64 の共有リンクと Linux ARM64 の静的リンクで各32スイートが成功。スキップなし。起動・JIT など9項目の時間を両 OS で記録した |
+| [計算結果](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/slices.py) | 行列積の全4要素、テンソル縮約と勾配の各4要素を照合。追加試験では両 OS で Richardson 反復法の収束と上限到達、NaN のコピーと変換、負のゼロ、停止しないカーネルの協調拒否を確認した |
+| [加算順序](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/floating.py) | 桁落ちを起こす入力と異なる配置で丸めを検査。別途、論理 PID 数を1・2・3・6・7・9・17、ランク数を1・3・4に変えた `f32`・`f64` 計42回の実行で、重なる窓の全462要素が独立した計算とビット単位で一致した |
+| [複数ホスト](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/multihost.md#distributed-input-delivery) | 同じ Mac 上の Linux ARM64 仮想マシン2台でスイート8の104件を実行し、保存後の再検査も成功。2ホストの通常実行71件、1ホスト16件、協調拒否10件、障害注入5件、記録なしの比較2件。別途、不整合を加えた記録10件を拒否した |
+| [Lean](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/proofs/Audit.lean) | 370件の公理依存を監査。検出した公理は `propext`、`Quot.sound`、`Classical.choice` |
 
 実行先は CPU のみ。公開時にはリリース対象のコミットで検査をやり直す。

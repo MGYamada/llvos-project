@@ -1,8 +1,7 @@
 # v0.1.4 distributed language archive
 
-> For LLO 1, see the [current language and execution guide](llo1-llvm.md).
-> The examples on this page use the historical regression model in
-> [tests/model](../tests/model/).
+> Historical design and [source snapshot](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096).
+> For the current compiler, see [LLO 1 on LLVM and MPI](llo1-llvm.md).
 
 This page describes distributed instructions. See [LLVM input and control
 flow](control.md) for standalone modules, worker import, basic blocks,
@@ -59,9 +58,9 @@ protocol declarations and worker definitions before the distributed entry
 `define llo @boot() {` or give it a list of typed scalar parameters.
 Ordinary LLVM modules can omit this entry entirely. Supply each read-only
 [boot parameter](control.md#boot-parameters) with `--llvos-arg=NAME=VALUE`.
-All ranks must agree on the values. The [profile loop](../examples/profile.llo)
+All ranks must agree on the values. The [profile loop](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/profile.llo)
 uses `@boot(i64 %N)` for an allocation and its loop bound.
-[Multiple parameters](../examples/parameters.llo) allow independent
+[Multiple parameters](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/parameters.llo) allow independent
 `i64` extents, `i1` through `i64` integer controls and `f32` or `f64` coefficients.
 
 | Declaration | Logical nodes and default placement |
@@ -84,7 +83,7 @@ Each `(rank, PID)` produces an ordered list of `(site, result)` pairs.
 the same field twice produces two records. An integer result is unsigned
 decimal. A floating result is a fixed-width bit literal such as
 `result=f0x3dcccccd`. Output from different streams
-can interleave freely. The [native tests](../tests/native.py) compare these
+can interleave freely. The [native tests](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/native.py) compare these
 streams against sequential interpretation, including on the two VM guests.
 This check observes stdout separately from protocol replay, which also
 validates unprinted field publications.
@@ -179,7 +178,7 @@ With a comparison result `p`, the expression `b + p * (a - b)` selects
 `%half = lshr i64 %x, 1` shifts right with zero fill, dividing the
 unsigned input by two and rounding down. The second operand must be a
 literal from 0 through 63. Shifting by 63 extracts the high bit. The
-[Life test](../tests/life.py) combines shifts with comparisons to evolve
+[Life test](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/life.py) combines shifts with comparisons to evolve
 a glider on a periodic grid while keeping every cell at 0 or 1.
 
 The predefined `i64` workers are `@identity`, `@square` and `@fill`. The last
@@ -279,7 +278,7 @@ both and emits no [LLVM fast-math flags](https://llvm.org/docs/LangRef.html#fast
 
 ### Mixed-precision dot product
 
-[floating.llo](../examples/floating.llo) builds two `f32` fields from the
+[floating.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/floating.llo) builds two `f32` fields from the
 logical PID. The following worker and boot instructions multiply at each
 PID and widen the rounded products before summing them.
 
@@ -353,7 +352,7 @@ source supplies integer zero or floating-point `+0`. A missing destination sends
 Both slots stay in the plan and neither missing endpoint creates an MPI
 request. Waiting in reverse order preserves these associations.
 
-For [grid.llo](../examples/grid.llo), the inputs are `[1,2,3,4,5,6]`
+For [grid.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/grid.llo), the inputs are `[1,2,3,4,5,6]`
 on a 2×3 grid. The north shift gives `[4,5,6,0,0,0]`. Its reduction,
 the sum after a one-word additive Window and a worker on PID 0 each
 produce 15. With `periodic rows` the north and south shifts each give
@@ -366,7 +365,7 @@ have outstanding exchange readers. Both remain live after the operation.
 The operation pairs values by logical PID within each rank. It issues no
 MPI calls and creates an empty local result on an idle rank.
 
-The [four-step center pulse](../examples/field-add.llo) uses four shifts
+The [four-step center pulse](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/field-add.llo) uses four shifts
 and three pointwise additions per step. After four steps the rows are
 `[16,0,16]`, `[0,32,0]`, `[16,0,16]` with total 96. Adding
 `periodic both` to the system declaration gives `[30,25,30]`,
@@ -408,7 +407,7 @@ regardless of placement or PID count. A singleton keeps its original bits.
 Append `on all` to `window.sum` to copy that same bit pattern from the
 borrower's rank to every PID. The read window still has a single borrower,
 which can be any PID. For all three types, the result is also a uniform register
-available on ranks with no PIDs. [Region relaxation](../examples/region-converge.llo)
+available on ranks with no PIDs. [Region relaxation](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/region-converge.llo)
 uses the replicated residual to stop after seven steps.
 Shard operations and `window.put` require integer storage. Use
 [`window.add`](#cotangent-accumulation) for ordered floating contributions
@@ -417,7 +416,7 @@ and [slice kernels](slice-kernels.md) for indexed reads and per-element outputs.
 An LLO worker may use `%flag = fcmp olt f64 %x, 0.0001` (also available
 for `f32`). It produces an `i64` equal to 1 for ordered less-than and
 0 otherwise. The two zeros compare equal and either operand being NaN
-makes the comparison false. [Jacobi convergence](../examples/jacobi-converge.llo)
+makes the comparison false. [Jacobi convergence](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/jacobi-converge.llo)
 compares a replicated squared residual, sums the flags and branches on
 the count. A separate iteration limit stops the loop even for a NaN residual.
 
@@ -461,7 +460,7 @@ The sum wraps modulo 2^64 and can feed `iexchange` and `reduce.add`
 directly. Each instruction checks the full named interval for conflicting
 loans as a read or write respectively, then leaves no outstanding loan.
 
-In [shards.llo](../examples/shards.llo), each PID initializes a cell and
+In [shards.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/shards.llo), each PID initializes a cell and
 shifts its value to the next cell on the ring. The four new values are
 3, 0, 1 and 2. Change the ring size and allocation length to 64 to run the
 same instructions on 64 cells. The placement may assign several cells to
@@ -472,7 +471,7 @@ A borrow can narrow the interval with `from OFFSET count LENGTH` before
 intersection anywhere rejects the entire borrow.
 
 A read offset can also be a uniform `i64` register. In
-[window-blocks.llo](../examples/window-blocks.llo) one launch computes
+[window-blocks.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/window-blocks.llo) one launch computes
 65,536 square roots and a loop sums 256 successive blocks of 256 values.
 The positive count stays literal. A dynamic read holds
 a read loan on the entire named slice until `close`. Use `split` first to
@@ -486,12 +485,12 @@ The [ownership theorem](ownership.md) covers every instruction boundary,
 including adjacent changes to the partition. For example, split `[0,8)`
 at 3 and then split `[3,8)` at relative offset 2. While a task holds
 `[5,8)`, the other two pieces can merge into `[0,5)`. The old names stay
-consumed. [Run this example](../examples/ownership.llo) to see how two
+consumed. [Run this example](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/ownership.llo) to see how two
 identical readers can then borrow a range across the old boundary.
 
 ### Bulk stencil
 
-In [one Jacobi step](../examples/jacobi.llo), the worker receives the
+In [one Jacobi step](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/jacobi.llo), the worker receives the
 sum of the two neighbors modulo 2^64. Changing the two allocation sizes
 from 16 to 1000000 runs the same statements on a million words.
 
@@ -500,7 +499,7 @@ from 16 to 1000000 runs the same statements on a million words.
 wait %j
 ```
 
-The [floating example](../examples/jacobi-f64.llo) computes
+The [floating example](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/jacobi-f64.llo) computes
 `(1 + (x[i-1] + x[i+1])) / 2`. The neighbor addition rounds once at the
 region precision, with positive zero beyond either end. The worker then
 performs its own operations. Reading element 7 gives `f0x4021000000000000`
@@ -512,7 +511,7 @@ wait %step
 ```
 
 A two-parameter LLO worker can also read the element at the current
-index. [Heat diffusion](../examples/heat.llo) uses `%x` for both inputs.
+index. [Heat diffusion](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/heat.llo) uses `%x` for both inputs.
 A leapfrog update can use the previous time level `%w` as its second input.
 
 ```llvm
@@ -525,14 +524,14 @@ define f64 @leapfrog(f64 %neighbors, f64 %previous) {
 wait %j
 ```
 
-The [two-region loop](../examples/leapfrog.llo) overwrites the previous
+The [two-region loop](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/leapfrog.llo) overwrites the previous
 value at its own index. The range worker loads it through the output
 pointer before storing the result. This uses one write loan for `%w`
 and one read loan for `%x`. Writing the source of `neighbors`, `left` or
 `right` is always rejected.
 
-The [SSH chain](../examples/ssh.llo) uses separate neighbors and a bond
-strength. The [wave step](../examples/wave.llo) uses both the current
+The [SSH chain](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/ssh.llo) uses separate neighbors and a bond
+strength. The [wave step](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/wave.llo) uses both the current
 element and another time level. Both run as one launch per step.
 
 ```llvm
@@ -577,7 +576,7 @@ the loans through `wait`.
 
 ### Cotangent accumulation
 
-The three modes come from [one Lean definition](../CoTangent/Borrow.lean).
+The three modes come from [one Lean definition](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/CoTangent/Borrow.lean).
 The overlap rule is independent of which rank or backend owns the data.
 
 | Active loan | New read | New write | New contribution |
@@ -610,24 +609,24 @@ ordinary ranges may progress independently. A new epoch gets a fresh identity.
   in dynamic borrow order regardless of the order of `close`.
   A literal on an `on all` window contributes once **per PID**.
 
-[Gradient descent](../examples/gradient-descent.llo) collects one derivative
+[Gradient descent](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/gradient-descent.llo) collects one derivative
 per PID and uses a uniform `f64` register for the next iterate. A
 [slice argument with `add` access](slice-kernels.md#ownership-and-publication)
 instead supplies one distinct contribution per output index.
 
-In [cotangent.llo](../examples/cotangent.llo) the first four elements each
+In [cotangent.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/cotangent.llo) the first four elements each
 receive 0 + 1 + 2 + 3 + 4. The last four also receive 2. The final array is
 [10,10,12,12,2,2]. Its central pair sums to 24 and its full sum is 48.
-[Reading a returned window's range before commit](../tests/invalid/partial-cotangent.llo)
+[Reading a returned window's range before commit](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/invalid/partial-cotangent.llo)
 is rejected.
 
 The transpose of copying a value to several uses sums their cotangents.
-The [Lean laws](../CoTangent/Laws.lean) derive this equation for pairings
-additive in their second argument. A [placement theorem](../LLVOS/Borrow.lean)
+The [Lean laws](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/CoTangent/Laws.lean) derive this equation for pairings
+additive in their second argument. A [placement theorem](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Borrow.lean)
 proves that grouping i64 contributions by fiber preserves the global sum.
 The [window protocol](window-protocol.md) proves that the receiving owner
 gets each add position and PID exactly once per affected word. Try
-[epochs.llo](../examples/epochs.llo) for repeated values, a second epoch
+[epochs.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/epochs.llo) for repeated values, a second epoch
 and two allocations with independent commit points.
 Only owners write the destination. For floating windows they reconstruct
 the original leaves from unrounded payloads. At commit, a distributed
@@ -679,7 +678,7 @@ completion and the lifetime of the underlying allocation.
 
 * `llvos --check FILE` checks source names, resource use and the numeric
   program. Unsupported operations and malformed uses are errors. This step
-  has no MPI environment. Add `--json` for [structured diagnostics](diagnostics.md).
+  has no MPI environment. Add `--json` for [structured diagnostics](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/diagnostics.md).
   Lean callers use [CheckedProgram](protocol.md).
 * `llvos --run-ref FILE N` interprets values in logical order. It checks
   indices and treats transport qualifiers as abstract requests. Use small
@@ -709,7 +708,7 @@ completion and the lifetime of the underlying allocation.
   and cleanup. With process, Window and lifetime files in one directory,
   `llvos --check-traces FILE N DIRECTORY --lifetime` also matches the
   MPI resources against process and Window observations.
-* `LLVOS_HOST_TRACE=DIRECTORY` records [host placement](multihost.md)
+* `LLVOS_HOST_TRACE=DIRECTORY` records [host placement](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/multihost.md)
   after launch agreement. Gather all four families and use
   `llvos --check-multihost-traces FILE N DIRECTORY`. It requires at least
   two distinct kernel boots. Append `--rejected` to check a preparation veto.
@@ -728,6 +727,6 @@ completion and the lifetime of the underlying allocation.
   It excludes executable code, MPI overhead, mapped peers, fields, temporary
   buffers and allocator metadata. It cannot guarantee physical allocation.
 
-See [the reference interpreter](../LLVOS/Reference.lean),
-[storage projection](../LLVOS/Storage.lean), [LLVM generation](../LLVOS/Specialize.lean)
-and the [native window implementation](../native/Memory.cpp).
+See [the reference interpreter](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Reference.lean),
+[storage projection](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Storage.lean), [LLVM generation](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Specialize.lean)
+and the [native window implementation](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Memory.cpp).
