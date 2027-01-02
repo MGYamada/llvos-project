@@ -1304,8 +1304,9 @@ private def testLLO1 : IO Unit := do
   let src ← IO.ofExcept ((LLO1.parse sample).mapError toString)
   let image ← IO.ofExcept (LLO1.Image.decode src.image.encode)
   let p ← IO.ofExcept ((LLO1.check {image}).mapError toString)
-  rejects (LLO1.prepare image.encode 1 0 1 2 "") "Runtime version"
-  rejects (LLO1.prepare image.encode 1 0 2 1 "") "LLO generation"
+  rejects (LLO1.prepare image.encode.toUTF8 1 0 1 2 "") "Runtime version"
+  rejects (LLO1.prepare image.encode.toUTF8 1 0 2 1 "") "LLO generation"
+  rejects (LLO1.prepare (image.encode.toUTF8.push 255) 1 0 1 1 "") "invalid UTF-8 in Image"
   for size in [1, 3] do
     ensure ((← IO.ofExcept (LLO1.runReference p size [])).results == #[4]) "LLO 1 reference result"
   let parameterized := sample.replace "@run() system 2" "@run(i64 %P) system %P"
