@@ -1,6 +1,6 @@
 module
 
-public import LLVOS.LLO1.Program
+public import LLVOS.LLO1.Transfer
 
 public section
 
@@ -205,8 +205,7 @@ private def nativeAction (p : Program) (b : Binding) (site : String) (a : Action
         | .scalar ty v =>
           let (code, x) := pack ("pack" ++ name) ty v
           (code, x, "null", Access.scalar)
-      let reads := p.kernels[k]!.blocks.any fun block =>
-        block.body.any fun op => match op with | .load _ _ x _ => x == i | _ => false
+      let reads := p.kernels[k]!.needsSnapshot i
       ir := ir ++ put "reads" "i8" i ("read" ++ name) (if reads then "1" else "0")
       ir := ir ++ setup ++ put "args" "i64" i ("s" ++ name) scalar ++
         put "handles" "ptr" i ("a" ++ name) handle ++

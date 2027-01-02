@@ -12,25 +12,21 @@ namespace llvos::cpu {
 namespace json = llvm::json;
 namespace {
 
-std::string digest(llvm::StringRef data) {
-    llvm::SHA256 sha;
-    sha.update(data);
+std::string hexDigest(const std::array<Byte, 32> &bytes) {
     constexpr char hex[] = "0123456789abcdef";
     std::string result;
     result.reserve(64);
-    for (const auto b : sha.final()) {
+    for (const auto b : bytes) {
         result += hex[b >> 4];
         result += hex[b & 15];
     }
     return result;
 }
 
-std::string hashArray(const Parameter &p) {
-    // The CPU ABI lays out natural-width words in little-endian order.
-    // Hash every byte, including unread inputs and all NaN payloads.
-    const auto &bytes = p.assembled;
-    if (bytes.empty()) return digest("");
-    return digest({reinterpret_cast<const char *>(bytes.data()), bytes.size()});
+std::string digest(llvm::StringRef data) {
+    llvm::SHA256 sha;
+    sha.update(data);
+    return hexDigest(sha.final());
 }
 
 void save(const std::string &path, json::Object record) {
@@ -99,7 +95,7 @@ void Trace::begin(const Runtime &rt, const std::string &logicalIR) {
         if (p.access == LLVOS_ACCESS_SCALAR) param["bits"] = std::to_string(p.value);
         else {
             param["length"] = p.value;
-            param["sha256"] = hashArray(p);
+            param["sha256"] = hexDigest(p.digest);
         }
         parameters.emplace_back(std::move(param));
     }
@@ -135,7 +131,7 @@ void Trace::finish(const Runtime &rt) {
     }
     for (const auto &p : rt.params)
         if (p.access == LLVOS_ACCESS_MUT)
-            arrays.emplace_back(json::Object{{"name", p.name}, {"sha256", hashArray(p)}});
+            arrays.emplace_back(json::Object{{"name", p.name}, {"sha256", hexDigest(p.digest)}});
     record["events"] = std::move(events);
     record["results"] = std::move(scalars);
     record["arrays"] = std::move(arrays);

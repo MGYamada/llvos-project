@@ -206,8 +206,8 @@ void show(const Runtime &rt, bool dump) {
             if (p.access != LLVOS_ACCESS_MUT) continue;
             std::printf("%s=[", p.name.c_str());
             const size_t w = width(p.type);
-            for (size_t off = 0; off < p.assembled.size(); off += w) {
-                auto s = format(p.type, read(p.assembled.data()+off, w));
+            for (size_t off = 0; off < p.display.size(); off += w) {
+                auto s = format(p.type, read(p.display.data()+off, w));
                 std::printf("%s%s", off ? "," : "", s.c_str());
             }
             std::puts("]");
@@ -264,7 +264,7 @@ int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) 
         error = "inconsistent inputs across ranks";
         return 1;
     }
-    if (!rt.importArrays()) {
+    if (!rt.importArrays(opts.dump)) {
         error = rt.message();
         return 1;
     }

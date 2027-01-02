@@ -15,6 +15,7 @@ import LLVOS.Specialize
 import LLVOS.SSA.Attributes
 import LLVOS.SSA.Sound
 import LLVOS.LLO1.Sound
+import LLVOS.LLO1.Transfer
 import LLVOS.Control.Linear
 import LLVOS.Control.Names
 import LLVOS.Control.Replay
@@ -391,6 +392,12 @@ import LLVOS.Device.Ownership
 #print axioms LLVOS.Control.Rights.reorder
 #print axioms LLVOS.Control.Replay.Matched.agreement
 #print axioms LLVOS.Control.Replay.Matched.private_agreement
+#print axioms LLVOS.LLO1.snapshot_iff
+#print axioms LLVOS.LLO1.Partition.cut_mono
+#print axioms LLVOS.LLO1.Partition.cut_end
+#print axioms LLVOS.LLO1.Partition.owner_bounds
+#print axioms LLVOS.LLO1.Partition.owner_unique
+#print axioms LLVOS.LLO1.Partition.snapshot_source
 #print axioms LLVOS.LLO1.Linear.exclusive
 #print axioms LLVOS.LLO1.Linear.sameReduction
 #print axioms LLVOS.LLO1.Linear.wait_consumes
@@ -398,6 +405,8 @@ import LLVOS.Device.Ownership
 #print axioms LLVOS.LLO1.Linear.returned
 #print axioms LLVOS.LLO1.Ref.split_partition
 #print axioms LLVOS.LLO1.Ref.staged_private
+#print axioms LLVOS.LLO1.Ref.retire_pending
+#print axioms LLVOS.LLO1.Ref.retire_last
 #print axioms LLVOS.LLO1.Ref.failed_wait
 #print axioms LLVOS.LLO1.divide_zero
 #print axioms LLVOS.LLO1.signed_overflow

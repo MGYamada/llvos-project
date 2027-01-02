@@ -54,7 +54,7 @@ private def report (status : String) (diagnostics : List Diagnostic)
     (unbound : Array LLO1.Param := #[]) : IO UInt32 := do
   let fields := [("version", toJson 1), ("status", toJson status), ("diagnostics", toJson diagnostics)]
   let fields := if unbound.isEmpty then fields else
-    ("unbound", Json.arr (unbound.map LLO1.parameterInfo)) :: fields
+    ("unbound", Json.arr (unbound.map (LLO1.parameterInfo ·))) :: fields
   printResult (Json.mkObj fields).compress
   return if status == "accepted" then 0 else 1
 

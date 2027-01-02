@@ -164,7 +164,9 @@ Run `ctest --test-dir build/native --output-on-failure` for the full
 suite, or add `-R '^llo1'` for the distributed language tests. The
 [CI guide](docs/ci.md) explains the clean build and the separate proof
 job. [Lean lemmas](LLVOS/LLO1/Sound.lean) cover selected properties of
-loans, tickets, checked operations and staging. The [axiom audit](proofs/Audit.lean)
+loans, tickets, checked operations and staging. The [transfer model](LLVOS/LLO1/Transfer.lean)
+covers the kernel read flags and source process for each slice element.
+The [axiom audit](proofs/Audit.lean)
 checks the listed declarations. The native compiler, LLVM, MPI and the
 foreign function interface remain trusted. Use trusted programs and
 dependencies.

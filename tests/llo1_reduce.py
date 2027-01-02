@@ -1,8 +1,9 @@
 """Per-slice publication, reduction ordering and non-uniform remote reads."""
+import json
 import sys
 import tempfile
 
-from llo1 import ROOT
+from llo1 import ROOT, invoke
 from llo1_runner import Runner
 
 
@@ -144,6 +145,13 @@ define llo @run(&mut [i64] %a, &mut [i8] %b, &mut [i16] %c) system 8 {
 
     gather = (ROOT / "examples/llo1-gather.llo").read_text()
     t.compile(gather)
+    # The two loads occupy distinct blocks. The transfer plan is static
+    # across ranks and independent of which lanes take the guarded branch.
+    for src in [t.file, t.image]:
+        desc = json.loads(invoke(t.cli, "--inspect", src, "--json"))
+        params = desc["kernels"][0]["parameters"]
+        assert [p["name"] for p in params if p["snapshot"]] == ["src", "indices"], params
+        assert all("snapshot" not in p for p in desc["entry"]["parameters"])
     values = ["src=[10,20,30,40]", "indices=[2,0,4,1]", "dst=[9,9,9,9]"]
     for layout in ["2,0", "1,1"]:
         t.compare("dst=[30,10,0,20]", [*values, "guard=1"], placement=layout, n=4)

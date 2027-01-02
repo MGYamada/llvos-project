@@ -8,12 +8,14 @@ public section
 namespace LLVOS.LLO1
 open Lean System
 
-def parameterInfo (p : Param) : Json :=
-  Json.mkObj [("name", toJson (p.name.drop 1).toString),
-    ("type", toJson (toString p.ty)), ("access", toJson p.access.name)]
+def parameterInfo (p : Param) (extra : List (String × Json) := []) : Json :=
+  Json.mkObj <| [("name", toJson (p.name.drop 1).toString),
+    ("type", toJson (toString p.ty)), ("access", toJson p.access.name)] ++ extra
 
-private def describe (f : Function) : Json :=
-  Json.mkObj [("name", .str f.name), ("parameters", .arr (f.params.map parameterInfo)),
+private def describe (kernel : Bool) (f : Function) : Json :=
+  let parameters := f.params.mapIdx fun i p =>
+    parameterInfo p (if kernel then [("snapshot", toJson (f.needsSnapshot i))] else [])
+  Json.mkObj [("name", .str f.name), ("parameters", .arr parameters),
     ("results", toJson (f.results.map toString)), ("blocks", toJson f.blocks.size)]
 
 private def versions := [("generation", toJson ABI.generation), ("runtime", toJson ABI.runtime),
@@ -46,8 +48,8 @@ def inspectProgram (p : Program) (bindings : List String) (target : Option (Nat 
     | .size => "%size"
     | .fixed n => toString n
     | .argument i => p.entry.params[i]!.name
-  let mut fields := versions ++ [("entry", describe p.entry), ("system", .str config),
-    ("kernels", .arr (p.kernels.map describe)), ("functions", .arr (p.functions.map describe))]
+  let mut fields := versions ++ [("entry", describe false p.entry), ("system", .str config),
+    ("kernels", .arr (p.kernels.map (describe true))), ("functions", .arr (p.functions.map (describe false)))]
   let mut lines := #[s!"LLO {ABI.generation}  Runtime {ABI.runtime}  Image {ABI.image}  Trace {ABI.trace}",
     s!"entry {p.entry.name} system {config}"]
   for f in p.kernels do lines := lines.push s!"kernel {f.name} ({f.blocks.size} blocks)"

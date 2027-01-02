@@ -97,6 +97,21 @@ theorem stage_next {s : State} {v : View} {g : Group} {xs : Words} {op : ABI.Acc
       some ⟨g.values.zipWith (combine op ty) xs, g.pending + 1⟩ := by
   simp [State.stage, has, contributes, reduction]
 
+theorem retire_pending {s : State} {v : View} {g : Group}
+    (has : s.groups.lookup v = some g) (more : 1 < g.pending) :
+    ∃ next, s.retire v = .ok next ∧ next.mem = s.mem ∧
+      next.groups.lookup v = some {g with pending := g.pending - 1} := by
+  have ne : g.pending ≠ 1 := by omega
+  simp [State.retire, has, ne]
+  exact ⟨_, rfl, rfl, by simp⟩
+
+theorem retire_last {s : State} {v : View} {g : Group}
+    (has : s.groups.lookup v = some g) (last : g.pending = 1) :
+    ∃ next, s.retire v = .ok next ∧ next.mem = v.write s.mem g.values ∧
+      next.groups = s.groups.filter (·.1 != v) := by
+  simp [State.retire, has, last]
+  exact ⟨_, rfl, rfl, rfl⟩
+
 theorem zero_budget (f : Function) (args : Words) (views : Array View) (mem : Array Words)
     (caller : Call) : calculate f args views mem 0 caller = .error .limit := by
   simp [calculate]

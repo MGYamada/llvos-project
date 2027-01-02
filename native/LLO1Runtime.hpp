@@ -92,7 +92,14 @@ struct Parameter {
     std::vector<llvos_part> parts;
     std::shared_ptr<Storage> root;
     Slice *handle = nullptr;
-    Bytes assembled; // Also used for writeback to the caller's partition
+    struct Interval {
+        Word start, count;
+        int rank;
+        Byte *local; // Null on all other ranks
+    };
+    std::vector<Interval> intervals;
+    std::array<Byte, 32> digest{};
+    Bytes display; // Only on rank 0 for --dump-arrays
 };
 
 class Trace;
@@ -127,7 +134,8 @@ struct Runtime : World {
     void configure(const std::string &layout, const char *placement);
     void bind(const llvos_call &call);
     void addPart(const std::string &description);
-    bool importArrays();
+    bool importArrays(bool dump);
+    void transfer(Parameter &p, bool importing);
     void exportArrays();
     int execute(Entry entry);
     std::string message() const;
@@ -139,7 +147,21 @@ struct Runtime : World {
     Slice *view(std::shared_ptr<Storage> root, Word start, Word length);
     Slice *create(Word length, unsigned type, Word initial);
     void gather(Slice &slice, Bytes &out, bool fromMemory);
-    void commit(const Slice &slice, const Bytes &in);
+    static Word partition(Word length, Word count, Word index);
+
+    // The same cuts drive snapshot broadcasts and transfers to and from
+    // caller partitions. All coordinates are in elements, not bytes.
+    template<class F>
+    void partitions(Word total, Word start, Word length, F &&visit) const {
+        if (!length) return;
+        const Word q = total / processes, r = total % processes;
+        Word p = partition(total, processes, start);
+        for (Word pos = start; pos < start + length; ++p) {
+            const Word next = std::min(start + length, q*(p+1) + std::min(p+1, r));
+            visit(pos, next - pos, host(p));
+            pos = next;
+        }
+    }
 };
 
 std::string format(unsigned type, Word bits);

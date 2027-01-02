@@ -88,8 +88,9 @@ llvos --emit-object examples/llo1-step.llo 3 2 \
 ```
 
 The first command reports the entry, kernels, functions and four version
-numbers. Adding a size and a rank resolves the process count and entry
-symbol. Supply a new directory for `--jit-dump`. It contains the checked
+numbers. Each kernel parameter has a `snapshot` flag. A load in any
+block sets the flag, even if only some lanes execute the block. Adding
+a size and a rank resolves the process count and entry symbol. Supply a new directory for `--jit-dump`. It contains the checked
 logical module (`source.ll`), the lowered module (`rank.ll`) and its
 verified optimization with `opt` (`rank-O2.ll`). The installed
 `LLVOSPass.so` also provides `llvos-kernels` to optimize only marked
@@ -121,8 +122,12 @@ Each invocation prints `data=[4,3,2,1]`. A whole-array argument uses rank 0
 as the caller. For distributed buffers, pass the global length on every rank
 and zero or more local parts. Each part specifies its global starting index
 and its contiguous values. Their union must cover the entire array exactly
-once. An empty external array needs zero parts. Array elements use their
-declared width in memory and on the wire. Integer results print as unsigned
+once. An empty external array needs zero parts. The MPI runtime streams
+the caller's intervals in logical order using at most 64 KiB of transfer
+space per rank. It computes Trace digests during transfer. Only
+`--dump-arrays` allocates a complete display buffer on rank zero.
+Kernel snapshots are described below. Array elements use their declared
+width in memory and on the wire. Integer results print as unsigned
 bit patterns in decimal. Floating results print as `f0x` followed by 8 or
 16 hexadecimal digits, preserving NaN payloads and signed zero.
 
@@ -211,6 +216,13 @@ the lanes. This allows different numbers of loads on each rank. Snapshot
 memory scales with the length of the borrowed input slices. Aligned outputs
 use only local staging. Outputs with different partitions are redistributed
 before any of them can be published.
+
+For length `n` and process count `p`, each process owns `n / p` elements
+and the first `n % p` processes own one extra. The [Lean transfer
+model](../LLVOS/LLO1/Transfer.lean) proves that the generated read flags
+cover exactly the kernel loads and that each element of a valid slice
+has a unique source process. The model assumes an agreed placement.
+The MPI implementation uses contiguous broadcasts for these transfers.
 
 ## Distribution and replay
 

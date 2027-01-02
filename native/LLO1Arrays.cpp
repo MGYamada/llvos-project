@@ -2,6 +2,8 @@
 // element bytes are communicated. Host pointers always remain local.
 #include "LLO1Runtime.hpp"
 #include <lean/lean.h>
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/Support/SHA256.h>
 #include <charconv>
 #include <cstdio>
 #include <sstream>
@@ -103,7 +105,34 @@ void Runtime::addPart(const std::string &description) {
     it->parts.push_back({start, data.size()/w, data.data()});
 }
 
-bool Runtime::importArrays() {
+// Stream caller intervals in global order, also hashing every byte for
+// Trace replay. A part can cross multiple logical processes. No rank
+// needs a whole-array staging buffer to receive or return those parts.
+void Runtime::transfer(Parameter &p, bool importing) {
+    llvm::SHA256 sha;
+    std::array<Byte, 65536> block;
+    const auto w = width(p.type);
+    for (const auto &part : p.intervals) {
+        partitions(p.value, part.start, part.count, [&](Word pos, Word count, int owner) {
+            auto *local = rank == owner ? p.root->at(pos) : nullptr;
+            auto *caller = part.local ? part.local + (pos - part.start)*w : nullptr;
+            auto *src = importing ? caller : local;
+            auto *dst = importing ? local : caller;
+            for (size_t off = 0; off < count*w; off += block.size()) {
+                const auto n = std::min<size_t>(block.size(), count*w - off);
+                if (src) std::memcpy(block.data(), src + off, n);
+                broadcast(block.data(), n, importing ? part.rank : owner);
+                if (dst) std::memcpy(dst + off, block.data(), n);
+                if (trace) sha.update(llvm::ArrayRef<Byte>(block.data(), n));
+                if (!importing && !p.display.empty())
+                    std::memcpy(p.display.data() + pos*w + off, block.data(), n);
+            }
+        });
+    }
+    if (trace) p.digest = sha.final();
+}
+
+bool Runtime::importArrays(bool dump) {
     if (!prepare([&] {
         struct Memory { uintptr_t first, last; bool writable; };
         std::vector<Memory> regions;
@@ -122,7 +151,7 @@ bool Runtime::importArrays() {
                         throw std::runtime_error("mutable alias");
                 regions.push_back(m);
             }
-            p.assembled.resize(p.value*w);
+            if (dump && !rank && p.access == LLVOS_ACCESS_MUT) p.display.resize(p.value*w);
             p.handle = create(p.value, p.type, 0);
             p.root = p.handle->root;
         }
@@ -133,8 +162,7 @@ bool Runtime::importArrays() {
 
     for (auto &p : params) {
         if (p.access == LLVOS_ACCESS_SCALAR) continue;
-        struct Range { Word start, count, local; int rank; };
-        std::vector<Range> intervals;
+        auto &intervals = p.intervals;
         for (int root = 0; root < ranks; ++root) {
             Word n = p.parts.size();
             MPI_Bcast(&n, 1, MPI_UINT64_T, root, comm);
@@ -149,10 +177,11 @@ bool Runtime::importArrays() {
                     coords[1] = p.parts[i].count;
                 }
                 MPI_Bcast(coords, 2, MPI_UINT64_T, root, comm);
-                intervals.push_back({coords[0], coords[1], i, root});
+                auto *local = root == rank ? static_cast<Byte *>(p.parts[i].data) : nullptr;
+                intervals.push_back({coords[0], coords[1], root, local});
             }
         }
-        std::sort(intervals.begin(), intervals.end(), [](const Range &a, const Range &b) {
+        std::sort(intervals.begin(), intervals.end(), [](const auto &a, const auto &b) {
             return a.start < b.start;
         });
         Word end = 0;
@@ -167,13 +196,7 @@ bool Runtime::importArrays() {
             error = "external intervals do not cover the whole array";
             return false;
         }
-        const auto w = width(p.type);
-        for (auto &part : intervals) {
-            auto *dst = p.assembled.data() + part.start*w;
-            if (part.rank == rank) std::memcpy(dst, p.parts[part.local].data, part.count*w);
-            broadcast(dst, part.count*w, part.rank);
-        }
-        commit(*p.handle, p.assembled);
+        transfer(p, true);
     }
     return true;
 }
@@ -183,11 +206,7 @@ bool Runtime::importArrays() {
 void Runtime::exportArrays() {
     for (auto &p : params) {
         if (p.access != LLVOS_ACCESS_MUT) continue;
-        Slice full{p.root, 0, p.value, {}, 0};
-        gather(full, p.assembled, true);
-        const size_t w = width(p.type);
-        for (auto &part : p.parts)
-            std::memcpy(part.data, p.assembled.data()+part.start*w, part.count*w);
+        transfer(p, false);
     }
 }
 

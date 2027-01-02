@@ -33,7 +33,7 @@ Byte *Storage::at(Word index) {
     return c.bytes.data() + (index - c.start) * width(type);
 }
 
-static Word partition(Word length, Word count, Word index) {
+Word Runtime::partition(Word length, Word count, Word index) {
     const Word q = length / count, r = length % count, cut = (q + 1) * r;
     return index < cut ? index / (q + 1) : r + (index - cut) / q;
 }
@@ -77,17 +77,12 @@ Slice *Runtime::create(Word length, unsigned type, Word initial) {
 // partition owns each computation, even if the destination layout differs.
 void Runtime::gather(Slice &s, Bytes &out, bool fromMemory) {
     if (!s.length) return;
-    const Word total = s.root->length, q = total / processes, r = total % processes;
     const size_t w = out.size() / s.length;
-    Word p = partition(total, processes, s.start);
-    for (Word first = s.start; first < s.start + s.length; ++p) {
-        const Word end = std::min(s.start + s.length, q*(p+1) + std::min(p+1, r));
+    partitions(s.root->length, s.start, s.length, [&](Word first, Word count, int source) {
         auto *ptr = out.data() + (first - s.start)*w;
-        const size_t bytes = (end - first)*w;
-        if (fromMemory && host(p) == rank) std::memcpy(ptr, s.root->at(first), bytes);
-        broadcast(ptr, bytes, host(p));
-        first = end;
-    }
+        if (fromMemory && source == rank) std::memcpy(ptr, s.root->at(first), count*w);
+        broadcast(ptr, count*w, source);
+    });
 }
 
 // Local staging is packed in the root's ascending chunk order. A split
@@ -105,13 +100,6 @@ static Word localPieces(const Slice &s, F &&visit) {
         }
     }
     return local;
-}
-
-void Runtime::commit(const Slice &s, const Bytes &in) {
-    const auto w = width(s.root->type);
-    localPieces(s, [&](Byte *dst, Word lane, Word, Word count) {
-        std::memcpy(dst, in.data()+lane*w, count*w);
-    });
 }
 
 namespace {

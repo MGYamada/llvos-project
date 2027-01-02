@@ -146,17 +146,21 @@ def State.launch (s : State) (p : Program) (dst k : Nat) (args : Array Argument)
     next := next.stage view ty access (if error.isSome then #[] else xs)
   return {next with tickets := s.tickets.set! dst ⟨out.map Prod.fst, error⟩}
 
+/-- Retire one output occurrence. Multiple formals of the same launch can
+    contribute to a single slice. Its final occurrence publishes the group. -/
+def State.retire (s : State) (view : View) : Except String State := do
+  let some g := s.groups.lookup view | throw "missing staged output"
+  let others := s.groups.filter (·.1 != view)
+  if g.pending == 1 then
+    return {s with groups := others, mem := view.write s.mem g.values}
+  return {s with groups := (view, {g with pending := g.pending - 1}) :: others}
+
 def State.wait (s : State) (id : Nat) : Except String State := do
   let ticket := s.tickets[id]!
   if let some msg := ticket.error then throw msg
-  let mut groups := s.groups
-  let mut mem := s.mem
-  for view in ticket.targets do
-    let some g := groups.lookup view | throw "missing staged output"
-    groups := groups.filter (·.1 != view)
-    if g.pending == 1 then mem := view.write mem g.values
-    else groups := (view, {g with pending := g.pending - 1}) :: groups
-  return {s with groups, mem, tickets := s.tickets.set! id {}}
+  let mut next := s
+  for view in ticket.targets do next ← next.retire view
+  return {next with tickets := s.tickets.set! id {}}
 
 def State.step (s : State) (p : Program) (limit : Nat) (a : Action) : Except String State := do
   match a with

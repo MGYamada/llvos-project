@@ -7,10 +7,11 @@
 
 static const uint16_t input[] = {65535, 255, 32768};
 static const uint16_t output[] = {0, 256, 32769};
-static unsigned saw_input, saw_output;
+static unsigned saw_input, saw_output, full_blocks;
 
 int MPI_Bcast(void *buffer, int count, MPI_Datatype type, int root, MPI_Comm comm) {
     int rc = PMPI_Bcast(buffer, count, type, root, comm);
+    if (rc == MPI_SUCCESS && type == MPI_BYTE && count == 65536) ++full_blocks;
     if (rc == MPI_SUCCESS && type == MPI_BYTE && count == 6) {
         if (!memcmp(buffer, input, 6)) ++saw_input;
         if (!memcmp(buffer, output, 6)) ++saw_output;
@@ -48,6 +49,25 @@ int main(int argc, char **argv) {
              memcmp(bytes+1, rank ? input : output, 6) == 0;
     if (!ok) fprintf(stderr, "rank %d: expected 6-byte transfers, saw %u inputs and %u outputs, %s\n",
                      rank, saw_input, saw_output, msg);
+    /* Reverse caller order and place each final element beyond the first
+     * transfer block. The two parts must be written back in caller order. */
+    const size_t length = rank ? 32769 : 32770;
+    const size_t start = rank ? 0 : 32769;
+    uint16_t *large = malloc((length + 2) * sizeof *large);
+    if (!large) MPI_Abort(MPI_COMM_WORLD, 1);
+    large[0] = 17;
+    large[length+1] = 23;
+    for (size_t i = 0; i < length; ++i) large[i+1] = (uint16_t)(i + start);
+    part = (llvos_part){start, length, large+1};
+    a.length = 65539;
+    a.part_count = 1;
+    rc = llvos_run_image(MPI_COMM_WORLD, &call, msg, sizeof msg);
+    int streamed = !rc && full_blocks >= 4 && large[0] == 17 && large[length+1] == 23;
+    for (size_t i = 0; i < length; ++i) streamed &= large[i+1] == (uint16_t)(i + start + 1);
+    if (!streamed)
+        fprintf(stderr, "rank %d: large interval writeback failed (%u blocks), %s\n", rank, full_blocks, msg);
+    ok &= streamed;
+    free(large);
     free(image);
     MPI_Finalize();
     return ok ? 0 : 1;
