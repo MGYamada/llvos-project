@@ -77,6 +77,13 @@ set(native_libs ${llvm_libraries} ${MPI_C_LIBRARIES})
 separate_arguments(mpi_link_flags UNIX_COMMAND "${MPI_C_LINK_FLAGS}")
 set(flags "${LEAN_PREFIX}/bin/leanc" "$<TARGET_FILE:llo1_cpu>"
   ${lean_archives} "-linitialize_minimal" ${native_libs} ${mpi_link_flags})
+if(APPLE AND LLVOS_STATIC_LLVM)
+  # Static LLVM brings in the host SDK's zlib and libxml2 stubs. Use the
+  # linker paired with that SDK to read its TAPI format. Math functions
+  # are provided by libSystem inside leanc's separate sysroot.
+  list(APPEND flags "--ld-path=${CMAKE_LINKER}")
+  list(REMOVE_ITEM flags "-lm")
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   # Use one glibc for the startup objects and the MPI dependencies. ORC's
   # ELF registration also needs the GCC unwinder for whole .eh_frame sections.
