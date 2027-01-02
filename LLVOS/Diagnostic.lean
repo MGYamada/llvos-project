@@ -10,11 +10,11 @@ namespace LLVOS
     of the English text and of Lean's constructor spelling. -/
 inductive DiagnosticCode where
   | syntaxError | invalidIdentifier | invalidNumber | duplicateName | unknownWorker
-  | unknownInstruction | malformedInstruction | invalidArgument | invalidTarget
+  | unknownInstruction | malformedInstruction | invalidArgument
   | invalidReference | consumedName | unknownTicket | alreadyWaited
-  | typeMismatch | targetMismatch | windowRight | windowMode | invalidRange
-  | loanConflict | uncommittedEpoch | resourceState
-  | unjoinedOperation | unclosedWindow | unreleasedAllocation
+  | typeMismatch | invalidRange
+  | loanConflict | resourceState
+  | unjoinedOperation | unreleasedAllocation
   | inputError | usageError
   deriving Repr
 
@@ -27,21 +27,15 @@ def DiagnosticCode.key : DiagnosticCode → String
   | .unknownInstruction => "unknown-instruction"
   | .malformedInstruction => "malformed-instruction"
   | .invalidArgument => "invalid-argument"
-  | .invalidTarget => "invalid-target"
   | .invalidReference => "invalid-reference"
   | .consumedName => "consumed-name"
   | .unknownTicket => "unknown-ticket"
   | .alreadyWaited => "already-waited"
   | .typeMismatch => "type-mismatch"
-  | .targetMismatch => "target-mismatch"
-  | .windowRight => "window-right"
-  | .windowMode => "window-mode"
   | .invalidRange => "invalid-range"
   | .loanConflict => "loan-conflict"
-  | .uncommittedEpoch => "uncommitted-epoch"
   | .resourceState => "resource-state"
   | .unjoinedOperation => "unjoined-operation"
-  | .unclosedWindow => "unclosed-window"
   | .unreleasedAllocation => "unreleased-allocation"
   | .inputError => "input-error"
   | .usageError => "usage-error"
@@ -51,13 +45,12 @@ structure Diagnostic where
   reason : String
   names : List String := []
   suggestion : Option String := none
-  first : Option String := none
   line : Option Nat := none
   deriving Repr
 
 def diagnostic (code : DiagnosticCode) (reason : String) (names : List String := [])
-    (suggestion first : Option String := none) : Diagnostic :=
-  { code, reason, names := names.filter (·.startsWith "%"), suggestion, first }
+    (suggestion : Option String := none) : Diagnostic :=
+  { code, reason, names := names.filter (·.startsWith "%"), suggestion }
 
 /-- Keep the full plain message available to JSON clients. A suggestion can
     explain a repair even when there is no single statement to insert. -/
@@ -78,18 +71,6 @@ instance : ToJson Diagnostic where
   toJson d := Json.mkObj <|
     [("code", toJson d.code.key), ("line", toJson d.line), ("names", toJson d.names),
      ("message", toJson d.message)] ++
-    d.suggestion.toList.map (fun s => ("suggestion", toJson s)) ++
-    d.first.toList.map (fun s => ("first", toJson s))
-
-/-- Only shutdown can report more than one problem. Plain output keeps
-    reporting the first one. -/
-structure Diagnostics where
-  primary : Diagnostic
-  others : List Diagnostic := []
-  deriving Repr
-
-def Diagnostic.single (d : Diagnostic) : Diagnostics := { primary := d }
-
-instance : ToString Diagnostics := ⟨fun ds => toString ds.primary⟩
+    d.suggestion.toList.map (fun s => ("suggestion", toJson s))
 
 end LLVOS

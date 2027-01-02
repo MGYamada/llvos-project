@@ -1,5 +1,8 @@
 # LLVM input and runtime control
 
+> Historical design and [source snapshot](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096).
+> For the current compiler, see [LLO 1 on LLVM and MPI](llo1-llvm.md).
+
 LLVOS uses the same input rules for `.ll` and `.llo`. The choice of entry
 point determines how a module runs.
 
@@ -38,14 +41,14 @@ llvos "$work/example.llo" -o "$work/example"
 "$work/example"
 ```
 
-The [reader](../LLVOS/Reader.lean) sends the original bytes to `llvm-as`,
+The [reader](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Reader.lean) sends the original bytes to `llvm-as`,
 including metadata, attributes, target information, comments and line
 endings. Quoted names, strings, comments and ordinary functions called
 `@boot` or `@identity` have their LLVM meaning. For ordinary textual input
 `--emit-llvm` returns the verified original bytes. Its numeric arguments
 are part of the common CLI. Every valid textual module for the pinned
 LLVM reader is in scope. A discrepancy is a compatibility bug.
-[The differential tests](../tests/llvm_input.py) exercise a finite corpus.
+[The differential tests](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/llvm_input.py) exercise a finite corpus.
 For ordinary bitcode the native build uses `llvm-dis` to recover the IR
 and verifies it with the same assembler before reporting success or
 emitting IR. Linking performs that verification during object generation.
@@ -60,7 +63,7 @@ reference execution and trace replay require an LLO entry.
 
 ## LLVM workers
 
-[llvm-worker.llo](../examples/llvm-worker.llo) contains an ordinary
+[llvm-worker.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/llvm-worker.llo) contains an ordinary
 triangular-number function with a `switch` and a loop, a host `@main`,
 and an LLO entry. Try the same function on both paths.
 
@@ -81,9 +84,9 @@ for the individual PIDs and `launch` for a bulk write. The five values
 are 0, 1, 3, 6 and 10. The window sum is 20.
 
 Keep `system` and `protocol` declarations and the `define llo @boot`
-header on their own lines. The [mixed reader](../LLVOS/Mixed.lean)
+header on their own lines. The [mixed reader](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Mixed.lean)
 replaces extension lines with blank lines and verifies the remaining
-LLVM module. The [importer](../LLVOS/SSA/Inline.lean) reads canonical
+LLVM module. The [importer](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/SSA/Inline.lean) reads canonical
 `llvm-dis` output for the functions called by `spawn` or `launch`.
 Unrelated functions remain subject to the ordinary LLVM verifier.
 
@@ -108,7 +111,7 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
   for branches and `select`. A floating `phi`, selection or direct
   argument copy preserves the chosen bits. At a worker return, only
   a NaN produced by arithmetic or conversion is canonicalized. The
-  [sixteenth-root example](../examples/sqrt-loop.llo) calls a helper on
+  [sixteenth-root example](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/sqrt-loop.llo) calls a helper on
   each of four loop iterations, in both a spawn and a bulk launch.
   Fast-math flags, bit reinterpretation and external math calls are
   rejected. Loop termination remains the programmer's responsibility.
@@ -129,9 +132,9 @@ Unrelated functions remain subject to the ordinary LLVM verifier.
 
 ### Clang-generated integer workers
 
-The [twice function](../tests/fixtures/clang/twice.c) returns `x + x` as an
+The [twice function](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/clang/twice.c) returns `x + x` as an
 unsigned long on ARM64. Use Clang 23.1.7 to generate the LLVM part, then
-append the [distributed entry](../tests/fixtures/clang/boot.llo). These
+append the [distributed entry](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/clang/boot.llo). These
 commands start at the repository root after the native build.
 
 ```sh
@@ -147,7 +150,7 @@ mpiexec -n 3 build/native/bin/llvos-lli --llvos-broadcast "$work/fast.bc"
 ```
 
 You can also pass `-O0` to Clang. Without Clang, use one of the
-[ARM64 fixtures](../tests/fixtures/clang/) for macOS or Linux in place
+[ARM64 fixtures](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/clang) for macOS or Linux in place
 of `"$work/twice.ll"` in the `cat` command. The five PIDs at site 0
 return 0, 2, 4, 6 and 8.
 PID 0 prints the Window sum 20 at site 4, followed by 0 and
@@ -155,7 +158,7 @@ PID 0 prints the Window sum 20 at site 4, followed by 0 and
 optimizes the input IR and `llvos-opt -O2` selects the distributed JIT policy.
 
 At `-O0`, Clang spills its argument to a local variable. The
-[importer](../LLVOS/SSA/Inline.lean) recognizes one `alloca i64` in a
+[importer](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/SSA/Inline.lean) recognizes one `alloca i64` in a
 single-block `i64 (i64)` function. The address must be used only for
 one plain store of the argument followed by one or more plain `i64`
 loads. Each access must respect the allocation's alignment. The importer
@@ -165,7 +168,7 @@ accesses are rejected. This also applies to reachable helpers.
 
 At `-O2`, Clang emits `shl i64 %0, 1` with the [return attribute](https://llvm.org/docs/LangRef.html#parameter-attributes)
 `range(i64 0, -1)`. The upper endpoint is exclusive. Doubling clears the
-low bit, so the all-ones value is impossible. The [importer](../LLVOS/SSA/Attributes.lean)
+low bit, so the all-ones value is impossible. The [importer](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/SSA/Attributes.lean)
 checks each return, including those of inlined helpers, against the
 validated numeric graph. It accepts a nonempty `range(i64 0, U)` when
 each returned literal or upper bound for a direct, unflagged constant
@@ -184,7 +187,7 @@ are not copied into the image.
 Declare read-only integer inputs of width 1 through 64 or floating
 inputs of type `f32` or `f64`. For example,
 `define llo @boot(i64 %N, i64 %M, i32 %seed, i1 %enabled) {` declares
-the four inputs of [parameters.llo](../examples/parameters.llo). The
+the four inputs of [parameters.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/parameters.llo). The
 single-size form is `define llo @boot(i64 %N) {`.
 The name can be any fresh identifier except `%rank`, `%size`, `%nodes`,
 `%pid` or `%index`. `%N` is uniform across ranks. It is independent of
@@ -218,7 +221,7 @@ bit pattern.
   Other signatures can use a matching input directly at a scalar use. Widen
   narrower integers explicitly, for example `%wide = zext i32 %seed to i64`.
 * `llvos --check FILE` without a binding checks structure and reports
-  the [unbound parameters](diagnostics.md#version-1). The checker tracks
+  the [unbound parameters](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/diagnostics.md#version-1). The checker tracks
   fixed prefixes and suffixes ending at `N`. It checks the graph at the
   largest legal extent without allocating the region and records a lower
   bound for nonempty splits and explicit subranges. A program requiring
@@ -229,16 +232,16 @@ bit pattern.
   to compare the unbound shape with a concrete rank projection.
 * `llvos --check FILE --llvos-arg=N=512` checks the resulting concrete
   graph and protocol. This does not execute any loops or predict transport
-  availability. For [profile.llo](../examples/profile.llo), `N=255` fails
+  availability. For [profile.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/profile.llo), `N=255` fails
   the minimum size check. `N=257` passes that check, then fails on the
   second 256-element read before it transfers any data. Earlier output
   may already be visible.
 
-The [template implementation](../LLVOS/Control/Template.lean) rechecks
+The [template implementation](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Template.lean) rechecks
 the concrete program for every binding. Lean proves the arity, each
 scalar's range, the extent limits for signed byte displacement, and
 valid slice lengths. It relates a successful binding to the exact graph
-and protocol that passed checking. The [integration test](../tests/boot_args.py)
+and protocol that passed checking. The [integration test](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/boot_args.py)
 separately checks the native MPI agreement, memory limits, output bits
 and replay. Reference execution computes the logical result using local
 memory. Only native launch checks the actual [memory budgets](#memory-budgets)
@@ -248,7 +251,7 @@ and available transports.
 
 A label occupies its own line, such as `entry:`. The implicit first
 block of `@boot` is `%0`. The entry has no predecessor. Both forms use
-the [same graph verifier](../LLVOS/Control/Verify.lean), even for a single
+the [same graph verifier](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Verify.lean), even for a single
 block. For example, `%job = launch @fill(i64 %size) write %buf` works
 with either spelling. A `launch` using `%rank` is rejected in both cases.
 Each block starts with its `phi` instructions and ends with exactly one of the
@@ -288,7 +291,7 @@ PID where the operation accepts fields.
   with `%x = extract TYPE %s on 0` on the owning rank. In general
   `extract` requires a field covering that PID and a path confined to
   its owner under the actual placement.
-* [feedback.llo](../examples/feedback.llo) uses a running sum, a
+* [feedback.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/feedback.llo) uses a running sum, a
   `switch` for an early exit and a loop-carried integer. The final
   result controls a bulk write. On 1, 2 or 3 ranks the output is 212.
   On 4 or 5 ranks it is 20.
@@ -298,7 +301,7 @@ PID where the operation accepts fields.
 Use `fadd`, `fsub`, `fmul`, `fdiv`, `sqrt`, `fcmp`, `select` and `phi`
 on `f32` or `f64` in boot blocks. Convert with `uitofp i64`, `fpext`
 and `fptrunc`. A boot `fcmp` returns `i1`, suitable for `br`. The
-[gradient example](../examples/gradient-descent.llo) updates a coefficient
+[gradient example](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/gradient-descent.llo) updates a coefficient
 on the back edge, using a residual computed by the distributed program.
 
 ```llvm
@@ -320,7 +323,7 @@ wait for its result. Plain `print` reads a live field and leaves it available.
 
 ## Linear joins and loops
 
-[control.llo](../examples/control.llo) branches on a replicated sum.
+[control.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/control.llo) branches on a replicated sum.
 Both arms lend the same eight words for writing. Exactly one task is
 issued. The join moves its ticket and the following wait returns the loan.
 
@@ -358,11 +361,11 @@ inputs, a changed slice, a missing return and an extra live allocation
 at a loop header. Unborrowed fields can expire at scope exit. Each
 other outstanding obligation must be settled on every return path.
 
-[control-loop.llo](../examples/control-loop.llo) carries one outstanding
+[control-loop.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/control-loop.llo) carries one outstanding
 write from the first entry and every back edge. With `N` additional
 iterations it issues and waits for `N + 1` tasks. The static loan
-environment is compared at each inbound edge. The [native runtime](../native/Control.cpp)
-issues fresh dynamic identifiers on every visit. [field-loop.llo](../examples/field-loop.llo)
+environment is compared at each inbound edge. The [native runtime](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Control.cpp)
+issues fresh dynamic identifiers on every visit. [field-loop.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/field-loop.llo)
 uses a field `phi` for four grid updates. The final sums are 96 on the
 open grid and 256 after changing the declaration to `grid 3 3 periodic both`.
 See [ownership](ownership.md#control-flow-and-transfers) for the proof boundaries.
@@ -378,7 +381,7 @@ duplicate-free and exclude the deciding rank.
 protocol %choice = choice i1 from 3 to all
 ```
 
-In [decision.llo](../examples/decision.llo), the `%rank` comparison selects
+In [decision.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/decision.llo), the `%rank` comparison selects
 the owner and receiver paths. The owner reads PID 0 and calls
 `%sent = decide i1 %below, %choice`. Each other rank executes
 `%got = receive i1 %choice`. The merge
@@ -393,8 +396,8 @@ decision into the branch that controls the next reduction.
    A participant resumes with the agreed bit. The generation advances for
    the next visit. The handshake uses World tags 5, 6 and 7, no extra
    output and no implicit World barrier.
-3. [subgroup.llo](../examples/subgroup.llo) uses `from 3 to [0]`.
-   Ranks 1 and 2 continue independently. [choices.llo](../examples/choices.llo)
+3. [subgroup.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/subgroup.llo) uses `from 3 to [0]`.
+   Ranks 1 and 2 continue independently. [choices.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/choices.llo)
    uses two partially overlapping groups. Rank 0 receives the first bit
    and decides the second. A rank participates in its projected subsequence
    in declaration order. Synchronization never discharges a task ticket.
@@ -408,12 +411,12 @@ cycles, mismatched procedures and divergent collective order are rejected.
 This is a conservative protocol check. It cannot prove termination of
 arbitrary computations or guarantee MPI progress.
 
-[Projection](../LLVOS/Control/Protocol.lean) evaluates rank and launch
+[Projection](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Protocol.lean) evaluates rank and launch
 constants and explores both outcomes of unknown conditions. A rank's
 remaining procedure must agree at every join. `Route.account` proves
 that each finite path consumes a prefix of the projected rights.
 `Bound.conforms` covers every complete admitted local route.
-[`Rights.resume_iff`](../LLVOS/Control/Rights.lean) requires all matching
+[`Rights.resume_iff`](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Rights.lean) requires all matching
 receipts. Equal bits on successive visits still have different generations.
 The order of actual deliveries does not affect the result.
 
@@ -431,12 +434,12 @@ local.store i64 %rank to %mem, 7
 release %mem
 ```
 
-The [storage check](../LLVOS/Control/Budget.lean) includes carried
+The [storage check](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Budget.lean) includes carried
 allocations and the peak during each loop body. It separates mutually
 exclusive uniform paths and sums per-rank peaks within a shared-memory
 domain. Under a host limit, a distributed arena release synchronizes the
 domain. A private release allows another rank to remain active on an
-earlier local operation. [private.llo](../examples/private.llo) therefore
+earlier local operation. [private.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/private.llo) therefore
 requires 128 host bytes for ranks 0 and 1 together, 64 per active rank.
 For more than 64 incomparable histories at one point the checker uses a
 conservative componentwise upper bound. A budget that cannot be established
@@ -445,7 +448,7 @@ results independently of host transport and byte limits.
 
 ## Inspection and replay
 
-Build and link with the [native instructions](../README.md#build-the-native-compiler-and-runtime).
+Build and link with the [native instructions](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md#build-the-native-compiler-and-runtime).
 Keep the placement, host limit and transport policy consistent across
 launch, inspection and replay. The following example assigns five logical
 PIDs to four ranks. PID 0 belongs to rank 3. Rank 1 receives each decision
@@ -483,11 +486,11 @@ at the appropriate ranks. The record includes its generation. Replay
 checks per-rank ordering and cross-rank dependencies without requiring
 a common clock. Private operations also appear in the lifetime stream.
 
-The [reference scheduler](../LLVOS/Control/Reference.lean) derives the
+The [reference scheduler](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Reference.lean) derives the
 path independently from the program and placement. Reference execution
 defaults to 1,000,000 steps per imported worker invocation and 10,000,000
 boot steps across ranks. Exhaustion is an error. Native execution has
-no interpreter fuel limit. [Combined replay](../LLVOS/Control/Replay.lean)
+no interpreter fuel limit. [Combined replay](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Replay.lean)
 checks the observed route, data protocol, windows and lifetimes against
 that path. Use `--check-lifetime-trace FILE SIZE DIRECTORY --rejected`
 for a failed preparation vote.
@@ -499,20 +502,20 @@ mapping. Replay requires the same names and values even for a parameter
 that never affects a result.
 Fixed programs still use ABI 9. After checking a fixed graph and its rank
 protocol, the compiler
-[lowers a single return block](../LLVOS/Control/Lower.lean) to the
+[lowers a single return block](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Lower.lean) to the
 straight-line image when all actions have a direct representation.
 It restores `print` at its original position and can pass a replicated
 scalar to `spawn` through its live field. A use of that scalar after
 `release`, a dynamic `launch`, or a rank-local read keeps the graph.
 The resulting straight-line image must pass `Program.check`.
 
-Replay also accepts [older ABI 8 traces](../tests/fixtures/abi8-control/)
+Replay also accepts [older ABI 8 traces](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/abi8-control)
 that recorded a now-lowerable block as a graph. The first stream identifies
 the image format. Every rank and stream must still match the complete
 image rebuilt from source with the same launch policy, including all
 expected control events for graph captures.
 
-A [dynamic read](../examples/window-blocks.llo) keeps the graph. At each
+A [dynamic read](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/window-blocks.llo) keeps the graph. At each
 visit, `flow-window` records the site, visit number, relative offset,
 absolute first element and count. Replay computes these from the scalar
 path and checks transfers against the concrete fragments. A bounds failure
@@ -520,7 +523,7 @@ happens after admission and cannot be replayed as a rejected launch.
 
 Relink distributed programs for this ABI. The reader rechecks ABI 8
 bitcode before execution. Versions before 8 are accepted only for offline
-replay of the instructions they could encode. The [ABI 7 capture](../tests/fixtures/abi7/),
-[v0.1.1 floating example](../tests/fixtures/v0.1.1/) and
-[v0.1.0 integer example](../tests/fixtures/v0.1.0/) exercise that boundary.
-See [diagnostics](diagnostics.md#llvm-and-control-flow) for failure stages.
+replay of the instructions they could encode. The [ABI 7 capture](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/abi7),
+[v0.1.1 floating example](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/v0.1.1) and
+[v0.1.0 integer example](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/v0.1.0) exercise that boundary.
+See [diagnostics](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/diagnostics.md#llvm-and-control-flow) for failure stages.

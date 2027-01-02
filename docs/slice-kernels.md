@@ -1,5 +1,8 @@
 # Slice kernels
 
+> Historical design and [source snapshot](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096).
+> For the current compiler, see [LLO 1 on LLVM and MPI](llo1-llvm.md).
+
 A slice kernel computes one result per output index. It can read any
 element of each declared input slice. This supports dot products,
 gathers and strided contractions without expressing individual loads as
@@ -7,7 +10,7 @@ Windows in `@boot`. Each argument declares its own borrow mode.
 
 ## Try the examples
 
-Use a [native build](../README.md) on a CPU. The same source works in
+Use a [native build](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md) on a CPU. The same source works in
 the sequential interpreter, the MPI/ORC driver and a linked executable.
 
 ```sh
@@ -23,8 +26,8 @@ mpiexec -n 3 llvos-lli examples/tensor-contract.llo
 
 | Example | Output elements | Printed sums |
 | --- | --- | --- |
-| [Matrix product](../examples/matmul.llo) | `[22, 28, 49, 64]` | `f0x4064600000000000` (163) |
-| [Tensor contraction](../examples/tensor-contract.llo) | `[22, 28, 58, 64]` and the updated gradient `[27, 34, 65, 72]` | `f0x4065800000000000` (172), `f0x4068c00000000000` (198) |
+| [Matrix product](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/matmul.llo) | `[22, 28, 49, 64]` | `f0x4064600000000000` (163) |
+| [Tensor contraction](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/tensor-contract.llo) | `[22, 28, 58, 64]` and the updated gradient `[27, 34, 65, 72]` | `f0x4065800000000000` (172), `f0x4068c00000000000` (198) |
 
 In the matrix example, the dot product uses the row and column computed
 from the output index. Its reduction is the explicit loop in the kernel.
@@ -33,7 +36,7 @@ occupy disjoint parts of one allocation, with different physical owners.
 
 ### Solve a linear system
 
-[Richardson iteration](../examples/richardson.llo) solves `4x + y = 6`
+[Richardson iteration](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/richardson.llo) solves `4x + y = 6`
 and `x + 3y = 7`. Two floating windows add the diagonal corrections to
 an all-ones matrix. A slice kernel reads each row and computes the next
 iterate and squared residuals. The boot loop exchanges the input and
@@ -121,7 +124,7 @@ using the other over an overlapping range.
 
 ## Execution and failure
 
-The [CPU adapter](../native/Slice.cpp) assigns each lane to the owner of
+The [CPU adapter](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Slice.cpp) assigns each lane to the owner of
 the first mutable argument. It broadcasts read fragments in logical
 order, in chunks of at most 65,536 words. A rank with work holds one
 dense copy of each input during computation. Idle ranks still participate
@@ -130,13 +133,13 @@ For very large inputs this replication can dominate memory. Use the
 existing element and neighbor forms for operations that need only local
 words and halos.
 
-The generated [LLVM function](../LLVOS/Kernel/Emit.lean) checks every load
+The generated [LLVM function](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Kernel/Emit.lean) checks every load
 and divisor before performing the operation. Each lane has a limit of
 1,000,000 basic-block visits. All ranks agree on the lowest failing lane
 before publishing any result from the launch. On a failure the driver
 reports the lane and cause, discards pending results and exits with
 status 2. Output from earlier completed operations can already be visible.
-The [reference evaluator](../LLVOS/Kernel/Reference.lean) checks the same
+The [reference evaluator](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Kernel/Reference.lean) checks the same
 conditions independently.
 
 Results stay packed on their owning ranks until `wait`. Only a secondary
@@ -156,7 +159,7 @@ include the pass activity on the generated function.
 
 [Combined replay](window-traces.md) compares the individual read payloads,
 per-lane outputs, published owner words and loan lifetimes, including on
-ranks with no logical PIDs. [The native tests](../tests/slices.py) check
+ranks with no logical PIDs. [The native tests](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/slices.py) check
 every matrix and tensor element, exercise both return paths of a mixed-type
 kernel with a signaling NaN and negative zero, mutate captured payloads
 and verify coordinated rejection.

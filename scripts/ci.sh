@@ -17,13 +17,12 @@ check_source() {
 check_source
 [[ "${GITHUB_SHA:-$revision}" == "$revision" ]] || fail "Checked out a different revision"
 [[ -z "$(git ls-files -ci --exclude-from=.gitignore)" ]] || fail "Generated files are tracked"
-for dir in .lake/build .lake/concept proofs/.lake/build build/native build/ci; do
+for dir in .lake/build proofs/.lake/build build/native build/ci; do
     [[ ! -e "$dir" ]] || fail "Use a fresh checkout. Found $dir"
 done
 mkdir -p build/ci
 printf '%s %s\n' "$job" "$revision" | tee build/ci/revision.txt
 cmp lean-toolchain proofs/lean-toolchain
-cmp lean-toolchain concept/lean-toolchain
 version=$(lean --version)
 pin=$(<lean-toolchain)
 [[ "$version" == "Lean (version ${pin##*:v},"* ]] || fail "Expected $pin, found $version"
@@ -51,16 +50,13 @@ native() {
     local mpi="${MPI_ROOT:-$PWD/build/deps/mpi}"
     local linking=shared
     lake build
-    lake test
-    python3 -B tests/diagnostics.py
-    python3 -B tests/scaling.py
     reject_incompatible_mpi
     export PATH="$mpi/bin:$PATH"
     LLVM_CONFIG="${LLVM_CONFIG:-$(command -v llvm-config || command -v llvm-config-23)}"
     export LLVM_CONFIG
     echo "LLVM configuration $LLVM_CONFIG"
     "$LLVM_CONFIG" --version --bindir
-    for tool in mpiexec mpicc mpicxx; do
+    for tool in mpiexec mpicc; do
         [[ -x "$mpi/bin/$tool" ]] || fail "Missing $mpi/bin/$tool"
     done
     "$mpi/bin/mpiexec" --version
@@ -71,7 +67,6 @@ native() {
     ctest --test-dir build/native -V --no-tests=error --output-junit "$PWD/build/ci/ctest.xml"
     python3 -B scripts/check_ctest.py build/ci/ctest.xml
     python3 -B scripts/test_qualification.py
-    bash concept/test.sh
     if [[ "${LLVOS_STATIC_LLVM:-OFF}" == ON ]]; then linking=static; fi
     python3 -B scripts/benchmark_toolchain.py --llvm "$("$LLVM_CONFIG" --bindir)" \
         --mpiexec "$mpi/bin/mpiexec" --revision "$revision" --linking "$linking" \
@@ -81,7 +76,7 @@ native() {
 
 proofs() {
     python3 -B proofs/test_check_axioms.py
-    lake build LLVOS
+    lake build LLVOS FinSystem CoTangent
     cd proofs
     export MATHLIB_NO_CACHE_ON_UPDATE=1
     # Fetch only the closure of the Mathlib imports in this project.

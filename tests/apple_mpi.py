@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-from native import check, run
+from support import check, run
 
 
 MPI = Path("/opt/llvos/build/deps/mpi")

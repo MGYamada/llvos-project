@@ -1,6 +1,9 @@
-# Using LLVOS commands with LLVM
+# v0.1.4 toolchain archive
 
-After the [native build](../README.md#build-the-native-compiler-and-runtime),
+> Historical design and [source snapshot](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096).
+> For the current compiler, see [LLO 1 on LLVM and MPI](llo1-llvm.md).
+
+After the [native build](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md#build-the-native-compiler-and-runtime),
 prepend `$PWD/build/native/bin` to `PATH`. This adds `llvos`, `llvos-as`,
 `llvos-dis`, `llvos-link`, `llvos-opt`, `llvos-lli` and `llvos-lsp` without changing which LLVM
 commands your shell finds. CMake records the LLVM 23.1.7 tool directory
@@ -26,7 +29,7 @@ directory when invoking LLVM, even with compatibility aliases enabled.
 )
 ```
 
-The [example](../examples/llvm-worker.llo) includes an ordinary LLVM
+The [example](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/llvm-worker.llo) includes an ordinary LLVM
 `@main` that would exit with 10. The distributed entry calls the same
 triangular-number worker on each PID and across a five-element region.
 The sum is 20 for any of the tested world sizes. Use `llvos --run-ref`
@@ -35,7 +38,7 @@ across ranks is unconstrained.
 
 ## Installing and checking dependencies
 
-The [native build](../README.md#build-the-native-compiler-and-runtime)
+The [native build](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md#build-the-native-compiler-and-runtime)
 supports a full installation or a runtime-only prefix. Run the following
 from the checkout after building. Both installations can be moved.
 
@@ -58,7 +61,7 @@ from the checkout after building. Both installations can be moved.
 Use the full installation on the development host. The `Runtime` component
 includes `llvos`, `llvos-lli` and the private commands they need.
 `SDK` adds the assembler, disassembler, optimizer, linker, link configuration,
-archives, examples and [C/C++ API, editor server and pass plugin](sdk.md).
+archives, examples and [C/C++ API, editor server and pass plugin](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/sdk.md).
 `Compatibility` adds the optional LLVM command
 names under `compat/bin`. The last two components extend `Runtime`.
 `Runtime` installs the project [license](../LICENSE) and
@@ -92,7 +95,7 @@ and 1 on error. Use `llvos doctor --help` to list the profiles.
 
 The checks report local dependencies. To verify a particular executable,
 MPI transport or the thread support of a cluster, launch a job there.
-Use the [deployment test](../tests/installation.py) for the relocation,
+Use the [deployment test](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/installation.py) for the relocation,
 missing-file and independent-executable cases.
 
 ## LLVM compatibility aliases
@@ -186,14 +189,14 @@ reachable workers. It repeats admission on the combined program. The
 distributed result is one unbound image. Supply the **source** for its
 entry. Two entries, multiple distributed images, conflicting definitions,
 undefined workers, cross-module calls to private functions, aliases and
-indirect functions are rejected. The [tests](../tests/link_workers.py)
+indirect functions are rejected. The [tests](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/link_workers.py)
 exercise Clang fixtures, transitive helpers, stdin, ORC, linking and replay.
 
 Keep the linked bitcode with any traces. For example, after recording
 the three trace families on three ranks, run
 `llvos --check-traces job.bc 3 "$capture" --lifetime` with the original
 `--llvos-arg` values. Replay compares the entire checked image.
-Splitting the [profile example](../examples/profile.llo) at `define llo`
+Splitting the [profile example](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/profile.llo) at `define llo`
 moves its dynamic Window from line 19 to line 9 in the new entry.
 The graph stores that location for bounds diagnostics. A replay against
 the old single-file source therefore reports `different program image`
@@ -202,8 +205,8 @@ even when all the numerical results agree.
 ### Starting with a C worker
 
 With Clang 23.1.7 on `PATH`, compile the
-[unsigned doubling function](../tests/fixtures/clang/twice.c) separately.
-The [entry](../tests/fixtures/clang/boot.llo) calls it from both `spawn`
+[unsigned doubling function](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/clang/twice.c) separately.
+The [entry](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/fixtures/clang/boot.llo) calls it from both `spawn`
 and `launch`. Run the following from the checkout.
 
 ```sh
@@ -237,7 +240,7 @@ discovering shared memory or allocating user storage. Missing, unknown,
 duplicate, invalid or inconsistent bindings cause a coordinated refusal.
 Decimal spellings such as `00512` and `512` denote the same value.
 
-For [multiple inputs](../examples/parameters.llo), repeat the flag in
+For [multiple inputs](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/parameters.llo), repeat the flag in
 any order. Names are case sensitive. Every declared input must be bound
 exactly once. Omitting all flags during checking reports the unbound
 signature. One `i64` retains its positive size range. With other
@@ -272,7 +275,7 @@ order, including unused scalars. Replay checks the entire vector.
 )
 ```
 
-Bind a [linked executable](../README.md#run-one-program-at-several-sizes)
+Bind a [linked executable](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md#run-one-program-at-several-sizes)
 when launching it. Assembly, optimization and linking keep the parameter
 unbound. `llvos-lli` also accepts a binding after a distributed input.
 For ordinary LLVM, all arguments following the input go to the program,
@@ -311,7 +314,7 @@ of their own. Use stock `opt` for pipelines that require plugins.
 The selected pipeline is applied to generated kernels after specialization.
 The MPI callback sequence stays under LLVOS control. Size policies are
 defined here even when the configured stock command treats a flag differently.
-Use [the pass plugin](sdk.md#llvm-pass-plugin) with stock `opt`.
+Use [the pass plugin](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/sdk.md#llvm-pass-plugin) with stock `opt`.
 
 ## Reusing ORC objects
 
@@ -396,12 +399,12 @@ shared communicators.
 Broadcast uses 16 KiB chunks and an extra agreement before applying the
 rank-local launch settings. Each receiver validates the image and derives
 its shared-memory requirement. After specialization, all ranks vote on
-readiness before the first entry call. See [diagnostics](diagnostics.md#distributed-tool-errors)
-and the [two-host procedure](multihost.md#distributed-input-delivery).
+readiness before the first entry call. See [diagnostics](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/diagnostics.md#distributed-tool-errors)
+and the [two-host procedure](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/multihost.md#distributed-input-delivery).
 
 ## Bitcode format
 
-The [LLVM reader](../native/Bitcode.cpp) uses a private constant byte
+The [LLVM reader](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Bitcode.cpp) uses a private constant byte
 array named `@__llvos_program` in section `__DATA,__llvos`. The array
 has no trailing zero. An appending `@llvm.used` retains the constant.
 The fields are ASCII and the length counts the exact bytes after the
@@ -422,7 +425,7 @@ keeps the ABI 10 name, minimum extent, symbolic slices and control
 graph. ABI 11 stores an ordered list of typed parameters, a minimum for
 each, and a mapping from each dynamic allocation to its parameter.
 Rebuild and relink all ranks with adapter ABI 12.
-The [Lean reader](../LLVOS/Toolchain.lean)
+The [Lean reader](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Toolchain.lean)
 decodes, checks and compares the canonical encoding. ABI 8 images remain
 readable and are upgraded for execution. A dynamic read stores its offset
 register, count and source line in the graph. No placement, launch
@@ -461,7 +464,7 @@ llvos --inspect examples/profile.llo
 llvos --inspect examples/profile.llo 3 0 --llvos-arg=N=512 --json
 ```
 
-In [llvm-worker.llo](../examples/llvm-worker.llo), worker 3 is
+In [llvm-worker.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/llvm-worker.llo), worker 3 is
 `@triangular`. Site 0 spawns it on line 31. Site 2 launches it across
 the region on line 34. Look for `@worker3` and `@range3` in
 `llvos --emit-llvm examples/llvm-worker.llo 3 0`. Site IDs identify
@@ -518,5 +521,5 @@ range uses the worker, so the separate definition disappears.
 
 These observations cover JIT preparation. Use [trace replay](#binding-a-boot-parameter)
 to check the path executed and its completion. The
-[measurements](ci.md#toolchain-measurements) separate
+[measurements](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/ci.md#toolchain-measurements) separate
 the per-rank phases from elapsed process and launcher time.

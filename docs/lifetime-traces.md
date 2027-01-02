@@ -1,5 +1,8 @@
 # Checking lifetimes from MPI initialization to shutdown
 
+> Historical design and [source snapshot](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096).
+> For the current compiler, see [LLO 1 on LLVM and MPI](llo1-llvm.md).
+
 A matching output can hide an early buffer release or an unclosed epoch.
 The lifetime checker follows resources by identity on each physical rank.
 For a successful job, it checks the observed operations against the
@@ -8,7 +11,7 @@ still alive when the initializing thread entered `MPI_Finalize`.
 
 ## Capture a successful job
 
-Follow the [native build instructions](../README.md#build-the-native-compiler-and-runtime)
+Follow the [native build instructions](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md#build-the-native-compiler-and-runtime)
 and **relink the program** for adapter ABI 12. Repeat the same
 [boot arguments](toolchain.md#binding-a-boot-parameter) for ABI 10 and 11
 captures, including preparation vetoes. Replay accepts complete fixed
@@ -30,7 +33,7 @@ llvos --check-lifetime-trace examples/lifetime.llo 3 "$trace"
 lake env lean --run examples/InspectLifetime.lean "$trace"
 ```
 
-The [example](../examples/lifetime.llo) lends one field to two concurrent
+The [example](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/lifetime.llo) lends one field to two concurrent
 ring exchanges. A worker fills a shared allocation while requests are
 pending. Two overlapping additive windows return at different instructions.
 An RMA read observes the final sum. On one shared-memory domain the
@@ -43,7 +46,7 @@ verified success on 3 ranks, 249 events, 106 resources, 20 requests, 3 finalizat
 The resource total counts acquisitions, including each individual MPI
 request slot and each RMA fence epoch. The 20 request slots represent
 ten sends and ten receives. Colocated copies need a read loan and no
-request. The [Lean inspection example](../examples/InspectLifetime.lean)
+request. The [Lean inspection example](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/InspectLifetime.lean)
 shows the actual completion steps and the final inventory on each rank.
 The five reader counts `[1, 2, 1, 0, 0]` follow the two loans, their
 returns in reverse ticket order and the eventual drop of the owned field.
@@ -65,7 +68,7 @@ llvos --check-traces examples/lifetime.llo 3 "$all" --lifetime
 verified both protocols and lifetimes on 3 ranks, 6 completed request batches
 ```
 
-The [combined checker](../LLVOS/Lifetime/Combined.lean) first runs the
+The [combined checker](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/Combined.lean) first runs the
 [process and Window checks](protocol-traces.md#combine-with-window-recording).
 It requires a common launch ID, image, rank count and domain map.
 `FullRun.samePlan` and `FullRun.sameSchedule` identify the FinSystem plan
@@ -87,7 +90,7 @@ nonempty batch produces `fp-retired` with stride, count and number of null
 requests. Every stage closes with `fp-end` and its stride. The final
 `field` count is one on the root rank and zero elsewhere.
 
-`Safe.fpPost` and `Safe.fpEnd` in the [refinement proofs](../LLVOS/Lifetime/Refinement.lean)
+`Safe.fpPost` and `Safe.fpEnd` in the [refinement proofs](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/Refinement.lean)
 track requests and buffers by destination and stride. No stage can release
 its buffers while its requests remain live. A pending exchange keeps its
 own reader until its wait, even when a progress poll has already retired
@@ -101,7 +104,7 @@ Without `--lifetime` the original two-stream command still works.
 ## Check a coordinated preparation failure
 
 A local veto must keep **every rank** out of user code. In the
-[shared example](../examples/shared.llo), rank 0 needs 80 arena bytes and
+[shared example](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/shared.llo), rank 0 needs 80 arena bytes and
 rank 1 needs 56. A 64-byte limit produces an asymmetric rejection.
 
 ```sh
@@ -138,26 +141,26 @@ the actual communicator and the position of this call for both arena kinds.
 
 ## From physical events to Lean evidence
 
-1. The [launcher](../native/Launch.cpp) saves the calling thread before
+1. The [launcher](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Launch.cpp) saves the calling thread before
    `MPI_Init_thread`. Once initialization succeeds, it checks MPI 5.0 and
    a thread level of at least `MPI_THREAD_FUNNELED`. Ranks compare the
    adapter, image and capture flags before a conditional communicator
    split. The header needs the common run ID and observed domain map, so
    the recorder writes startup observations after discovery.
-2. [Replay](../LLVOS/Lifetime/Replay.lean) derives the stable order from
+2. [Replay](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/Replay.lean) derives the stable order from
    `Protocol.bind`, `plan.project` and `Storage.commands`. It includes idle
    ranks, zero-byte exposures, per-PID jobs, every request slot, field
    counts, task coverage, explicit drops and the final sweep. It uses
    the actual local thread level, JIT availability and readiness vote.
-   [Certification](../LLVOS/Lifetime/VerifyTrace.lean) validates all ranks
+   [Certification](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/VerifyTrace.lean) validates all ranks
    and ties those inputs to the observed records.
-3. [Observation](../LLVOS/Lifetime/Observation.lean) checks variable
+3. [Observation](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/Observation.lean) checks variable
    completion times separately. A successful `MPI_Testall` can retire
    an outstanding vector while a CPU future is being waited on.
    `MPI_Waitall` can retire it at the matching ticket wait. Each completed
    vector must contain only `MPI_REQUEST_NULL` slots. The reader remains
    live until its explicit return, even after MPI completion.
-4. The [ledger](../LLVOS/Lifetime/Ledger.lean) prevents duplicate live keys,
+4. The [ledger](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/Ledger.lean) prevents duplicate live keys,
    use without acquisition and release with live dependents. Each request
    depends on its reader, which depends on the source field and group.
    A stencil task depends on its output arena and all its input read
@@ -170,20 +173,20 @@ the actual communicator and the position of this call for both arena kinds.
    communicator. A fence depends on an RMA window and its LLO loan.
    A nonfinal additive close leaves its physical loan live until the
    last close commits the group and completes any required acknowledgement.
-5. [Field replay](../LLVOS/Lifetime/Fields.lean) uses the checker's
+5. [Field replay](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/Fields.lean) uses the checker's
    `Access.step`. A field has one owning C++ reference. Each borrowing
    exchange holds another reference. The observed number of readers
    must match the model after every acquisition and return.
-6. [World replay](../LLVOS/Lifetime/World.lean) projects groups, read
+6. [World replay](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/World.lean) projects groups, read
    loans, tasks and logical windows to starts and their matching returns
    to completions. A successful projection must equal the checked program's
    lifecycle. Coordinated rejection has just `init, drain, finalize, close`.
 
-[Refinement theorems](../LLVOS/Lifetime/Refinement.lean) apply to the
+[Refinement theorems](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/Refinement.lean) apply to the
 actual event family stored in `Lifetime.Run`. `Safe.cut` gives a reachable
 World and a sound physical inventory at every record boundary.
 `Safe.pending` identifies the count in that World with the length of
-the [distinct unresolved tickets](../LLVOS/Lifetime/Tickets.lean).
+the [distinct unresolved tickets](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/Tickets.lean).
 For example, just after step 16 in the example, only exchange 1 and
 window 9 remain logically pending. Both windows 8 and 9 still retain
 their physical loans until the group commits at step 19.
@@ -203,7 +206,7 @@ physical inventory is empty.
 
 ## Files and trust boundary
 
-[RankTrace](../native/RankTrace.cpp) creates `rank-R.llvlife` exclusively
+[RankTrace](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/RankTrace.cpp) creates `rank-R.llvlife` exclusively
 with requested mode `0600`. The first line is
 `LLVOS_LIFETIME_TRACE 1 N R RUN_ID`. The next two lines contain the domain
 array and checked image. Each subsequent event has a name, zero-based
@@ -219,7 +222,7 @@ Ticket 2 took the second reader of field 0 and posted a receive in slot
 0 from rank 1. A later `retired 14 2 4 1 4` reports four slots completed
 by a blocking wait, all null. `read-return 14 2 0 1` leaves one reader.
 An early completion would use the CPU wait's index and blocking flag 0.
-The [event labels](../LLVOS/Trace.lean) and [decoder](../LLVOS/Lifetime/Observation.lean)
+The [event labels](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Trace.lean) and [decoder](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Lifetime/Observation.lean)
 give the argument order for other events.
 
 The final `end` marker requires a successful MPI return and successful
@@ -229,8 +232,8 @@ image or mode agreement has no common capture. Fatal MPI errors take the
 abort path. Missing files, incomplete streams, failed finalization and
 inconsistent rank families cannot establish normal closure.
 
-The [PMPI test](../tests/lifetime_profile.py) links an
-[independent interposer](../tests/lifetime_probe.c) only into test binaries.
+The [PMPI test](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/lifetime_profile.py) links an
+[independent interposer](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/lifetime_probe.c) only into test binaries.
 It tracks actual request slot addresses, window handles, epochs, shared
 communicators, votes, coverage, acknowledgements and owner-thread shutdown.
 For fixtures with deterministic completion order, the test compares the
@@ -248,7 +251,7 @@ The evidence is conditional on faithful recording. The files are
 unauthenticated. The model covers the CPU adapter's tracked resources,
 excluding private MPI allocations, allocator metadata and LLVM internals.
 There is no global wall-clock order, proof of progress or proof that all
-possible native executions emit faithful records. The [multi-host check](multihost.md)
+possible native executions emit faithful records. The [multi-host check](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/docs/multihost.md)
 adds an observed placement and groups resource balances by kernel. Its
 two Linux guests share one physical Mac. CUDA and physical cluster
 qualification remain separate work.

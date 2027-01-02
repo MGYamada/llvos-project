@@ -14,11 +14,6 @@ a.out
 *.dylib
 *.dSYM/
 *.bc
-*.llvtrace
-*.llvproto
-*.llvlife
-*.llvhost
-*.pmpi
 
 # Python test drivers
 __pycache__/
@@ -26,17 +21,3 @@ __pycache__/
 
 # macOS
 .DS_Store
-
-# Frozen public examples for backwards-compatible replay.
-!tests/fixtures/v0.1.0/rank-*.llvtrace
-!tests/fixtures/v0.1.0/rank-*.llvproto
-!tests/fixtures/v0.1.0/rank-*.llvlife
-!tests/fixtures/v0.1.1/rank-*.llvtrace
-!tests/fixtures/v0.1.1/rank-*.llvproto
-!tests/fixtures/v0.1.1/rank-*.llvlife
-!tests/fixtures/abi7/rank-*.llvtrace
-!tests/fixtures/abi7/rank-*.llvproto
-!tests/fixtures/abi7/rank-*.llvlife
-!tests/fixtures/abi8-control/rank-*.llvtrace
-!tests/fixtures/abi8-control/rank-*.llvproto
-!tests/fixtures/abi8-control/rank-*.llvlife

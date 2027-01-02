@@ -1,5 +1,8 @@
 # Distributed GPU memory in LLVOS
 
+> Historical design and [source snapshot](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096).
+> For the current compiler, see [LLO 1 on LLVM and MPI](llo1-llvm.md).
+
 This document describes the long-term goal. The [v0.1.0 plan](v0.1.0.md)
 first implements the entire model with CPU allocations, host tasks, MPI and
 shared memory. See the [offline tool guide](device-codegen.md) for the
@@ -153,7 +156,7 @@ does not grant a successful result or make a buffer safe for reuse.
 ## The transpose of a read
 
 The GPU implementation will inherit the CPU [accumulation mode](llo.md#cotangent-accumulation)
-and its [shared Lean contract](../CoTangent/Borrow.lean). Many writers may
+and its [shared Lean contract](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/CoTangent/Borrow.lean). Many writers may
 contribute to the same range in the same epoch. Neither local kernel
 completion nor closing a single handle publishes a partial value.
 
@@ -184,5 +187,5 @@ contract.
    reference and account for peak host and device bytes. No full host replica
    may be required. Measure locality, transferred bytes and overlap separately.
 
-This is a design target. See the [implementation status](../README.md) for
+This is a design target. See the [implementation status](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md) for
 what can currently be compiled, interpreted and run on hardware.

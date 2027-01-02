@@ -1,5 +1,8 @@
 # Offline code generation and device contracts
 
+> Historical design and [source snapshot](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096).
+> For the current compiler, see [LLO 1 on LLVM and MPI](llo1-llvm.md).
+
 **v0.1.x is CPU-only.** No device inventory, driver, context, stream
 or physical GPU is needed or accessed by these commands. Development,
 CI and qualification in this series exclude GPU access on other hosts
@@ -42,7 +45,7 @@ open.
 
 ## Try the CPU reference and both emitters
 
-After the [native build](../README.md#build-the-native-compiler-and-runtime),
+After the [native build](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/README.md#build-the-native-compiler-and-runtime),
 use the LLVOS commands from `build/native/bin`. The configured LLVM
 23.1.7 must include the NVPTX backend for PTX output.
 
@@ -58,7 +61,7 @@ llvos --emit-ptx "$work/job.bc" --llvos-arg=N=513 -o "$work/device.ptx"
 llvos --emit-tile "$work/job.bc" --llvos-arg=N=513 -o "$work/device.tileir"
 ```
 
-[The program](../examples/device.llo) writes the absolute index, waits,
+[The program](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/device.llo) writes the absolute index, waits,
 squares each input through `i64 element %x`, waits again and sums a read
 Window. Both CPU paths return 44870400. The first rank owns 257 words
 and needs two groups per entry, with 255 inactive lanes in the last.
@@ -86,20 +89,20 @@ its own allocation. Use one dimension, 256 elements per group and
 
 All pointer and scalar slots are 64 bits. The checked worker has one
 `i64` argument and one `i64` result. A lane with offset `i >= count`
-performs no load or store. The [NVPTX module](../LLVOS/Device.lean)
+performs no load or store. The [NVPTX module](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Device.lean)
 uses a guarded branch and GPU global-memory pointers. It contains
 the admitted worker code and wrappers. MPI and the rank entry remain
 on the host.
 
-The [Tile IR writer](../LLVOS/Tile.lean) produces
+The [Tile IR writer](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Tile.lean) produces
 [NVIDIA Tile IR bytecode 13.2](https://docs.nvidia.com/cuda/tile-ir/13.2/sections/bytecode.html)
 directly. Tile loads and stores use element masks. A load's token feeds
 the dependent store. A token establishes no host completion. Integer
 operations wrap at the declared width. For an
-[ordinary LLVM worker](../examples/device-llvm.llo) Tile emission accepts
+[ordinary LLVM worker](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/device-llvm.llo) Tile emission accepts
 one straight-line return block, including narrow integer operations,
 comparisons, casts and selects. NVPTX also accepts checked integer graphs
-such as [triangular](../examples/llvm-worker.llo). Unsupported graph
+such as [triangular](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/llvm-worker.llo). Unsupported graph
 shapes, floating workers, halo reads and multi-input kernels outside
 the indicated subset return a diagnostic. CPU launch support is broader.
 
@@ -156,12 +159,12 @@ readiness causes rejection. This checks consistency of the supplied
 record. It cannot establish that a driver recorded the events or that
 a device completed work.
 
-In [device-split.llo](../examples/device-split.llo), the right writer
+In [device-split.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/device-split.llo), the right writer
 returns before the left. A read of the right range succeeds while the
 left writer is live. A read of the left range at that point requires
 `wait %a`. On two ranks the six-word Window beginning at 254 has pieces
 of 3 and 3 for `N=513` and 4 and 2 for `N=515`. The two printed values
-remain 768 and 1292. [The tests](../tests/device_plan.py) check both CPU
+remain 768 and 1292. [The tests](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/device_plan.py) check both CPU
 paths, native trace replay, invalid waits, premature reuse, owner
 placement and route and capacity vetoes.
 
@@ -170,7 +173,7 @@ placement and route and capacity vetoes.
 When the offline compiler tools are available, copy the PTX and Tile
 files **and both manifests** to that CPU host. Set `CUDA_BIN` to the
 directory containing `ptxas`, `tileirdisasm` and `tileiras`. The
-[verification script](../scripts/verify_device_codegen.py) accepts an
+[verification script](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/scripts/verify_device_codegen.py) accepts an
 explicit directory. It disassembles the Tile program, checks entry
 names and memory operations, assembles both inputs for `sm_80` and
 records versions and SHA-256 digests of the inputs and CUDA objects.
@@ -181,11 +184,11 @@ python3 -B scripts/verify_device_codegen.py --cuda-bin "$CUDA_BIN" \
   "$work/device.ptx" "$work/device.tileir" > "$work/offline.json"
 ```
 
-The normal [CPU tests](../tests/targets.py) need no NVIDIA installation.
+The normal [CPU tests](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/targets.py) need no NVIDIA installation.
 They check the notebook's embedded inputs and guard comparisons offline.
 They never run its driver or report cells. They also verify LLVM IR,
 inspect PTX and use an independent
-[bytecode reader](../tests/tile_ir.py) to evaluate individual Tile lanes
+[bytecode reader](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/tile_ir.py) to evaluate individual Tile lanes
 on the CPU, including partial groups, overflow and signed narrow inputs.
 
 ## Cross-target host objects
@@ -200,7 +203,7 @@ llvos --emit-object examples/hello.llo 3 1 \
 This exports one specialized, position-independent `llvos_entry` object
 and `rank.o.json`. It requires compatible 64-bit host callbacks and MPI
 5.0. Use the target system's compiler, linker and sysroot. The minimal
-[callback harness](../tests/rank_object.c) works only for this example
+[callback harness](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/tests/rank_object.c) works only for this example
 and projection. Run `cc tests/rank_object.c "$work/rank.o" -o "$work/check"`
 and `"$work/check"` on a matching Linux ARM64 host.
 
@@ -227,15 +230,15 @@ native x86-64 and its MPI runtime unqualified.
 
 ## Proof boundary
 
-[The Lean proof](../LLVOS/Device/Ownership.lean) composes nested
+[The Lean proof](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Device/Ownership.lean) composes nested
 sub-loans, checks compatibility at each split and preserves the source
 owner of every accessed byte. A pending write excludes conflicting
 parent access. The active lane index is unique, covers every requested
 word and respects nonzero offsets and byte widths. The proof relates
-the packed task rows to the Window layout. [The event contract](../LLVOS/Device/Contract.lean)
+the packed task rows to the Window layout. [The event contract](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Device/Contract.lean)
 requires a matching stamp and all four readiness flags. A successful
 join restores the original loan and cannot consume the same pending
-event again. The audit is in [Audit.lean](../proofs/Audit.lean).
+event again. The audit is in [Audit.lean](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/proofs/Audit.lean).
 
 These statements concern the checked model, including its assumptions
 about event reports. They do not verify compiler lowering, native ABI

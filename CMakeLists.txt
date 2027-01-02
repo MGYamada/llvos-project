@@ -63,38 +63,26 @@ find_program(LEAN lean REQUIRED)
 execute_process(COMMAND "${LEAN}" --print-prefix WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   OUTPUT_VARIABLE LEAN_PREFIX OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 set(LEAN_BUILD "${CMAKE_SOURCE_DIR}/.lake/build/lib")
-set(lean_archives "${LEAN_BUILD}/libllvos_LLVOS.a" "${LEAN_BUILD}/libllvos_FinSystem.a"
-  "${LEAN_BUILD}/libllvos_CoTangent.a")
+set(lean_archives "${LEAN_BUILD}/libllvos_LLVOS.a")
 add_custom_target(llvos ALL
-  COMMAND "${LAKE}" build llvos LLVOS:static FinSystem:static CoTangent:static
+  COMMAND "${LAKE}" build llvos LLVOS:static
   BYPRODUCTS ${lean_archives}
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" VERBATIM)
 
-add_library(llvos_runtime STATIC
-  native/EmbeddedMain.cpp native/DefaultPolicy.c native/Launch.cpp native/Jit.cpp native/ObjectCache.cpp
-  native/Runtime.cpp native/Control.cpp native/Memory.cpp native/Slice.cpp native/Mpi.cpp native/RankTrace.cpp)
-target_compile_features(llvos_runtime PRIVATE cxx_std_17)
-target_compile_options(llvos_runtime PRIVATE -Wall -Wextra)
-# Invalidate generated code across local rebuilds as well as releases.
-# The emitted IR itself is always included separately in each cache key.
-set(generator_inputs "${PROJECT_VERSION}")
-foreach(file Jit.cpp Runtime.hpp ObjectCache.cpp Policy.hpp)
-  set(path "${CMAKE_SOURCE_DIR}/native/${file}")
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
-  file(SHA256 "${path}" checksum)
-  string(APPEND generator_inputs ":${checksum}")
-endforeach()
-string(SHA256 generator_id "${generator_inputs}")
-target_compile_definitions(llvos_runtime PRIVATE LLVOS_GENERATOR_ID="${generator_id}")
-target_include_directories(llvos_runtime SYSTEM PRIVATE "${LLVM_INCLUDES}" "${LEAN_PREFIX}/include")
-target_link_libraries(llvos_runtime PRIVATE MPI::MPI_C)
 set(native_libs ${llvm_libraries} ${MPI_C_LIBRARIES})
 
 # Pass arguments directly to leanc. Keep absolute library paths so an
 # unrelated library on the launcher's build host cannot win a -l lookup.
 separate_arguments(mpi_link_flags UNIX_COMMAND "${MPI_C_LINK_FLAGS}")
-set(flags "${LEAN_PREFIX}/bin/leanc" "$<TARGET_FILE:llvos_runtime>"
+set(flags "${LEAN_PREFIX}/bin/leanc" "$<TARGET_FILE:llo1_cpu>"
   ${lean_archives} "-linitialize_minimal" ${native_libs} ${mpi_link_flags})
+if(APPLE AND LLVOS_STATIC_LLVM)
+  # Static LLVM brings in the host SDK's zlib and libxml2 stubs. Use the
+  # linker paired with that SDK to read its TAPI format. Math functions
+  # are provided by libSystem inside leanc's separate sysroot.
+  list(APPEND flags "--ld-path=${CMAKE_LINKER}")
+  list(REMOVE_ITEM flags "-lm")
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   # Use one glibc for the startup objects and the MPI dependencies. ORC's
   # ELF registration also needs the GCC unwinder for whole .eh_frame sections.
@@ -138,39 +126,72 @@ message(STATUS "LLVM ${LLVM_VERSION}, MPI ${MPI_C_VERSION}, CPU memory")
 # path enters the MPI launcher. Both use the same checked image reader.
 set(tool_bin "${CMAKE_BINARY_DIR}/bin")
 file(MAKE_DIRECTORY "${tool_bin}")
-add_library(llvos_input OBJECT native/Bitcode.cpp native/ToolInput.cpp)
 add_library(llvos_command OBJECT native/Command.cpp)
-add_executable(llvos-driver native/Driver.cpp $<TARGET_OBJECTS:llvos_command>)
-set_target_properties(llvos-driver PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${tool_bin}")
-add_library(llvos_tool OBJECT native/Tool.cpp native/Link.cpp)
-add_library(llvos_run OBJECT native/Run.cpp)
-foreach(target llvos_input llvos_command llvos-driver llvos_tool llvos_run)
-  target_compile_features(${target} PRIVATE cxx_std_17)
-  target_compile_options(${target} PRIVATE -Wall -Wextra)
-  target_include_directories(${target} SYSTEM PRIVATE "${LLVM_INCLUDES}" "${LEAN_PREFIX}/include")
-endforeach()
+target_compile_features(llvos_command PRIVATE cxx_std_17)
 target_compile_definitions(llvos_command PRIVATE LLVOS_LLVM_BIN="${LLVM_BINDIR}")
-target_compile_definitions(llvos_input PRIVATE LLVOS_LLVM_BIN="${LLVM_BINDIR}")
+add_executable(llvos-driver native/Driver.cpp $<TARGET_OBJECTS:llvos_command>)
+target_compile_features(llvos-driver PRIVATE cxx_std_17)
+target_compile_options(llvos-driver PRIVATE -Wall -Wextra)
 target_compile_definitions(llvos-driver PRIVATE
   LLVOS_VERSION="${PROJECT_VERSION}" LLVOS_LLVM_VERSION="${LLVM_VERSION}")
-set(driver_flags ${flags})
-list(REMOVE_ITEM driver_flags "$<TARGET_FILE:llvos_runtime>" ${MPI_C_LIBRARIES} ${mpi_link_flags})
-list(POP_FRONT driver_flags leanc)
-add_custom_command(OUTPUT "${tool_bin}/llvos-tool"
-  COMMAND "${leanc}" $<TARGET_OBJECTS:llvos_tool> $<TARGET_OBJECTS:llvos_command>
-    $<TARGET_OBJECTS:llvos_input> ${driver_flags} -o "${tool_bin}/llvos-tool"
-  DEPENDS llvos llvos_command llvos_tool llvos_input $<TARGET_OBJECTS:llvos_tool>
-    $<TARGET_OBJECTS:llvos_command> $<TARGET_OBJECTS:llvos_input> ${lean_archives}
+set_target_properties(llvos-driver PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${tool_bin}")
+set(llo1_flags ${flags})
+list(POP_FRONT llo1_flags leanc)
+list(REMOVE_ITEM llo1_flags "$<TARGET_FILE:llo1_cpu>")
+
+set(llo1_header "${CMAKE_BINARY_DIR}/generated/LLO1ABI.h")
+add_custom_command(OUTPUT "${llo1_header}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/generated"
+  COMMAND "${LAKE}" env lean --run scripts/EmitABI.lean "${llo1_header}"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  DEPENDS llvos LLVOS/ABI.lean scripts/EmitABI.lean VERBATIM)
+add_library(llo1_library OBJECT native/LLO1Library.cpp)
+target_compile_features(llo1_library PRIVATE cxx_std_17)
+target_compile_options(llo1_library PRIVATE -Wall -Wextra -fno-rtti)
+target_include_directories(llo1_library SYSTEM PRIVATE "${LLVM_INCLUDES}")
+add_executable(llvos-import native/LLO1Import.cpp $<TARGET_OBJECTS:llo1_library>)
+target_compile_features(llvos-import PRIVATE cxx_std_17)
+target_compile_definitions(llvos-import PRIVATE LLVOS_LLVM_BIN="${LLVM_BINDIR}")
+target_include_directories(llvos-import SYSTEM PRIVATE "${LLVM_INCLUDES}")
+target_link_libraries(llvos-import PRIVATE ${llvm_libraries})
+set_target_properties(llvos-import PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${tool_bin}")
+install(TARGETS llvos-import RUNTIME DESTINATION lib/llvos/bin COMPONENT Runtime)
+add_library(llo1_cpu STATIC native/LLO1.cpp native/LLO1Arrays.cpp native/LLO1Runtime.cpp
+  $<TARGET_OBJECTS:llo1_library>
+  native/LLO1Trace.cpp native/ObjectCache.cpp "${llo1_header}")
+set(generator_inputs "${PROJECT_VERSION}")
+foreach(file native/LLO1.cpp native/LLO1Runtime.hpp native/LLO1Runtime.cpp
+             native/ObjectCache.cpp LLVOS/ABI.lean LLVOS/LLO1/Emit.lean)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/${file}")
+  file(SHA256 "${CMAKE_SOURCE_DIR}/${file}" checksum)
+  string(APPEND generator_inputs ":${checksum}")
+endforeach()
+string(SHA256 llo1_generator_id "${generator_inputs}")
+target_compile_definitions(llo1_cpu PRIVATE LLVOS_GENERATOR_ID="${llo1_generator_id}")
+add_library(llo1_main OBJECT native/LLO1Main.c)
+add_dependencies(llo1_main llo1_cpu)
+target_include_directories(llo1_main PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_compile_features(llo1_cpu PRIVATE cxx_std_17)
+target_compile_options(llo1_cpu PRIVATE -Wall -Wextra)
+target_include_directories(llo1_cpu PUBLIC "${CMAKE_BINARY_DIR}/generated" native/include)
+target_include_directories(llo1_cpu SYSTEM PRIVATE "${LLVM_INCLUDES}" "${LEAN_PREFIX}/include")
+target_link_libraries(llo1_cpu PRIVATE MPI::MPI_C)
+add_custom_command(OUTPUT "${tool_bin}/llvos-image"
+  COMMAND "${leanc}" $<TARGET_OBJECTS:llo1_main> "$<TARGET_FILE:llo1_cpu>" ${llo1_flags} -o "${tool_bin}/llvos-image"
+  DEPENDS llvos llo1_cpu llo1_main $<TARGET_OBJECTS:llo1_main> ${lean_archives}
   COMMAND_EXPAND_LISTS VERBATIM)
-set(run_flags ${flags})
-list(POP_FRONT run_flags)
+add_library(llo1_source OBJECT native/LLO1Source.cpp)
+target_compile_features(llo1_source PRIVATE cxx_std_17)
+target_compile_options(llo1_source PRIVATE -Wall -Wextra)
+target_include_directories(llo1_source SYSTEM PRIVATE "${LLVM_INCLUDES}")
+target_link_libraries(llo1_source PRIVATE MPI::MPI_C llo1_cpu)
 add_custom_command(OUTPUT "${tool_bin}/llvos-run"
-  COMMAND "${leanc}" $<TARGET_OBJECTS:llvos_run> $<TARGET_OBJECTS:llvos_input>
-    ${run_flags} -o "${tool_bin}/llvos-run"
-  DEPENDS llvos llvos_runtime llvos_run llvos_input $<TARGET_OBJECTS:llvos_run>
-    $<TARGET_OBJECTS:llvos_input> ${lean_archives}
+  COMMAND "${leanc}" $<TARGET_OBJECTS:llo1_source> "$<TARGET_FILE:llo1_cpu>" ${llo1_flags} -o "${tool_bin}/llvos-run"
+  DEPENDS llvos llo1_cpu llo1_source $<TARGET_OBJECTS:llo1_source> ${lean_archives}
   COMMAND_EXPAND_LISTS VERBATIM)
-add_custom_target(llvos_tools ALL DEPENDS llvos-driver "${tool_bin}/llvos-tool" "${tool_bin}/llvos-run")
+add_custom_target(llvos_image ALL DEPENDS "${tool_bin}/llvos-image" "${tool_bin}/llvos-run" llvos-import)
+install(PROGRAMS "${tool_bin}/llvos-image" DESTINATION bin COMPONENT Runtime)
+add_custom_target(llvos_tools ALL DEPENDS llvos-driver llvos_image)
 set(lean_cli "${CMAKE_SOURCE_DIR}/.lake/build/bin/llvos")
 add_custom_command(TARGET llvos_tools POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E create_symlink "${lean_cli}" "${tool_bin}/llvos-cli" VERBATIM)
@@ -219,7 +240,8 @@ set_target_properties(LLVOSPass PROPERTIES PREFIX "" SUFFIX ".so")
 target_compile_features(LLVOSPass PRIVATE cxx_std_17)
 target_compile_options(LLVOSPass PRIVATE -Wall -Wextra -fno-rtti)
 target_include_directories(LLVOSPass SYSTEM PRIVATE "${LLVM_INCLUDES}")
-target_link_libraries(LLVOSPass PRIVATE llvos_check)
+add_dependencies(LLVOSPass llo1_cpu)
+target_include_directories(LLVOSPass PRIVATE "${CMAKE_BINARY_DIR}/generated")
 if(NOT LLVOS_STATIC_LLVM)
   target_link_libraries(LLVOSPass PRIVATE ${llvm_libraries})
 elseif(APPLE)
@@ -229,19 +251,22 @@ install(TARGETS LLVOSPass LIBRARY DESTINATION "${llvos_home}" COMPONENT SDK)
 
 install(FILES LICENSE NOTICE DESTINATION share/licenses/llvos COMPONENT Runtime)
 install(TARGETS llvos-driver RUNTIME DESTINATION "${llvos_home}/bin" COMPONENT Runtime)
-install(PROGRAMS "${tool_bin}/llvos-tool" "${tool_bin}/llvos-run"
+install(PROGRAMS "${tool_bin}/llvos-run"
   DESTINATION "${llvos_home}/bin" COMPONENT Runtime)
 install(PROGRAMS "${lean_cli}" DESTINATION "${llvos_home}/bin" RENAME llvos-cli COMPONENT Runtime)
 install(FILES "${CMAKE_BINARY_DIR}/llvos.llvm" DESTINATION "${llvos_home}" COMPONENT Runtime)
-install(TARGETS llvos_runtime ARCHIVE DESTINATION "${llvos_home}" COMPONENT SDK)
+install(FILES native/include/llvos/llo1.h "${llo1_header}" DESTINATION include/llvos COMPONENT SDK)
+install(TARGETS llo1_cpu ARCHIVE DESTINATION "${llvos_home}" COMPONENT SDK)
 install(FILES ${lean_archives} DESTINATION "${llvos_home}" COMPONENT SDK)
-install(FILES examples/hello.llo examples/profile.llo examples/parameters.llo
-  examples/device.llo examples/device-split.llo examples/device-llvm.llo DESTINATION share/llvos/examples COMPONENT SDK)
+install(FILES examples/llo1-step.llo
+  examples/llo1-reverse.llo examples/llo1-wait.llo examples/llo1-carry.llo examples/llo1-parts.llo
+  examples/llo1-gather.llo examples/llo1-reduce.llo
+  DESTINATION share/llvos/examples COMPONENT SDK)
 
 set(installed_flags "")
 foreach(flag IN LISTS flags)
-  if(flag STREQUAL "$<TARGET_FILE:llvos_runtime>")
-    set(flag "@llvos/$<TARGET_FILE_NAME:llvos_runtime>")
+  if(flag STREQUAL "$<TARGET_FILE:llo1_cpu>")
+    set(flag "@llvos/$<TARGET_FILE_NAME:llo1_cpu>")
   elseif(flag IN_LIST lean_archives)
     get_filename_component(archive "${flag}" NAME)
     set(flag "@llvos/${archive}")
@@ -272,6 +297,25 @@ include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME lean COMMAND "${LAKE}" test WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+  add_test(NAME llo1 COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/llo1.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
+  set_tests_properties(llo1 PROPERTIES TIMEOUT 180)
+  foreach(client api wire)
+    add_library(llo1_${client}_client OBJECT tests/llo1_${client}.c)
+    add_dependencies(llo1_${client}_client llo1_cpu)
+    target_link_libraries(llo1_${client}_client PRIVATE MPI::MPI_C llo1_cpu)
+    add_custom_command(OUTPUT "${tool_bin}/llo1-${client}-test"
+      COMMAND "${leanc}" $<TARGET_OBJECTS:llo1_${client}_client> "$<TARGET_FILE:llo1_cpu>" ${llo1_flags}
+        -o "${tool_bin}/llo1-${client}-test"
+      DEPENDS llvos llo1_cpu llo1_${client}_client $<TARGET_OBJECTS:llo1_${client}_client> ${lean_archives}
+      COMMAND_EXPAND_LISTS VERBATIM)
+    add_custom_target(llo1_${client}_test ALL DEPENDS "${tool_bin}/llo1-${client}-test")
+  endforeach()
+  foreach(suite llo1_ownership llo1_numeric llo1_reduce llo1_distribution llo1_source)
+    add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
+    set_tests_properties(${suite} PROPERTIES TIMEOUT 240)
+  endforeach()
   add_test(NAME version COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/version.py" "${PROJECT_VERSION}" "${tool_bin}" "${LLVM_VERSION}")
   add_test(NAME installation COMMAND "${Python3_EXECUTABLE}" -B
@@ -281,76 +325,12 @@ if(BUILD_TESTING)
   add_test(NAME llvm_input COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/llvm_input.py" "${CMAKE_BINARY_DIR}/llvos.link"
     "${LLVM_BINDIR}" "${host_cc}")
-  foreach(suite llvm_cli distributed_bitcode)
+  add_test(NAME llvm_cli COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/llvm_cli.py" "${tool_bin}" "${LLVM_BINDIR}")
+  set_tests_properties(llvm_cli PROPERTIES TIMEOUT 180)
+  foreach(suite diagnostics scaling)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
-      "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}")
+      "${CMAKE_SOURCE_DIR}/tests/${suite}.py")
     set_tests_properties(${suite} PROPERTIES TIMEOUT 180)
   endforeach()
-  foreach(suite lli_distributed boot_args inspection link_workers device_plan targets
-                parameters jit_cache policies)
-    add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
-      "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}"
-      "${MPIEXEC_EXECUTABLE}")
-    set_tests_properties(${suite} PROPERTIES TIMEOUT 360)
-  endforeach()
-  add_test(NAME llvm_worker COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/llvm_worker.py" "${MPIEXEC_EXECUTABLE}"
-    "${CMAKE_BINARY_DIR}/llvos.link" "${LLVM_BINDIR}/llvm-as")
-  set_tests_properties(llvm_worker PROPERTIES TIMEOUT 240)
-  add_library(llvos_control_probe OBJECT tests/control_probe.c)
-  target_link_libraries(llvos_control_probe PRIVATE MPI::MPI_C)
-  target_compile_options(llvos_control_probe PRIVATE -Wall -Wextra)
-  add_test(NAME control COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/control.py" "${MPIEXEC_EXECUTABLE}"
-    "${CMAKE_BINARY_DIR}/llvos.link" "${LLVM_BINDIR}/llvm-as" "$<TARGET_OBJECTS:llvos_control_probe>")
-  set_tests_properties(control PROPERTIES TIMEOUT 360)
-  add_test(NAME native COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/native.py"
-    --mpiexec "${MPIEXEC_EXECUTABLE}" --llvm-as "${LLVM_BINDIR}/llvm-as"
-    --config "${CMAKE_BINARY_DIR}/llvos.link")
-  set_tests_properties(native PROPERTIES TIMEOUT 600)
-  add_test(NAME launch COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/launch.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
-  set_tests_properties(launch PROPERTIES TIMEOUT 180)
-  foreach(suite IN ITEMS shards stdout field_add life shard_ops stencil slices)
-    add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
-      "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
-    set_tests_properties(${suite} PROPERTIES TIMEOUT 240)
-  endforeach()
-  add_test(NAME floating COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/floating.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link"
-    "${LLVM_BINDIR}/llvm-as")
-  set_tests_properties(floating PROPERTIES TIMEOUT 300)
-  add_test(NAME grid COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/grid.py" "${MPIEXEC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/llvos.link")
-  set_tests_properties(grid PROPERTIES TIMEOUT 240)
-  # Each PMPI probe is linked only into its own test executable.
-  add_library(llvos_mpi_probe OBJECT tests/mpi_probe.c)
-  target_link_libraries(llvos_mpi_probe PRIVATE MPI::MPI_C)
-  target_compile_options(llvos_mpi_probe PRIVATE -Wall -Wextra)
-  add_test(NAME window_profile COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/window_profile.py" "${MPIEXEC_EXECUTABLE}"
-    "${CMAKE_BINARY_DIR}/llvos.link" "$<TARGET_OBJECTS:llvos_mpi_probe>")
-  set_tests_properties(window_profile PROPERTIES TIMEOUT 120)
-  add_library(llvos_protocol_probe OBJECT tests/protocol_probe.c)
-  target_link_libraries(llvos_protocol_probe PRIVATE MPI::MPI_C)
-  target_compile_options(llvos_protocol_probe PRIVATE -Wall -Wextra)
-  add_test(NAME protocol_profile COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/protocol_profile.py" "${MPIEXEC_EXECUTABLE}"
-    "${CMAKE_BINARY_DIR}/llvos.link" "$<TARGET_OBJECTS:llvos_protocol_probe>")
-  set_tests_properties(protocol_profile PROPERTIES TIMEOUT 120)
-  add_library(llvos_lifetime_probe OBJECT tests/lifetime_probe.c)
-  target_link_libraries(llvos_lifetime_probe PRIVATE MPI::MPI_C)
-  target_compile_options(llvos_lifetime_probe PRIVATE -Wall -Wextra)
-  add_test(NAME lifetime_profile COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_SOURCE_DIR}/tests/lifetime_profile.py" "${MPIEXEC_EXECUTABLE}"
-    "${CMAKE_BINARY_DIR}/llvos.link" "$<TARGET_OBJECTS:llvos_lifetime_probe>")
-  set_tests_properties(lifetime_profile PROPERTIES TIMEOUT 120)
-  add_executable(llvos_progress tests/progress.cpp)
-  target_compile_features(llvos_progress PRIVATE cxx_std_17)
-  target_compile_options(llvos_progress PRIVATE -Wall -Wextra)
-  target_include_directories(llvos_progress PRIVATE native)
-  target_link_libraries(llvos_progress PRIVATE llvos_runtime MPI::MPI_C)
-  add_test(NAME protocol_progress COMMAND "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} 2
-    ${MPIEXEC_PREFLAGS} "$<TARGET_FILE:llvos_progress>" ${MPIEXEC_POSTFLAGS})
-  set_tests_properties(protocol_progress PROPERTIES TIMEOUT 45)
 endif()

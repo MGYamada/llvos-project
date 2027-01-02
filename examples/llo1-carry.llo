@@ -1,0 +1,41 @@
+llo 1
+define kernel @step(&[i64] %src, &mut [i64] %dst) {
+  %v = load i64 %src, %index
+  %w = add i64 %v, 1
+  ret i64 %w
+}
+define kernel @update(&mut [i64] %dst) {
+  %v = load i64 %dst, %index
+  %w = add i64 %v, 2
+  ret i64 %w
+}
+define llo @carry(i64 %n) system 4 {
+entry:
+  %a = alloc i64 8
+  %b = alloc i64 8
+  %c = alloc i64 8
+  %first = launch @update(%c)
+  br label %loop
+loop:
+  %src = phi region [ %a, %entry ], [ %dst, %body ]
+  %dst = phi region [ %b, %entry ], [ %src, %body ]
+  %job = phi ticket [ %first, %entry ], [ %again, %body ]
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %body, label %done
+body:
+  %t = launch @step(%src, %dst)
+  wait %job
+  %again = launch @update(%c)
+  wait %t
+  %next = add i64 %i, 1
+  br label %loop
+done:
+  wait %job
+  %result = load i64 %src, 0
+  %jobs = load i64 %c, 1
+  release %src
+  release %dst
+  release %c
+  ret i64 %result, i64 %jobs
+}

@@ -10,6 +10,9 @@ import tarfile
 
 from check_ctest import check_ctest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from multihost import validate_schedule
+
 
 def require(condition, message):
     if not condition:
@@ -37,21 +40,12 @@ def compare_archive(path, expected, private=False):
 
 
 def summarize(report):
-    outcomes, ranks, traffic = Counter(), Counter(), Counter()
+    outcomes, ranks = Counter(), Counter()
     for job in report["jobs"]:
-        if job["plain"]:
-            category = "untraced"
-        elif job["fault"]:
-            category = "injected"
-        elif len(job["slots"]) == 1:
-            category = "single_host"
-        elif job["veto"]:
-            category = "veto"
-        else:
-            category = "accepted"
-            traffic.update(job["counts"])
+        spec = job["spec"]
+        category = "rejected" if "error" in spec else spec["mode"]
         outcomes[category] += 1
-        ranks[category] += sum(job["slots"])
+        ranks[category] += sum(spec["slots"])
     hashes = {}
     guests = {g["name"] for g in report["guests"]}
     require(len(guests) == 2, "Expected two guests")
@@ -59,8 +53,7 @@ def summarize(report):
         values = entry["sha256"]
         require(set(values) == guests and len(set(values.values())) == 1, "Unequal executables")
         hashes[name] = next(iter(values.values()))
-    return dict(jobs=outcomes, ranks=ranks, accepted_counts=traffic,
-                offline_controls=len(report["negative_controls"]), binaries=hashes)
+    return dict(jobs=outcomes, ranks=ranks, binaries=hashes)
 
 
 def verify(root, name):
@@ -81,7 +74,7 @@ def verify(root, name):
     # Check the source sent to the builder and the runtime sent to the worker.
     inputs = ["CMakeLists.txt", "LICENSE", "NOTICE", "lakefile.toml", "lake-manifest.json", "lean-toolchain",
               "*.lean", "FinSystem", "CoTangent", "LLVOS", "scripts", "native", "tests",
-              "examples", "concept", ":!proofs"]
+              "examples", ":!proofs"]
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", *inputs]).decode()
     files = compare_archive(setup / "project.tar.gz", {p: Path(p) for p in tracked.split("\0") if p})
     timing = json.loads((setup / "toolchain-timing.json").read_text())
@@ -89,31 +82,14 @@ def verify(root, name):
     require(meta["revision"] == digest((setup / "project.tar.gz").read_bytes()) and
             meta["linking"] == "static" and meta["llvm"] == "23.1.7" and
             meta["ranks"] == 3 and meta["samples"] == 5 and
-            meta["sha256"] == digest(Path("examples/llvm-worker.llo").read_bytes()),
+            meta["sha256"] == digest(Path("examples/llo1-step.llo").read_bytes()),
             "Wrong Linux benchmark inputs")
     require(set(timing["series"]) == {"llvm", "llvos_cli", "embedded_default", "source",
-            "source_broadcast", "bc_o2", "bc_o2_broadcast", "embedded_o2", "bc_o2_cached"} and
+            "source_broadcast", "image_o0", "image_o2", "embedded_o2", "image_o2_cached"} and
             all("first" in series and len(series["repetitions"]) == meta["samples"]
                 for series in timing["series"].values()), "Incomplete Linux measurements")
     report = json.loads((campaign / "report.json").read_text())
-    require(report["complete"] and report.get("suite") == 8 and len(report["jobs"]) == 104,
-            "Expected all 104 jobs from VM suite 8")
-    require([job.get("delivery") for job in report["jobs"][82:87]] ==
-            ["source", "bitcode", "missing", "corrupt", "deployed"], "Missing distributed toolchain jobs")
-    require([(job["binary"], job.get("length")) for job in report["jobs"][87:91]] ==
-            [(key, n) for key in ("profile-lli", "profile-deployed") for n in (256, 512)],
-            "Missing parameterized boot jobs")
-    for offset, suffix in [(91, "lli"), (95, "deployed")]:
-        linked, *runs = report["jobs"][offset:offset+4]
-        require(linked["binary"] == "linked-" + suffix and
-                [(job["binary"], job.get("cache"), job.get("binding")) for job in runs] == [
-                    ("parameters-" + suffix, state, values) for state, values in
-                    (("miss", [5, 3, 7, 1]), ("hit", [5, 3, 7, 1]), ("miss", [1, 8, 23, 0]))],
-                "Missing separate linking or typed argument cache jobs")
-    require([(job["binary"], job.get("length")) for job in report["jobs"][99:101]] ==
-            [("device-split-lli", n) for n in (513, 515)], "Missing moving boundary CPU jobs")
-    require([job["binary"] for job in report["jobs"][101:]] ==
-            ["gradient-descent", "matmul", "tensor-contract"], "Missing distributed numerical jobs")
+    validate_schedule(report)
     with tarfile.open(setup / "mpi.tar.gz") as bundle:
         for path in ("lib/libmpi.so.12", "bin/hydra_pmi_proxy"):
             require(digest(bundle.extractfile(path).read()) == report[path], f"Wrong {path}")
@@ -126,11 +102,10 @@ def verify(root, name):
     entries = compare_archive(capture, captured, private=True)
     summary = summarize(report)
     summary["median_ms"] = {label: series["median_ms"] for label, series in timing["series"].items()}
-    versions = {job["mpi"] for job in report["jobs"] if not job["plain"] and job["veto"] != "input"}
-    require(len(versions) == 1, "Expected one MPI implementation across all traced jobs")
+    require("5.0.3" in report["hydra"], "Unexpected MPICH build")
     summary.update(revision=revision, suite=report["suite"], ctest=suites,
                    project_files=files, capture_files=entries,
-                   capture_sha256=sha, mpi=versions.pop(),
+                   capture_sha256=sha, mpi=report["hydra"].splitlines()[0],
                    mpi_sha256=report["lib/libmpi.so.12"], proxy_sha256=report["bin/hydra_pmi_proxy"],
                    llvos=report["llvos"], lean=report["lean"], llvm=report["llvm"],
                    environment=report["environment"], kernel=report["kernel"])

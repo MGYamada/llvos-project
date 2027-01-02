@@ -1,0 +1,285 @@
+module
+
+public import LLVOS.LLO1.Transfer
+
+public section
+
+namespace LLVOS.LLO1
+
+structure Binding where
+  processes : Nat
+  rank : Nat
+  size : Nat
+  inputs : Array UInt64
+
+namespace IR
+open SSA (Ty Value)
+open ABI (Access Fault)
+
+private def joined (xs : Array String) := String.intercalate ", " xs.toList
+
+private def val (ty : Ty) (v : Value) : String := match v with
+  | .reg _ => v.llvm
+  | .lit x => format ty x
+
+private def typed (p : Ty × Value) := s!"{p.1} {val p.1 p.2}"
+
+private def resultType (ts : Array Ty) : String :=
+  if ts.isEmpty then "void" else if ts.size == 1 then toString ts[0]!
+  else "{ " ++ joined (ts.map toString) ++ " }"
+
+private def formal (i : Nat) (p : Param) : String :=
+  if p.access == .scalar then s!"{p.ty} %v{i}" else
+    let mode := if p.access.reducing then s!"reduce({p.access.name})" else p.access.name
+    s!"ptr \"llvos.borrow\"=\"{mode}\" \"llvos.element\"=\"{p.ty}\" %h{i}"
+
+private def declarations : String := Id.run do
+  let mut ir := "declare ptr @llvos.launch(ptr, ...)\ndeclare void @llvos.wait(ptr)\n" ++
+    "declare { ptr, ptr } @llvos.split(ptr, i64)\ndeclare ptr @llvos.merge(ptr, ptr)\n" ++
+    "declare void @llvos.release(ptr)\ndeclare i64 @llvos.index()\n" ++
+    "declare i64 @llvos.len(ptr)\ndeclare i64 @llvos.size()\n"
+  for ty in ["i8", "i16", "i32", "i64", "float", "double"] do
+    ir := ir ++ s!"declare ptr @llvos.alloc.{ty}(i64, {ty})\ndeclare {ty} @llvos.load.{ty}(ptr, i64)\n"
+  return ir
+
+private def sourceHeader (p : Program) (kind : Kind) (f : Function) : String := Id.run do
+  let args := joined (f.params.mapIdx formal)
+  let attr := match kind with
+    | .entry =>
+      let config := match p.count with
+        | .fixed k => toString k
+        | .size => "%size"
+        | .argument i => s!"%v{i}"
+      s!" \"llvos.entry\" \"llvos.system\"=\"{config}\""
+    | .kernel => " \"llvos.kernel\""
+    | .helper => ""
+  let linkage := if kind == .entry then "" else "internal "
+  let mut ir := s!"define {linkage}{resultType f.results} {f.name}({args}){attr} " ++ "{\nstart:\n"
+  for a in f.params, i in [:f.params.size] do
+    if a.access != .scalar then ir := ir ++ s!"  %v{i} = call i64 @llvos.len(ptr %h{i})\n"
+  if kind != .helper then
+    let builtin := if kind == .entry then "size" else "index"
+    ir := ir ++ s!"  %v{f.params.size} = call i64 @llvos.{builtin}()\n"
+  return ir
+
+private def sourceAction (p : Program) : Action → String
+  | .alloc d t n x => s!"  %h{d} = call ptr @llvos.alloc.{t}(i64 {n.llvm}, {t} {val t x})\n"
+  | .split l r x k =>
+    let ty := "{ ptr, ptr }"
+    s!"  %pair{l} = call {ty} @llvos.split(ptr %h{x}, i64 {k.llvm})\n" ++
+    s!"  %h{l} = extractvalue {ty} %pair{l}, 0\n  %h{r} = extractvalue {ty} %pair{l}, 1\n"
+  | .merge d l r => s!"  %h{d} = call ptr @llvos.merge(ptr %h{l}, ptr %h{r})\n"
+  | .launch d k args =>
+    let actual := args.map fun a => match a with
+      | .scalar t v => typed (t, v)
+      | .slice id .. => s!"ptr %h{id}"
+    s!"  %h{d} = call ptr (ptr, ...) @llvos.launch(ptr {p.kernels[k]!.name}, {joined actual})\n"
+  | .wait t => s!"  call void @llvos.wait(ptr %h{t})\n"
+  | .release x => s!"  call void @llvos.release(ptr %h{x})\n"
+  | .load d ty x n => s!"  %v{d} = call {ty} @llvos.load.{ty}(ptr %h{x}, i64 {n.llvm})\n"
+  | .calc .. => unreachable!
+
+private def sourceReturn (results : Array (Ty × Value)) (block : Nat) : String := Id.run do
+  if results.isEmpty then return "  ret void\n"
+  if results.size == 1 then return s!"  ret {typed results[0]!}\n"
+  let ty := resultType (results.map Prod.fst)
+  let mut before := "poison"
+  let mut ir := ""
+  for x in results, i in [:results.size] do
+    let name := s!"%tuple{block}_{i}"
+    ir := ir ++ s!"  {name} = insertvalue {ty} {before}, {typed x}, {i}\n"
+    before := name
+  return ir ++ s!"  ret {ty} {before}\n"
+
+-- Keep all scalar computation in LLVM. Only the runtime boundary uses a
+-- uniform 64-bit slot. Array reads use typed GEP and the actual element size.
+private def pack (name : String) (ty : Ty) (x : Value) : String × String := Id.run do
+  match ty with
+  | .int 64 => return ("", x.llvm)
+  | .int b => return (s!"  %{name} = zext i{b} {x.llvm} to i64\n", "%" ++ name)
+  | .fp t =>
+    let bits := t.bytes * 8
+    let ir := s!"  %{name}i = bitcast {ty} {val ty x} to i{bits}\n"
+    if bits == 64 then return (ir, s!"%{name}i")
+    return (ir ++ s!"  %{name} = zext i32 %{name}i to i64\n", "%" ++ name)
+
+private def unpack (d : Nat) (ty : Ty) (word : String) : String := match ty with
+  | .int 64 => s!"  %v{d} = add i64 0, {word}\n"
+  | .int b => s!"  %v{d} = trunc i64 {word} to i{b}\n"
+  | .fp .f32 =>
+    s!"  %narrow{d} = trunc i64 {word} to i32\n  %v{d} = bitcast i32 %narrow{d} to float\n"
+  | .fp _ => s!"  %v{d} = bitcast i64 {word} to double\n"
+
+private def put (base ty : String) (slot : Nat) (name v : String) : String :=
+  s!"  %{name} = getelementptr {ty}, ptr %{base}, i64 {slot}\n  store {ty} {v}, ptr %{name}\n"
+
+private def get (base ty : String) (slot : Nat) (name : String) : String :=
+  s!"  %{name}.addr = getelementptr {ty}, ptr %{base}, i64 {slot}\n" ++
+  s!"  %{name} = load {ty}, ptr %{name}.addr\n"
+
+private def guardIR (name ok code : String) : String :=
+  s!"  br i1 {ok}, label %pass.{name}, label %fail.{name}\nfail.{name}:\n" ++
+  s!"  ret i32 {code}\npass.{name}:\n"
+
+private def tick (i : Nat) : String :=
+  s!"  %fuel{i} = load i64, ptr %budget\n  %room{i} = icmp ne i64 %fuel{i}, 0\n" ++
+  guardIR s!"fuel{i}" s!"%room{i}" (toString Fault.limit.code) ++
+  s!"  %left{i} = sub i64 %fuel{i}, 1\n  store i64 %left{i}, ptr %budget\n"
+
+private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Function) : String := Id.run do
+  let mut ir := ""
+  match kind with
+  | .entry =>
+    ir := s!"define i32 @{ABI.entry}(ptr %ctx, ptr %out, ptr %ops) \"llvos.lowered\" " ++ "{\nstart:\n"
+    ir := ir ++ "  %second = alloca ptr\n  %budget = alloca i64\n  store i64 -1, ptr %budget\n"
+    let width := p.kernels.foldl (fun n k => max n k.params.size) 1
+    ir := ir ++ s!"  %handles = alloca ptr, i64 {width}\n  %args = alloca i64, i64 {width}\n" ++
+      s!"  %modes = alloca i64, i64 {width}\n  %reads = alloca i8, i64 {width}\n"
+    for name in ABI.callbacks, slot in [:ABI.callbacks.size] do ir := ir ++ get "ops" "ptr" slot name
+    for a in f.params, i in [:f.params.size] do
+      if a.access != .scalar then
+        ir := ir ++ s!"  %h{i} = call ptr %external(ptr %ctx, i64 {i})\n"
+      let t := if a.access == .scalar then a.ty else Ty.int 64
+      ir := ir ++ unpack i t (toString bind.inputs[i]!)
+    ir := ir ++ unpack f.params.size (.int 64) (toString bind.size)
+  | .kernel =>
+    ir := s!"define internal i32 {f.name}(i64 %v{f.params.size}, ptr %args, ptr %views, ptr %out, ptr %budget) \"llvos.compute\" " ++
+      "{\nstart:\n"
+    for a in f.params, i in [:f.params.size] do
+      ir := ir ++ get "args" "i64" i s!"arg{i}"
+      if a.access == .scalar then ir := ir ++ unpack i a.ty s!"%arg{i}"
+      else ir := ir ++ unpack i (.int 64) s!"%arg{i}" ++ get "views" "ptr" i s!"view{i}"
+  | .helper =>
+    let args := joined (#["ptr %budget", "ptr %out"] ++ f.params.mapIdx formal)
+    ir := s!"define internal i32 {f.name}({args}) \"llvos.compute\" " ++ "{\nstart:\n"
+  return ir ++ "  %scratch = alloca i64\n"
+
+private def emitCalc (p : Program) (d : Nat) (e : Expr) (native : Bool) : String := Id.run do
+  match e with
+  | .pureOp op =>
+    let mut ir := ""
+    if let .binary k b _ y := op then
+      if native && [.shl, .ashr, .lshr].contains k then
+        ir := s!"  %safe{d} = icmp ult i{b} {y.llvm}, {b}\n" ++
+          guardIR s!"shift{d}" s!"%safe{d}" (toString Fault.shift.code)
+    return ir ++ op.emit d
+  | .intToFP signed b t x =>
+    let op := if signed then "sitofp" else "uitofp"
+    return SSA.fpResult d t s!"{op} i{b} {x.llvm} to {t.llvm}"
+  | .division signed rem b x y =>
+    let op := (if signed then "s" else "u") ++ (if rem then "rem" else "div")
+    let mut ir := ""
+    if native then
+      ir := s!"  %nz{d} = icmp ne i{b} {y.llvm}, 0\n"
+      if signed then
+        ir := ir ++ s!"  %nmin{d} = icmp ne i{b} {x.llvm}, {SSA.signBit b}\n" ++
+          s!"  %nneg{d} = icmp ne i{b} {y.llvm}, -1\n  %fits{d} = or i1 %nmin{d}, %nneg{d}\n" ++
+          s!"  %safe{d} = and i1 %nz{d}, %fits{d}\n"
+      ir := ir ++ guardIR s!"div{d}" (if signed then s!"%safe{d}" else s!"%nz{d}") (toString Fault.division.code)
+    return ir ++ s!"  %v{d} = {op} i{b} {x.llvm}, {y.llvm}\n"
+  | .call fn ty args =>
+    let name := p.functions[fn]!.name
+    let xs := args.map typed
+    if !native then return s!"  %v{d} = call {ty} {name}({joined xs})\n"
+    let actual := joined (#["ptr %budget", "ptr %scratch"] ++ xs)
+    return s!"  %call{d} = call i32 {name}({actual})\n  %ok{d} = icmp eq i32 %call{d}, 0\n" ++
+      guardIR s!"call{d}" s!"%ok{d}" s!"%call{d}" ++
+      s!"  %v{d} = load {ty}, ptr %scratch\n"
+
+private def nativeAction (p : Program) (b : Binding) (site : String) (a : Action) : String := Id.run do
+  let mut ir := ""
+  match a with
+  | .alloc d t n x =>
+    let (conv, init) := pack s!"init{d}" t x
+    ir := conv ++ s!"  %h{d} = call ptr %alloc(i64 {b.processes}, i64 {b.rank}, i64 {b.size}, " ++
+      s!"i64 {n.llvm}, i64 {init}, i64 {typeTag t}, ptr %ctx)\n"
+  | .split l r x k =>
+    ir := s!"  %h{l} = call ptr %split(ptr %ctx, ptr %h{x}, i64 {k.llvm}, ptr %second)\n" ++
+      s!"  %h{r} = load ptr, ptr %second\n"
+  | .merge d l r => ir := s!"  %h{d} = call ptr %merge(ptr %ctx, ptr %h{l}, ptr %h{r})\n"
+  | .launch d k args =>
+    for arg in args, i in [:args.size] do
+      let name := s!"{d}_{i}"
+      let (setup, scalar, handle, mode) := match arg with
+        | .slice id _ access => ("", "0", s!"%h{id}", access)
+        | .scalar ty v =>
+          let (code, x) := pack ("pack" ++ name) ty v
+          (code, x, "null", Access.scalar)
+      let reads := p.kernels[k]!.needsSnapshot i
+      ir := ir ++ put "reads" "i8" i ("read" ++ name) (if reads then "1" else "0")
+      ir := ir ++ setup ++ put "args" "i64" i ("s" ++ name) scalar ++
+        put "handles" "ptr" i ("a" ++ name) handle ++
+        put "modes" "i64" i ("m" ++ name) (toString mode.code)
+    ir := ir ++ s!"  %h{d} = call ptr %launch(ptr %ctx, ptr {p.kernels[k]!.name}, i64 {k}, " ++
+      s!"i64 {args.size}, ptr %handles, ptr %args, ptr %modes, ptr %reads)\n"
+  | .wait t => ir := s!"  call void %wait(ptr %ctx, ptr %h{t})\n"
+  | .release x => ir := s!"  call void %release(ptr %ctx, ptr %h{x})\n"
+  | .load d ty x n =>
+    ir := s!"  %word{d} = call i64 %load(ptr %ctx, ptr %h{x}, i64 {n.llvm})\n" ++ unpack d ty s!"%word{d}"
+  | .calc .. => unreachable!
+  return ir ++ s!"  %status{site} = call i32 %status(ptr %ctx)\n  %ready{site} = icmp eq i32 %status{site}, 0\n" ++
+    guardIR site s!"%ready{site}" "-1"
+
+private def nativeReturn (kind : Kind) (results : Array (Ty × Value)) (block : Nat) : String := Id.run do
+  let mut ir := ""
+  for (ty, x) in results, i in [:results.size] do
+    if kind == .helper then
+      ir := ir ++ s!"  store {ty} {val ty x}, ptr %out\n"
+    else
+      let name := s!"{block}_{i}"
+      let (conv, v) := pack ("result" ++ name) ty x
+      ir := ir ++ conv ++ put "out" "i64" i ("out" ++ name) v
+  return ir ++ "  ret i32 0\n"
+
+private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : Option Binding) :
+    String := Id.run do
+  let mut ir := match binding with
+    | none => sourceHeader p kind f
+    | some b => nativeHeader p b kind f
+  ir := ir ++ "  br label %b0\n"
+  for block in f.blocks, i in [:f.blocks.size] do
+    ir := ir ++ s!"b{i}:\n"
+    -- Give each original CFG edge a stable predecessor label even when
+    -- safety checks split a block or a helper is inlined by LLVM.
+    for phi in block.phis do ir := ir ++ phi.llvm (fun j => s!"edge{j}")
+    for m in block.moves do
+      let incoming := m.inputs.map fun (j, x) => s!"[ %h{x}, %edge{j} ]"
+      ir := ir ++ s!"  %h{m.dst} = phi ptr {String.intercalate ", " incoming}\n"
+    if binding.isSome then
+      if kind == .entry then ir := ir ++ s!"  call void %visit(ptr %ctx, i64 {i})\n"
+      else ir := ir ++ tick i
+    for a in block.body, j in [:block.body.size] do
+      match a with
+      | .calc dst e => ir := ir ++ emitCalc p dst e binding.isSome
+      | .load dst ty x n =>
+        if binding.isSome && kind == .kernel then
+          ir := ir ++ s!"  %inside{dst} = icmp ult i64 {n.llvm}, %v{x}\n" ++
+            guardIR s!"read{dst}" s!"%inside{dst}" (toString Fault.bounds.code) ++
+            s!"  %element{dst} = getelementptr {ty}, ptr %view{x}, i64 {n.llvm}\n" ++
+            s!"  %v{dst} = load {ty}, ptr %element{dst}, align 1\n"
+          continue
+        ir := ir ++ match binding with
+          | some b => nativeAction p b s!"{i}_{j}" a
+          | none => sourceAction p a
+      | _ =>
+        ir := ir ++ match binding with
+          | some b => nativeAction p b s!"{i}_{j}" a
+          | none => sourceAction p a
+    if block.exit matches .ret then
+      ir := ir ++ if binding.isSome then nativeReturn kind block.returns i else sourceReturn block.returns i
+    else
+      ir := ir ++ s!"  br label %edge{i}\nedge{i}:\n" ++ block.exit.llvm (fun j => s!"b{j}")
+  return ir ++ "}\n"
+
+def emit (p : Program) (binding : Option Binding) : String := Id.run do
+  let mut ir := if binding.isSome then "" else declarations
+  ir := ir ++ "declare float @llvm.sqrt.f32(float)\ndeclare double @llvm.sqrt.f64(double)\n"
+  for f in p.functions do ir := ir ++ emitFunction p .helper f binding
+  for f in p.kernels do ir := ir ++ emitFunction p .kernel f binding
+  return ir ++ emitFunction p .entry p.entry binding
+
+end IR
+
+def emit (p : Program) (binding : Option Binding := none) : String := IR.emit p binding
+
+end LLVOS.LLO1

@@ -1,5 +1,8 @@
 # LLVOS v0.2.0 における LLO 2 と ABI の移行方針
 
+> 旧仕様の設計資料です。[当時のソース](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096)と
+> [現行の LLO 1 仕様](llo1-llvm.md)を参照してください。
+
 **v0.2.0 で LLO 2 を採用し、LLO 1 との互換性を終了する。** 分散ソース、保存イメージ、実行時 ABI、トレースを同時に切り替える。
 旧版の判別と変換を LLO 2 の実行経路から外す。過去の実験の再現には、その実験に使った版の処理系を使う。
 
@@ -23,7 +26,7 @@ define llo @boot(i64 %seed) {
 | `i64 %seed` | 2行目で拒否 | ABI 10 の単一引数に対する制限 |
 | `i64 %seed, i1 %unused` | 受理 | ABI 11 の通常のスカラー引数として扱う |
 
-[引数の分類](../LLVOS/Boot.lean)、[構文検査](../LLVOS/Control/Parse.lean)、[保存形式](../LLVOS/Control/Template.lean)で同じ例外を扱っている。
+[引数の分類](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Boot.lean)、[構文検査](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Parse.lean)、[保存形式](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Template.lean)で同じ例外を扱っている。
 LLO 2 では両方で `%seed` を共通値として渡せる。スカラーだけに使う `i64` では 0 も有効で、領域の長さに使う引数だけに正の下限を課す。
 
 v0.1.4 の [examples](../examples) 直下の46件を `--check` と `--inspect --json` に通すと、直列27件と制御グラフ13件が ABI 9、単一引数4件が ABI 10、その他の引数付き2件が ABI 11 だった。LLO 2 ではこの4通りを一つの形式で保存する。
@@ -178,8 +181,8 @@ CPU と GPU は同じ論理プログラムを受け取る。カーネルの実�
 ## 6. 移行と合格条件
 
 1. **比較基準を保存する。** 旧版のリビジョン、実行コマンド、引数、配置、出力と再生結果を記録する。旧ソースの検査に失敗する例も残す。
-2. **言語と保存形式を一緒に切り替える。** [入力分類](../LLVOS/Input.lean)、[テンプレート](../LLVOS/Control/Template.lean)、[ビットコード](../native/Bitcode.cpp)を更新する。引数0個、単一 `i64`、複数型、直列、分岐、ループで保存と再検査を往復させる。
-3. **起動と再生を切り替える。** [MPI 起動](../native/Launch.cpp)、[ランク IR](../LLVOS/Specialize.lean)、[プラグイン](../native/PassPlugin.cpp)、[キャッシュ](../native/ObjectCache.cpp)、[トレース](../LLVOS/RankTrace.lean)を更新する。旧版、未知版、版の混在、改変した引数・演算を拒否するテストを置く。
+2. **言語と保存形式を一緒に切り替える。** [入力分類](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Input.lean)、[テンプレート](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Control/Template.lean)、[ビットコード](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Bitcode.cpp)を更新する。引数0個、単一 `i64`、複数型、直列、分岐、ループで保存と再検査を往復させる。
+3. **起動と再生を切り替える。** [MPI 起動](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/Launch.cpp)、[ランク IR](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/Specialize.lean)、[プラグイン](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/PassPlugin.cpp)、[キャッシュ](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/native/ObjectCache.cpp)、[トレース](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/LLVOS/RankTrace.lean)を更新する。旧版、未知版、版の混在、改変した引数・演算を拒否するテストを置く。
 4. **例とテストを移植する。** v0.1.4 の46件のうち28件に旧要素起動が計50か所ある。移植後は各 PID の出力順とビット列、借用範囲、通信量を比較する。コンパイラが割り当てた旧サイト番号は比較対象から外す。新しい実行ごとにトレースを採り直し、同じ版の検査器で再生する。
 5. **旧経路を削除する。** 旧イメージの復元、ABI 10 の特例、旧スカラー構文、旧起動の分岐、過去のトレース候補の探索を削除する。旧版を実行する互換モードは提供しない。
 
@@ -189,7 +192,7 @@ v0.2.0 の公開には [#42](https://github.com/MGYamada/llvos-project/issues/42
 同じ LLO 2 プログラムを参照実行、CPU ネイティブ実行、NVPTX 必須の実機実行で比較する。
 GPU でサポートするカーネルの範囲を明記し、必須経路を使えない場合は全ランクが協調して停止する。
 
-移植の基準に [device-split.llo](../examples/device-split.llo) を使う。右側のスライスは要素255から始まり、
+移植の基準に [device-split.llo](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/examples/device-split.llo) を使う。右側のスライスは要素255から始まり、
 先頭3要素の値は 255、256、257 になる。カーネルに渡す `%dst.base` はスライスの起点であり、ランクの分割境界を動かしても変わらない。
 各スレッドの `%index` はスライス先頭からの距離であり、ランクやブロックの先頭で 0 に戻さない。
 

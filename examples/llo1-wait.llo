@@ -1,0 +1,26 @@
+llo 1
+
+define kernel @twice(&mut [i64] %data) {
+  %old = load i64 %data, %index
+  %v = mul i64 %old, 2
+  ret i64 %v
+}
+
+define kernel @bad(&mut [i64] %data) {
+  %v = load i64 %data, %data.len
+  ret i64 %v
+}
+
+define llo @run(&mut [i64] %a, &mut [i64] %b, i1 %first) system %size {
+  %good = launch @twice(%a)
+  %fail = launch @bad(%b)
+  br i1 %first, label %ab, label %ba
+ab:
+  wait %good
+  wait %fail
+  ret void
+ba:
+  wait %fail
+  wait %good
+  ret void
+}

@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.Reader
+import LLVOS.ABI
 import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Printer
 
@@ -53,8 +54,9 @@ private def linked (dir : FilePath) : IO (Array Check) := do
   try
     let [abi, llvm, llvmPath, mpi, mpiPath, library] ← probe runner #["--llvos-probe"]
       | throw <| IO.userError "incompatible runtime probe"
+    let versions := s!"{ABI.generation} {ABI.runtime} {ABI.image} {ABI.trace}"
     return #[
-      check "adapter" runner (abi == toString adapterVersion) s!"ABI {abi}" reinstall,
+      check "LLO versions" runner (abi == versions) s!"Generation Runtime Image Trace = {abi}" reinstall,
       check "LLVM library" llvmPath (llvm == llvmVersion) llvm runtimeFix,
       check "MPI library" mpiPath (mpi == "5.0") s!"MPI {mpi}, {library}" runtimeFix]
   catch e =>
@@ -101,7 +103,7 @@ private def linkChecks (config : FilePath) : IO (Array Check) := do
     let fix := s!"Use the Lean {Lean.versionString} compiler and its matching leanc."
     let mut result := #[← executable "lean" lean fix (·.startsWith s!"Lean (version {Lean.versionString},"),
                         ← executable "leanc" leanc fix]
-    for lib in ["libllvos_runtime.a", "libllvos_LLVOS.a", "libllvos_FinSystem.a", "libllvos_CoTangent.a"] do
+    for lib in ["libllo1_cpu.a", "libllvos_LLVOS.a"] do
       let some path := args.find? (fun a => (FilePath.mk a).fileName == some lib) | do
         result := result.push (check lib config false "absent from link configuration" sdk)
         continue
@@ -110,7 +112,7 @@ private def linkChecks (config : FilePath) : IO (Array Check) := do
     let mut libraries := 0
     for arg in args do
       unless arg.startsWith "/" do continue
-      if (FilePath.mk arg).fileName.any (·.startsWith "libllvos_") then continue
+      if (FilePath.mk arg).fileName.any (fun name => name.startsWith "libllvos_" || name == "libllo1_cpu.a") then continue
       libraries := libraries + 1
       unless ← file arg do
         result := result.push (check "link dependency" arg false "missing"
@@ -124,16 +126,16 @@ private def toolChecks (config : FilePath) (profile : String) : IO (Array Check)
   let root := config.parent.getD "."
   let bin := root / "bin"
   let driver := bin / "llvos-driver"
-  let tool := bin / "llvos-tool"
+  let tool := bin / "llvos-import"
   let dev := profile == "sdk"
   let mut items := #[]
   let mut stock : Option FilePath := none
   try
     let [llvm, path] ← probe tool #["--llvos-probe"] | throw <| IO.userError "incompatible reader probe"
     stock := some path
-    items := items.push (check "llvos-tool" tool (llvm == llvmVersion) s!"LLVM {llvm}" reinstall)
+    items := items.push (check "llvos-import" tool (llvm == llvmVersion) s!"LLVM {llvm}" reinstall)
   catch e =>
-    items := items.push (check "llvos-tool" tool false e.toString reinstall)
+    items := items.push (check "llvos-import" tool false e.toString reinstall)
   let parent := root.parent.getD "."
   let publicBin := if root.fileName == some "llvos" && parent.fileName == some "lib" then
       (parent.parent.getD ".") / "bin"
@@ -146,6 +148,8 @@ private def toolChecks (config : FilePath) (profile : String) : IO (Array Check)
       let expected ← IO.FS.realPath driver
       items := items.push (check name path (resolved == expected) resolved.toString fix)
     catch e => items := items.push (check name path false e.toString fix)
+  let runner := publicBin / "llvos-image"
+  items := items.push (check "llvos-image" runner (← file runner) "standalone runner" reinstall)
   if profile == "runtime" then return items
   if dev then
     if let some dir := stock then items := items ++ (← llvmTools dir true)
@@ -154,11 +158,11 @@ private def toolChecks (config : FilePath) (profile : String) : IO (Array Check)
     let library := if installed then prefixDir / "lib" / "libllvos_check.a" else root / "libllvos_check.a"
     items := items.push (check "libllvos_check.a" library (← archive library) "checking API v1" sdk)
     let plugin := root / "LLVOSPass.so"
-    items := items.push (check "LLVOSPass.so" plugin (← file plugin) s!"rank ABI {adapterVersion}" sdk)
+    items := items.push (check "LLVOSPass.so" plugin (← file plugin) s!"entry {ABI.entry}" sdk)
     if installed then
-      for header in ["check.h", "check.hpp"] do
+      for header in ["check.h", "check.hpp", "llo1.h", "LLO1ABI.h"] do
         let path := prefixDir / "include" / "llvos" / header
-        items := items.push (check header path (← file path) "checking API v1" sdk)
+        items := items.push (check header path (← file path) "installed header" sdk)
     items := items.push (← executable "llvos-lsp" (publicBin / "llvos-lsp") sdk (· == "llvos-lsp 1"))
     let file := config.withExtension "llvm"
     try
@@ -186,8 +190,8 @@ public def usage := "llvos doctor [--profile sdk|runtime|source|application] [--
 public def report (args : List String) (version : String) : IO (String × Bool) := do
   if args == ["--help"] || args == ["-h"] then
     return (usage ++ "\n  sdk (default)   build, link and run programs\n" ++
-      "  runtime         run distributed bitcode\n" ++
-      "  source          run mixed source on this node\n" ++
+      "  runtime         run checked Images and direct .llo programs\n" ++
+      "  source          compile and check source on this node\n" ++
       "  application     check runtime libraries for applications from this build", true)
   let json := args.getLast? == some "--json"
   let profile ← match (if json then args.dropLast else args) with

@@ -1,0 +1,13 @@
+llo 1
+
+define kernel @contribute(&reduce(add) [i64] %sum, &reduce(mul) [i64] %product, i64 %x) {
+  ret i64 %x, i64 %x
+}
+
+define llo @run(&mut [i64] %sum, &mut [i64] %product) system %size {
+  %a = launch @contribute(%sum, %product, 3)
+  %b = launch @contribute(%sum, %product, 4)
+  wait %b
+  wait %a
+  ret void
+}

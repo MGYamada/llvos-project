@@ -1,6 +1,6 @@
 # Checking LLVOS programs from other tools
 
-Install the [native toolchain](toolchain.md#installing-and-checking-dependencies)
+Install the [native toolchain](../README.md#install-and-check-the-tools)
 with its Runtime and SDK components. Keep the directory layout intact.
 `llvos doctor --profile sdk --json` checks the tools, headers, library
 and plugin. [Installation tests](../tests/sdk_clients.py) move the
@@ -50,7 +50,7 @@ For a buffer, call `llvos_check_buffer(executable, bytes, length, argc, args)`.
 Inputs are borrowed for the duration of the call. Zero arguments request
 a structural check. To supply values, pass one complete
 `--llvos-arg=NAME=VALUE` string per input. Use the declared types and
-[ranges](control.md#boot-parameters).
+[array and scalar formats](llo1-llvm.md#external-arrays).
 
 * A non-null handle owns an immutable, NUL-terminated UTF-8 report.
   Its byte length excludes the terminator. Dispose of the handle once.
@@ -85,7 +85,7 @@ commands from the client directory.
 ```sh
 cmake -S . -B build -DCMAKE_PREFIX_PATH="$prefix"
 cmake --build build
-sample="$prefix/share/llvos/examples/parameters.llo"
+sample="$prefix/share/llvos/examples/llo1-reverse.llo"
 build/check-file "$prefix/bin/llvos" "$sample"
 build/check-buffer "$prefix/bin/llvos" < "$sample"
 ```
@@ -115,28 +115,23 @@ do not trigger spurious missing-value errors.
 Use stock `opt` from the same LLVM **23.1.7** build and C++ ABI used by
 the SDK. The module exports `llvmGetPassPluginInfo`. LLVM checks its
 plugin API version on load. The version string includes the LLVM release
-and the rank ABI. Keep `LLVOSPass.so` beside its installed toolchain on
+and the generated rank entry name. Keep `LLVOSPass.so` beside its installed toolchain on
 both macOS and Linux. Use a fresh directory for the example.
 
 ```sh
 work=$(mktemp -d)
-sample="$prefix/share/llvos/examples/device.llo"
+sample="$prefix/share/llvos/examples/llo1-step.llo"
 plugin="$prefix/lib/llvos/LLVOSPass.so"
 opt="$("$LLVM_CONFIG" --bindir)/opt"
-"$prefix/bin/llvos-as" "$sample" -o "$work/job.bc"
-"$opt" -load-pass-plugin="$plugin" -passes=llvos-jit-o2,verify \
-  "$work/job.bc" -o "$work/fast.bc"
-"$prefix/bin/llvos" --emit-llvm "$work/fast.bc" 2 0 --llvos-arg=N=513 > "$work/rank.ll"
+"$prefix/bin/llvos" --emit-llvm "$sample" 2 0 > "$work/rank.ll"
 "$opt" -load-pass-plugin="$plugin" -passes=llvos-kernels,verify \
   "$work/rank.ll" -S -o "$work/after.ll"
 ```
 
-| Pass | Required input | Change |
-| --- | --- | --- |
-| `llvos-jit-o2` | Distributed carrier from `llvos-as` or `llvos-link` | Rechecks the image with the installed checker, updates its O2 policy byte and verifies the result. The output can be launched and replayed. |
-| `llvos-kernels` | Specialized rank IR with `!llvos.rank` for ABI 12 and LLVM 23.1.7 | Applies InstCombine and SimplifyCFG to internal numeric worker, range, edge, stencil and slice kernel definitions. Leaves `llvos_entry` unchanged. Rejects indirect calls and calls outside the supported kernels and LLVM intrinsics. |
-
-Rank IR is a projection for a particular placement. The second pass
-produces LLVM IR for analysis and further compilation. Launch the
-carrier to run a distributed job. The metadata is a stage check. Only
-load native plugins and process native code from a trusted toolchain.
+The [`llvos-kernels` pass](../native/PassPlugin.cpp) checks for the lowered
+entry and runs InstCombine and SimplifyCFG on internal functions marked
+`llvos.compute`. Calls within those functions must target another such
+function or an LLVM intrinsic. The pass preserves the entry's callback
+and wait order, then verifies the transformed module. Use the rank IR for
+analysis or further compilation. For MPI execution, launch the original
+source, an Image or an [embedded program](llo1-llvm.md#distribution-and-replay).

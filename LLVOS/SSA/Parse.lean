@@ -9,13 +9,6 @@ public section
 namespace LLVOS.SSA.Text
 open Parser (Line)
 
-/-- LLO and LLVM IR share the numeric SSA grammar, with different names
-    for the IEEE formats. Do not extend the LLVM reader's vocabulary. -/
-def numericToken : String → String
-  | "f32" => "float"
-  | "f64" => "double"
-  | other => other
-
 abbrev Names := Std.HashMap String Nat
 
 structure Block where
@@ -136,15 +129,8 @@ def predicate? : String → Option Predicate
   | "slt" => some .slt | "sle" => some .sle | "sgt" => some .sgt | "sge" => some .sge
   | _ => none
 
-def scalar (op : String) : Bool :=
-  (binary? op).isSome || (Parser.fpOp? op).isSome ||
-    ["icmp", "select", "zext", "trunc", "sext", "fcmp", "sqrt", "uitofp", "fpext", "fptrunc"].contains op
-
 def expr (regs : Names) (rhs : List String) : Except Diagnostic Expr := do
   match rhs with
-  | ["sqrt", ty, x] =>
-    let t ← floatType ty
-    return .sqrt t (← scalarValue regs t x)
   | ["fcmp", pred, ty, a, ",", b] =>
     let some p := fpPredicate? pred | throw <| diagnostic .unknownInstruction s!"unsupported fcmp predicate {pred}"
     let t ← floatType ty
@@ -207,8 +193,6 @@ private def casesOf (lbl : Names) (ty : String) (bits : Nat) :
 
 def terminator (regs lbl : Names) (ws : List String) : Except Diagnostic Exit := do
   match ws with
-  | ["ret", "void"] => return .ret none
-  | ["ret", "i64", x] => return .ret (some (← value regs 64 x))
   | ["br", "label", d] => return .jump (← lookup lbl d)
   | ["br", "i1", x, ",", "label", t, ",", "label", f] =>
     return .branch (← value regs 1 x) (← lookup lbl t) (← lookup lbl f)
@@ -216,51 +200,5 @@ def terminator (regs lbl : Names) (ws : List String) : Except Diagnostic Exit :=
     let b ← width ty
     return .switch b (← value regs b x) (← lookup lbl d) (← casesOf lbl ty b cs).toArray
   | _ => throw <| diagnostic .malformedInstruction s!"invalid terminator: {String.intercalate " " ws}"
-
-def defineName (regs lbl : Names) (dst : String) : Except Diagnostic Names := do
-  unless dst.startsWith "%" && dst != "%" do throw <| diagnostic .invalidIdentifier s!"expected %name, got {dst}"
-  if regs.contains dst || lbl.contains dst then throw <| diagnostic .duplicateName s!"duplicate SSA name {dst}" [dst]
-  return regs.insert dst regs.size
-
-/-- LLVM has already parsed and verified the containing module. Rebuild
-    only our closed, effect-free set of numeric operations and check it
-    again, so a decoded worker never trusts the optimizer or source text. -/
-def worker (arg : String) (input output : ScalarType) (bs : Array Block)
-    (checkAttributes : Names → Graph → Except Diagnostic Unit := fun _ _ => pure ()) :
-    Except Diagnostic Worker := do
-  let lbl ← labels bs
-  let mut regs ← defineName {} lbl arg
-  for b in bs do
-    for l in b.body do
-      let dst :: "=" :: _ := l.words |
-        throw <| syntaxAt l s!"side effects are not allowed in a worker: {l.words.headD ""}"
-      regs ← l.check <| defineName regs lbl dst
-  let mut g : Graph := #[]
-  for b in bs do
-    let mut phis := #[]
-    let mut code := #[]
-    for l in b.body do
-      let dst :: "=" :: rhs := l.words | throw <| syntaxAt l "expected computation"
-      if let "phi" :: ty :: xs := rhs then
-        unless code.isEmpty do throw <| syntaxAt l "phi must precede all other instructions"
-        phis := phis.push (← l.check (phi regs lbl dst ty xs))
-      else
-        let e ← l.check (expr regs rhs)
-        if !legal false e then
-          if let .binary _ bits _ _ := e then
-            if let [op, ty, x, ",", y] := rhs then
-              let d := Parser.shiftError dst op ty x y bits
-              throw { d with reason := s!"in block {b.name}, {d.reason}" }
-        code := code.push (← lookup regs dst, e)
-    let term ← b.term.check <| match b.term.words with
-      | ["ret", ty, v] => do
-        unless ty == output.llvm do throw <| diagnostic .typeMismatch "incorrect worker return type"
-        return Exit.ret (some (← scalarValue regs output v))
-      | _ => terminator regs lbl b.term.words
-    g := g.push ⟨phis, code, term⟩
-  discard <| (validate g false input output).mapError (diagnostic .invalidArgument ·)
-  -- Source promises can be discharged only while SSA names are still available.
-  checkAttributes regs g
-  return { Worker.identity with graph? := some g, input, output }
 
 end LLVOS.SSA.Text

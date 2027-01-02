@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 from llvm_input import HELLO, INVALID, MODULES
-from native import check
+from support import check
 
 
 def main(tools, stock):

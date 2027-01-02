@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from native import ROOT, check, run
+from support import ROOT, check, run
 
 
 CLI = ROOT / ".lake/build/bin/llvos"
@@ -31,6 +31,9 @@ exit:
 MODULES = [
     HELLO,
     '',
+    '; @llvos.launch is only an example\n' 'define i32 @main() { ret i32 0 }\n',
+    '@s = constant [11 x i8] c"@llvos.wait"\n'
+    'define i32 @main() { ret i32 0 }\n',
     'source_filename = "first\ndefine llo @boot() {\n}"\ndefine i32 @main() { ret i32 0 }\n',
     'target datalayout = "e-p:64:64-i64:64"\n@x = global [2 x i64] [i64 1, i64 2]\n'
     '@alias = alias [2 x i64], ptr @x\n'
@@ -88,8 +91,7 @@ def main(config, llvm, cc):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         check_host_bitcode(root, llvm, env)
-        generated, _ = run([CLI, "--emit-llvm", ROOT / "examples/memory.llo", 2, 0], env=env)
-        for source in [*MODULES, *INVALID, generated]:
+        for source in [*MODULES, *INVALID]:
             for ext in (".ll", ".llo"):
                 path = root / ('input "quoted"' + ext)
                 path.write_text(source)
@@ -149,40 +151,45 @@ def main(config, llvm, cc):
         result = json.loads(out)
         check(result["status"] == "error" and "LLVM_CONFIG" in result["diagnostics"][0]["message"],
               result)
-        for name in ("memory", "control-loop", "decision", "field-loop"):
-            run([CLI, "--check", ROOT / "examples" / (name + ".llo")], env=missing)
-        typo = """define i64 @inc(i64 %x) {
-  %y = addd i64 %x, 1
-  ret i64 %y
-}
-define llo @boot() {
-  %t = spawn @inc(i64 %pid) on all
-  wait %t
-  ret void
-}
-"""
-        src.write_text(typo)
+        # Only .llo sources carry distributed definitions. Host checking
+        # cannot accidentally revive a distributed bitcode container.
+        step = ROOT / "examples/llo1-step.llo"
+        for mode in (["--emit-llo-ir", step], ["--emit-llvm", step, 2, 0]):
+            generated, _ = run([CLI, *mode], env=env)
+            src.write_text(generated)
+            bc = src.with_suffix(".bc")
+            run([llvm / "llvm-as", src, "-o", bc])
+            run([llvm / "opt", "-passes=verify", bc, "-disable-output"])
+            for path in (src, bc, src.with_suffix(".llo")):
+                if path.suffix == ".llo":
+                    path.write_text(generated)
+                _, err = run([CLI, "--check", path], env=env, success=False)
+                check("original .llo file" in err, err)
+                run([CLI, "--run-ref", path, 1], env=env, success=False)
+                run([CLI, path, "-o", root / "invalid"], env=env, success=False)
+        # Classification uses the spelling resolved by LLVM. Raw text,
+        # disassembled bitcode and renamed modules must agree.
+        for reserved in ['declare void @"llvos.wait"(ptr)',
+                         r'declare void @"\6C\6Cvos.wait"(ptr)',
+                         'define i32 @f() "llvos.entry" { ret i32 0 }',
+                         'define i32 @f(ptr "llvos.borrow"="mut" %x) { ret i32 0 }',
+                         '@llvos_embedded_v1_1 = constant [1 x i8] zeroinitializer']:
+            src.write_text(reserved + "\n")
+            run([llvm / "llvm-as", src, "-o", bc])
+            for path in [src, bc]:
+                _, err = run([CLI, "--check", path], env=env, success=False)
+                check("original .llo file" in err, err)
+        src.write_text(step.read_text())
         for settings in (env, missing):
             out, _ = run([CLI, "--check", src, "--json"], env=settings, success=False)
-            result = json.loads(out)
-            diag, = result["diagnostics"]
-            check(result["status"] == "rejected" and diag["code"] == "unknown-instruction"
-                  and diag["line"] == 2 and "addd" in diag["message"]
-                  and "'add', 'sub'" in diag["suggestion"], result)
-            _, err = run([CLI, "--check", src], env=settings, success=False)
-            check("line 2" in err and "addd" in err and diag["suggestion"] in err, err)
-        src.write_text(typo.replace("addd", "shl"))
-        run([CLI, "--check", src], env=env)
-        out, _ = run([CLI, "--check", src, "--json"], env=missing, success=False)
-        check(json.loads(out)["status"] == "error" and "LLVM_CONFIG" in out, out)
-        # Keep LLVM diagnostics at their original line despite extension lines before them.
-        src.write_text("system @s = ring 1\n\ndefine i64 @bad() { ret i32 1 }\n"
-                       "define llo @boot() {\nret void\n}\n")
-        out, _ = run([CLI, "--check", src, "--json"], env=env, success=False)
-        check(json.loads(out)["diagnostics"][0]["line"] == 3, out)
-        src.write_text("define llo @boot() {\nwait %bad\nret void\n}\n")
-        out, _ = run([CLI, "--check", src, "--json"], success=False, env=env)
+            diag, = json.loads(out)["diagnostics"]
+            check(diag["code"] == "input-error" and ".llo" in diag["message"], diag)
+        bad = root / "bad.llo"
+        bad.write_text(step.read_text().replace("wait %t", "wait %bad"))
+        out, _ = run([CLI, "--check", bad, "--json"], env=missing, success=False)
         check(json.loads(out)["diagnostics"][0]["code"] == "unknown-ticket", out)
+        out, _ = run([CLI, "--check", step, "--json"], env=missing, success=False)
+        check(json.loads(out)["status"] == "error" and "LLVM_CONFIG" in out, out)
     print("Checked .ll/.llo/.bc parity, IR preservation, diagnostics and host execution")
 
 

@@ -1,8 +1,11 @@
 # LLVOS の設計を MPI 5.0 の全手続きと照合する
 
+> 旧仕様の設計資料です。[当時のソース](https://github.com/MGYamada/llvos-project/tree/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096)と
+> [現行の LLO 1 仕様](llo1-llvm.md)を参照してください。
+
 **結論**　`Fin N → LLVM.Module` を初期配置の出力型として残す。特殊化の前に、どの通信をどの相手とどの順で行い、どの資源をいつ返すかを表す共通の中間表現を置く。所有権の対象にはバッファのほか、照合済みのメッセージ、操作の完了を確認する責任、通信に参加する権利と義務、JITコードへの参照を含める。
 
-対象は `.llo → a.out → mpirun -np N ./a.out` という設計案と [最初の実験](../concept/RankJIT.cpp)。利用者は従来どおり N だけで起動できる。以下は設計レビューであり、実装済み機能や形式証明の一覧ではない。
+対象は `.llo → a.out → mpirun -np N ./a.out` という設計案と [最初の実験](https://github.com/MGYamada/llvos-project/blob/c512bcd2efc8fc40765e31e9ea8f1e71a79c7096/concept/RankJIT.cpp)。利用者は従来どおり N だけで起動できる。以下は設計レビューであり、実装済み機能や形式証明の一覧ではない。
 
 ## 何を数えたか
 

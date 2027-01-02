@@ -7,7 +7,7 @@ import shutil
 import sys
 import tempfile
 
-from native import ROOT, check, rows, run
+from support import ROOT, check, run
 import sdk_clients
 
 
@@ -65,11 +65,20 @@ def main(cmake, build, llvm, mpi):
         text, _ = invoke("llvos", "doctor", "--help")
         check("--profile" in text and "application" in text, text)
         invoke("llvos", "doctor", "--profile", "unknown", success=False, expected_exit=1)
-        check(report["adapter"]["detail"] == "ABI 12" and report["LLVM library"]["detail"] == "23.1.7"
+        check(report["LLO versions"]["detail"] == "Generation Runtime Image Trace = 1 1 1 1" and report["LLVM library"]["detail"] == "23.1.7"
               and report["MPI library"]["detail"].startswith("MPI 5.0"), report)
         check(all(Path(report[name]["path"]).is_relative_to(prefix)
-                  for name in ("llvos", "llvos-lli", "llvos-as", "llvos-link", "llvos-tool", "libllvos_runtime.a")), report)
+                  for name in ("llvos", "llvos-lli", "llvos-as", "llvos-link", "llvos-import", "llvos-image", "libllo1_cpu.a")), report)
         sdk_clients.exercise(cmake, cwd, prefix, llvm, mpi, clean, invoke)
+        # The compiler, standalone runner and embedding config must work
+        # after the installation has moved, including paths with spaces.
+        step = prefix / "share/llvos/examples/llo1-step.llo"
+        image, embedded = cwd / "step.image", cwd / "step program"
+        invoke("llvos", "--emit-image", step, "-o", image)
+        invoke("llvos", "--embed-image", image, "-o", embedded)
+        for program in [[tools / "llvos-image", image], [embedded]]:
+            out, _ = invoke(mpi, "-n", 3, *program)
+            check(out == "4\n", out)
         text, err = invoke("llvos", "doctor", "--profile", "runtime")
         check(not err and "runtime  ok" in text and "5.0" in text, text)
         doctor("source")
@@ -93,30 +102,35 @@ def main(cmake, build, llvm, mpi):
         (override / "llvm-dis").write_text("#!/bin/sh\nprintf 'LLVM version 23.1.70\\n'\n")
         doctor("source", env=source_env, failure="llvm-dis")
 
-        src = prefix / "share/llvos/examples/profile.llo"
-        ir, marker, entry = src.read_text().partition("define llo")
-        (cwd / "entry.llo").write_text(marker + entry)
-        (cwd / "worker.ll").write_text(ir)
-        invoke("llvos-link", "entry.llo", "worker.ll", "-o", "linked.bc")
-        invoke("llvos", "--check", "linked.bc", "--llvos-arg=N=256")
-        flag = "--llvos-arg=N=512"
-        bc, fast, exe = (cwd / file for file in ("input.bc", "fast.bc", "app"))
-        invoke("llvos-as", src, "-o", bc)
-        invoke("llvos-opt", "-O2", bc, "-o", fast)
-        ir, _ = invoke("llvos-dis", fast, "-o", "-")
-        check("LLVOS|1|T|2|" in ir, ir[:200])
-        invoke("llvos", "--check", fast, flag)
-        ref, _ = invoke("llvos", "--run-ref", fast, 3, flag)
-        check([v for _, v in rows(ref)[0, 0]] == ["f0x40a544ec3a9a7344", "f0x40b37d82b2245ead"], ref)
+        check({p.name for p in lib.glob("*.a")} == {"libllo1_cpu.a", "libllvos_LLVOS.a"}, lib)
+        check(not (lib / "bin/llvos-tool").exists(), lib)
+        for example in step.parent.glob("*.llo"):
+            check(example.read_text().startswith("llo 1\n"), example)
+            invoke("llvos", "--check", example)
+        src = cwd / "entry.llo"
+        src.write_text(step.read_text().replace("add i64 %index, 1", "call i64 @twice(i64 %index)"))
+        helper = cwd / "helper.ll"
+        helper.write_text("define i64 @twice(i64 %x) {\n  %v = mul i64 %x, 2\n  ret i64 %v\n}\n")
+        bc, job, exe = (cwd / file for file in ("helper.bc", "linked.image", "app"))
+        invoke("llvos-as", helper, "-o", bc)
+        invoke("llvos-opt", "-passes=verify", bc, "-disable-output")
+        check("define i64 @twice" in invoke("llvos-dis", bc, "-o", "-")[0], bc)
+        invoke("llvos-link", bc, src, "-o", job)
+        invoke("llvos", "--check-image", job)
+        flag = f"--link-llvm={bc}"
+        ref, _ = invoke("llvos", "--run-ref", src, 3, flag)
+        check(ref == "6\n", ref)
         launch = [mpi, "-n", 3]
         capture = root / "dump"
-        capture.mkdir()
-        out, _ = invoke(*launch, "llvos-lli", "--llvos-broadcast", flag, fast,
-                        env=dict(clean, LLVOS_JIT_DUMP=str(capture)))
-        check(rows(out) == rows(ref), out)
-        report, _ = invoke("llvos", "--inspect", fast, 3, 1, "--jit-dump", capture, flag, "--json")
-        check(json.loads(report)["observation"]["policy"] == "O2", report)
-        invoke("llvos", fast, "-o", exe, limit=90)
+        out, _ = invoke(*launch, "llvos-lli", "--llvos-broadcast", flag, src)
+        check(out == ref, out)
+        report, _ = invoke("llvos", "--inspect", job, 3, 1, "--jit-dump", capture, "--json")
+        doc = json.loads(report)
+        check(doc["functions"][0]["name"] == "@twice" and doc["processes"] == 2 and
+              doc["rank"] == 1 and doc["symbol"] == "llvos_entry_v1_1", report)
+        for file in ["source.ll", "rank.ll", "rank-O2.ll"]:
+            invoke(llvm / "opt", "-passes=verify", "-disable-output", capture / file)
+        invoke("llvos", "--embed-image", job, "-o", exe, limit=90)
         # Ordinary LLVM still uses the configured tools, including llc for linking.
         ordinary = cwd / "ordinary.ll"
         ordinary.write_text("define i32 @main() { ret i32 7 }\n")
@@ -124,19 +138,19 @@ def main(cmake, build, llvm, mpi):
         invoke(cwd / "host", success=False, expected_exit=7)
 
         # A missing local archive must not silently fall back to the build.
-        archive = lib / "libllvos_runtime.a"
+        archive = lib / "libllo1_cpu.a"
         archive.rename(cwd / archive.name)
         doctor(failure=archive.name)
-        invoke("llvos", bc, "-o", cwd / "missing", success=False)
+        invoke("llvos", step, "-o", cwd / "missing", success=False)
         check(not (cwd / "missing").exists(), "linked despite missing runtime archive")
         archive.write_bytes(b"this is not an archive")
         doctor(failure=archive.name)
         (cwd / archive.name).rename(archive)
-        tool = lib / "bin/llvos-tool"
+        tool = lib / "bin/llvos-import"
         tool.rename(cwd / tool.name)
-        doctor("runtime", failure="llvos-tool")
+        doctor("runtime", failure="llvos-import")
         doctor("application")
-        invoke("llvos", "--check", fast, success=False)
+        invoke("llvos", "--check", src, flag, success=False)
         (cwd / tool.name).rename(tool)
         frontend = lib / "bin/llvos-cli"
         frontend.rename(cwd / frontend.name)
@@ -147,14 +161,14 @@ def main(cmake, build, llvm, mpi):
         doctor("application", failure="llvos-run")
         run_tool.write_text("#!/bin/sh\nprintf '9\\n22.0.0\\nold-llvm\\n4.1\\nold-mpi\\nold-mpi-version\\n'\n")
         run_tool.chmod(0o700)
-        versions = doctor("application", failure="adapter")
+        versions = doctor("application", failure="LLO versions")
         check({k for k, v in versions.items() if v["status"] == "error"} ==
-              {"adapter", "LLVM library", "MPI library"}, versions)
+              {"LLO versions", "LLVM library", "MPI library"}, versions)
         (cwd / run_tool.name).rename(run_tool)
         # The application can run even while the entire SDK is absent.
         prefix.rename(staged)
-        out, _ = invoke(*launch, exe, flag)
-        check(rows(out) == rows(ref), out)
+        out, _ = invoke(*launch, exe)
+        check(out == ref, out)
         print("Relocated SDK, LLVM aliases, rank dumps, independent application and diagnostics passed", flush=True)
 
         invoke(*cmd, prefix, "--component", "Runtime")
@@ -164,9 +178,11 @@ def main(cmake, build, llvm, mpi):
         doctor("runtime", env=missing)
         doctor("source", failure="source reader", env=missing)
         doctor(failure="link configuration")
-        out, _ = invoke(*launch, "llvos-lli", "--llvos-per-rank", flag, fast, env=missing)
-        check(rows(out) == rows(ref), out)
-        print("Runtime-only install accepts bitcode without external LLVM tools or SDK", flush=True)
+        out, _ = invoke(*launch, "llvos-lli", "--llvos-per-rank", flag, src, env=missing)
+        check(out == ref, out)
+        out, _ = invoke(*launch, "llvos-image", job, env=missing)
+        check(out == ref, out)
+        print("Runtime-only install accepts source and Images without external LLVM tools", flush=True)
 
 
 if __name__ == "__main__":

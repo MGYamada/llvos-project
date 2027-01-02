@@ -1,7 +1,0 @@
-define llo @boot() {
-  %workers = spawn @square(i64 %rank) on all
-  %leader = spawn @square(i64 %size) on 0
-  wait %leader
-  wait %workers
-  ret void
-}

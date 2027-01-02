@@ -15,13 +15,13 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
-from native import check, rows
+from support import check
 
 
 def measure(args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("LLVOS_")}
     tools, stock = args.tools.resolve(), args.llvm.resolve()
-    source = ROOT / "examples/llvm-worker.llo"
+    source = ROOT / "examples/llo1-step.llo"
     ranks = args.ranks
 
     def call(argv, expected=0, timing=False, cache=None):
@@ -56,7 +56,7 @@ def measure(args):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         host = root / "host.ll"
-        host.write_text(source.read_text().split("define llo ")[0])
+        host.write_text("define i32 @main() { ret i32 10 }\n")
         bc, optimized = root / "host.bc", root / "host-o2.bc"
 
         def pipeline(assembler, optimizer, interpreter):
@@ -70,20 +70,20 @@ def measure(args):
         optimizer, interpreter = tools / "llvos-opt", tools / "llvos-lli"
         sample("llvm", lambda: pipeline(stock / "llvm-as", stock / "opt", stock / "lli"))
         sample("llvos_cli", lambda: pipeline(tools / "llvos-as", optimizer, interpreter))
-        module, binary = root / "program.bc", root / "program"
+        module, binary = root / "program.image", root / "program"
         baseline = args.baseline or root / "default"
         if not args.baseline:
             call([tools / "llvos", source, "-o", baseline])
         meta["baseline_sha256"] = hashlib.sha256(baseline.read_bytes()).hexdigest()
-        call([optimizer, "-O2", source, "-o", module])
-        call([tools / "llvos", module, "-o", binary])
-        reference = rows(call([tools / "llvos", "--run-ref", source, ranks])[1])
-
-        meta["bc_bytes"] = module.stat().st_size
+        call([tools / "llvos", "--emit-image", source, "-o", module])
+        call([tools / "llvos", "--embed-image", module, "-o", binary])
+        reference = call([tools / "llvos", "--run-ref", source, ranks])[1]
+        check(reference == "4\n", reference)
+        meta["image_bytes"] = module.stat().st_size
 
         def launch(command, timed=True, cache=None):
             elapsed, out, err = call([args.mpiexec, "-n", ranks, *command], timing=timed, cache=cache)
-            check(rows(out) == reference, out)
+            check(out == reference, out)
             phases, states = {}, {}
             if timed:
                 for line in err.splitlines():
@@ -104,11 +104,12 @@ def measure(args):
         sample("embedded_default", lambda: launch([baseline], not args.baseline))
         sample("source", lambda: launch([interpreter, source]))
         sample("source_broadcast", lambda: launch([interpreter, "--llvos-broadcast", source]))
-        sample("bc_o2", lambda: launch([interpreter, module]))
-        sample("bc_o2_broadcast", lambda: launch([interpreter, "--llvos-broadcast", module]))
-        sample("embedded_o2", lambda: launch([binary]))
-        sample("bc_o2_cached", lambda: launch([interpreter, module], cache=root / "objects"))
-        cached = record["series"]["bc_o2_cached"]
+        runner = tools / "llvos-image"
+        sample("image_o0", lambda: launch([runner, module, "-O0"]))
+        sample("image_o2", lambda: launch([runner, module, "-O2"]))
+        sample("embedded_o2", lambda: launch([binary, "-O2"]))
+        sample("image_o2_cached", lambda: launch([runner, module, "-O2"], cache=root / "objects"))
+        cached = record["series"]["image_o2_cached"]
         check(set(cached["first"]["cache"].values()) == {"miss"}, cached)
         check(all(set(r["cache"].values()) == {"hit"} for r in cached["repetitions"]), cached)
         for series in record["series"].values():
@@ -130,7 +131,7 @@ if __name__ == "__main__":
     parser.add_argument("--linking", choices=["shared", "static"], required=True)
     parser.add_argument("--ranks", type=int, default=3)
     parser.add_argument("--samples", type=int, default=5)
-    parser.add_argument("--baseline", type=Path, help="pre-change executable built from examples/llvm-worker.llo")
+    parser.add_argument("--baseline", type=Path, help="pre-change executable built from examples/llo1-step.llo")
     args = parser.parse_args()
     if min(args.samples, args.ranks) < 1:
         parser.error("samples and ranks must be positive")
