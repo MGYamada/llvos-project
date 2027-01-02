@@ -29,7 +29,7 @@ def Definition.name (d : Definition) : String := d.header[2]?.getD ""
 /-- Compute the selected entry's transitive closure before assigning kernel
     and function indices. Canonical ordering keeps library order out of the
     execution identity. All uses are resolved again by the typed checker. -/
-def Image.selected (im : Image) : Image := Id.run do
+def Image.select (im : Image) : Image × List (String × String) := Id.run do
   let defs := #[im.entry] ++ im.kernels ++ im.functions
   let mut used := [im.entry.name]
   let mut queue := #[im.entry]
@@ -44,9 +44,17 @@ def Image.selected (im : Image) : Image := Id.run do
         if let some dep := defs.find? (·.name == name) then
           used := name :: used
           queue := queue.push dep
+  -- LLVM disambiguates local symbols with suffixes in linker input order.
+  -- Assign private names in first-use order in the selected call graph,
+  -- independently of those suffixes and of unreachable helper definitions.
+  let locals := (queue.map Definition.name).filter (·.startsWith "@llo.private.")
+  let names := (locals.mapIdx fun i n => (n, s!"@llo.private.{i}")).toList
+  let rename := fun (n : String) => (names.lookup n).getD n
+  let update := fun (d : Definition) =>
+    if names.isEmpty then d else {header := d.header.map rename, body := d.body.map (·.map rename)}
   let keep := fun (ds : Array Definition) =>
-    (ds.filter (fun d => used.contains d.name)).qsort (fun a b => a.name < b.name)
-  return ⟨im.entry, keep im.kernels, keep im.functions⟩
+    ((ds.filter (fun d => used.contains d.name)).map update).qsort (fun a b => a.name < b.name)
+  return (⟨update im.entry, keep im.kernels, keep im.functions⟩, names)
 
 def Image.encode (im : Image) : String :=
   (Json.mkObj [("format", toJson ABI.imageFormat), ("generation", toJson ABI.generation), ("image", toJson ABI.image),
@@ -59,7 +67,7 @@ def Image.decode (text : String) : Except String Image := do
       (← obj.getObjValAs? Nat "image") == ABI.image do
     throw "unsupported LLO generation or Image version"
   let im ← obj.getObjValAs? Image "program"
-  unless im.selected.encode == text do throw "noncanonical Image"
+  unless im.select.1.encode == text do throw "noncanonical Image"
   return im
 
 def Image.decodeBytes (bytes : ByteArray) : Except String Image := do

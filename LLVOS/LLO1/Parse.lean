@@ -81,7 +81,10 @@ def parse (text : String) (libraries : Array String := #[]) (selected : Option S
   let [entry] := entries.toList |
     throw <| diagnostic .invalidArgument (if entries.isEmpty then
       "missing selected distributed entry" else "select one entry with --entry=NAME")
-  return ⟨(Image.mk entry kernels functions).selected, locations⟩
+  let (image, names) := (Image.mk entry kernels functions).select
+  let remapped := locations.filterMap fun (n, loc) =>
+    if n.startsWith "@llo.private." then (names.lookup n).map (·, loc) else some (n, loc)
+  return ⟨image, remapped⟩
 
 private def tyOf (s : String) : Except Diagnostic Ty := do
   match s with

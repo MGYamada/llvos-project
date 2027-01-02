@@ -119,6 +119,34 @@ define i64 @inner(i64 %x) {
         t.compile(calc + f"\ndefine {linkage} i64 @outer(i64 %x) {{\n  ret i64 %x\n}}\n")
         t.compare("3")
 
+    # LLVM may suffix private symbols in link order. Keep the Image and
+    # logical Trace identity stable even if an unused third library also
+    # contains a private function with the same spelling.
+    source = """llo 1
+define llo @run() system %size {
+  %x = call i64 @left(i64 1)
+  %y = call i64 @right(i64 %x)
+  ret i64 %y
+}
+"""
+    for name, path, amount in [("left", a, 4), ("right", b, 6), ("unused", bad, 99)]:
+        path.write_text(f"""define private i64 @local(i64 %x) {{
+  %v = add i64 %x, {amount}
+  ret i64 %v
+}}
+define i64 @{name}(i64 %x) {{
+  %r = call i64 @local(i64 %x)
+  ret i64 %r
+}}
+""")
+    invoke(t.llvm / "llvm-as", b, "-o", blob)
+    expected = t.compile(source, "left-first", links(a, blob)).read_bytes()
+    local_trace = t.work / "locals.json"
+    assert launch(LOCAL, t.file, *links(a, b), f"--trace={local_trace}") == "11"
+    for i, pair in enumerate([(blob, a), (bad, b, a), (b, a, bad)]):
+        assert t.compile(source, f"locals{i}", links(*pair)).read_bytes() == expected
+    assert launch(BROADCAST, t.file, *links(b, a), f"--replay={local_trace}") == "11"
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:

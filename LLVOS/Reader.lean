@@ -126,20 +126,24 @@ def disassemble (bytes : ByteArray) : IO (Except Diagnostic ByteArray) := do
       return .error <| diagnostic .syntaxError (r.stderr.replace "input.bc" "<input>").trimAscii.toString
     return .ok (← IO.FS.readBinFile ir)
 
-/-- Parse mixed modules with the same verifier. Only the canonicalized
-    function bodies used as workers enter the subset importer. -/
-def canonical (text : String) (fallback : Option Diagnostic := none)
+/-- Resolve LLVM identifiers and attributes with LLVM's own reader while
+    keeping the original bytes available to the caller. -/
+def canonicalBytes (bytes : ByteArray) (fallback : Option Diagnostic := none)
     (nativeBin : Option FilePath := none) : IO (Except Diagnostic String) := do
   let t ← try tools nativeBin catch e =>
     if let some d := fallback then return .error d
     throw e
   IO.FS.withTempDir fun dir => do
-    match ← assemble t text.toUTF8 dir true with
+    match ← assemble t bytes dir true with
     | .error d => return .error ((fallback.filter (·.line == d.line)).getD d)
     | .ok bc =>
       let r ← invoke (t.bin / "llvm-dis") #[bc.toString, "-o", "-"]
       if r.exitCode != 0 then throw <| IO.userError r.stderr
       return .ok r.stdout
+
+def canonical (text : String) (fallback : Option Diagnostic := none)
+    (nativeBin : Option FilePath := none) : IO (Except Diagnostic String) :=
+  canonicalBytes text.toUTF8 fallback nativeBin
 
 def link (bytes : ByteArray) (output : String) : IO Unit := do
   let t ← tools

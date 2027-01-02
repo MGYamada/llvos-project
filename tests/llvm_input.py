@@ -31,6 +31,9 @@ exit:
 MODULES = [
     HELLO,
     '',
+    '; @llvos.launch is only an example\n' 'define i32 @main() { ret i32 0 }\n',
+    '@s = constant [11 x i8] c"@llvos.wait"\n'
+    'define i32 @main() { ret i32 0 }\n',
     'source_filename = "first\ndefine llo @boot() {\n}"\ndefine i32 @main() { ret i32 0 }\n',
     'target datalayout = "e-p:64:64-i64:64"\n@x = global [2 x i64] [i64 1, i64 2]\n'
     '@alias = alias [2 x i64], ptr @x\n'
@@ -164,6 +167,18 @@ def main(config, llvm, cc):
                 check("original .llo file" in err, err)
                 run([CLI, "--run-ref", path, 1], env=env, success=False)
                 run([CLI, path, "-o", root / "invalid"], env=env, success=False)
+        # Classification uses the spelling resolved by LLVM. Raw text,
+        # disassembled bitcode and renamed modules must agree.
+        for reserved in ['declare void @"llvos.wait"(ptr)',
+                         r'declare void @"\6C\6Cvos.wait"(ptr)',
+                         'define i32 @f() "llvos.entry" { ret i32 0 }',
+                         'define i32 @f(ptr "llvos.borrow"="mut" %x) { ret i32 0 }',
+                         '@llvos_embedded_v1_1 = constant [1 x i8] zeroinitializer']:
+            src.write_text(reserved + "\n")
+            run([llvm / "llvm-as", src, "-o", bc])
+            for path in [src, bc]:
+                _, err = run([CLI, "--check", path], env=env, success=False)
+                check("original .llo file" in err, err)
         src.write_text(step.read_text())
         for settings in (env, missing):
             out, _ = run([CLI, "--check", src, "--json"], env=settings, success=False)

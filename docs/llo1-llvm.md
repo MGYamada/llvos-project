@@ -74,7 +74,11 @@ Both launches print `4`. LLVM parses and verifies the libraries before
 linking and verifies the linked module. Lean checks the reachable
 computation. Helpers use direct calls and the default calling convention.
 Use external linkage for visible functions. Internal and private helpers
-can be called inside their library. Global data, reserved LLVOS names
+can be called inside their library. Private functions receive stable
+names in order of first use from the selected entry. Reordering libraries
+or adding an unused library preserves the Image and Trace identity, even
+when several private functions have the same name.
+Global data, reserved LLVOS names
 and attributes, inline assembly and indirect calls are rejected. Apply
 optimizations after the LLVOS checks and lowering.
 
@@ -90,7 +94,8 @@ llvos --emit-object examples/llo1-step.llo 3 2 \
 The first command reports the entry, kernels, functions and four version
 numbers. Each kernel parameter has a `snapshot` flag. A load in any
 block sets the flag, even if only some lanes execute the block. Adding
-a size and a rank resolves the process count and entry symbol. Supply a new directory for `--jit-dump`. It contains the checked
+a size and a rank resolves the process count and entry symbol. Supply a
+new directory for `--jit-dump`. It contains the checked
 logical module (`source.ll`), the lowered module (`rank.ll`) and its
 verified optimization with `opt` (`rank-O2.ll`). The installed
 `LLVOSPass.so` also provides `llvos-kernels` to optimize only marked

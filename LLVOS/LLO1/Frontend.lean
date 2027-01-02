@@ -72,6 +72,25 @@ inductive Document where
   | host (ir : ByteArray)
   | source (image : Image) (program : Program)
 
+/-- Check canonical LLVM names, including quoted and escaped spellings.
+    Disassembly removes source comments and resolves attribute groups.
+    Preserve the caller's byte stream for ordinary host IR. -/
+private def hostDocument (ir : ByteArray) (disassembled : Bool) : IO (Except Diagnostic Document) := do
+  let raw := String.fromUTF8Lossy ir
+  let checked ← if !disassembled && (raw.contains "llvos" || raw.contains '\\') then
+      Reader.canonicalBytes ir
+    else do pure ((← Reader.check ir).map fun _ => raw)
+  return checked.bind fun canonical => do
+    let visible := Reader.visible canonical
+    let reservedAttr := (canonical.splitOn "\n").any fun line =>
+      (line.startsWith "attributes #" || line.startsWith "declare " || line.startsWith "define ") &&
+        line.contains " \"llvos."
+    if reservedAttr || visible.contains "@llvos." || visible.contains "@llvos_entry_v" ||
+        visible.contains "@llvos_embedded_v" || visible.contains "@__llvos_program" then
+      throw <| diagnostic .inputError
+        "generated or embedded distributed IR is not a source. Supply the original .llo file"
+    return .host ir
+
 def readDocument (file : String) (bytes : ByteArray) (opts : Options) :
     IO (Except Diagnostic Document) := do
   if opts.explicit || isModule bytes || (String.fromUTF8? bytes).any Reader.markers then
@@ -81,12 +100,7 @@ def readDocument (file : String) (bytes : ByteArray) (opts : Options) :
   let ir ← if binary then Reader.disassemble bytes else pure (.ok bytes)
   match ir with
   | .error d => return .error d
-  | .ok ir =>
-    let text := Reader.visible (String.fromUTF8Lossy ir)
-    if text.contains "@llvos." || text.contains "@llvos_entry_v" || text.contains "@__llvos_program" then
-      return .error <| diagnostic .inputError
-        "generated or embedded distributed IR is not a source. Supply the original .llo file"
-    return (← Reader.check ir).map fun _ => .host ir
+  | .ok ir => hostDocument ir binary
 
 def Document.validate (doc : Document) (args : List String) : Except Diagnostic Unit := do
   if args.isEmpty then return
