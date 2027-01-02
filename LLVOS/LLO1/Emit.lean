@@ -1,6 +1,7 @@
 module
 
 public import LLVOS.LLO1.Transfer
+import LLVOS.LLO1.Outline
 
 public section
 
@@ -93,15 +94,17 @@ private def sourceReturn (results : Array (Ty × Value)) (block : Nat) : String 
 
 -- Keep all scalar computation in LLVM. Only the runtime boundary uses a
 -- uniform 64-bit slot. Array reads use typed GEP and the actual element size.
-private def pack (name : String) (ty : Ty) (x : Value) : String × String := Id.run do
+private def packOperand (name : String) (ty : Ty) (x : String) : String × String := Id.run do
   match ty with
-  | .int 64 => return ("", x.llvm)
-  | .int b => return (s!"  %{name} = zext i{b} {x.llvm} to i64\n", "%" ++ name)
+  | .int 64 => return ("", x)
+  | .int b => return (s!"  %{name} = zext i{b} {x} to i64\n", "%" ++ name)
   | .fp t =>
     let bits := t.bytes * 8
-    let ir := s!"  %{name}i = bitcast {ty} {val ty x} to i{bits}\n"
+    let ir := s!"  %{name}i = bitcast {ty} {x} to i{bits}\n"
     if bits == 64 then return (ir, s!"%{name}i")
     return (ir ++ s!"  %{name} = zext i32 %{name}i to i64\n", "%" ++ name)
+
+private def pack (name : String) (ty : Ty) (x : Value) := packOperand name ty (val ty x)
 
 private def unpack (d : Nat) (ty : Ty) (word : String) : String := match ty with
   | .int 64 => s!"  %v{d} = add i64 0, {word}\n"
@@ -126,16 +129,52 @@ private def tick (i : Nat) : String :=
   guardIR s!"fuel{i}" s!"%room{i}" (toString Fault.limit.code) ++
   s!"  %left{i} = sub i64 %fuel{i}, 1\n  store i64 %left{i}, ptr %budget\n"
 
+private def entryStorage (p : Program) : String := Id.run do
+  let width := p.kernels.foldl (fun n k => max n k.params.size) 1
+  let mut ir := "  %second = alloca ptr\n" ++
+    s!"  %handles = alloca ptr, i64 {width}\n  %args = alloca i64, i64 {width}\n" ++
+    s!"  %modes = alloca i64, i64 {width}\n  %reads = alloca i8, i64 {width}\n"
+  for name in ABI.callbacks, slot in [:ABI.callbacks.size] do ir := ir ++ get "ops" "ptr" slot name
+  return ir
+
+-- There is no bitcast in checked scalar code. Arithmetic and comparisons
+-- cannot observe a NaN payload. Follow copies through the selected edge
+-- and scalar calls, and normalize only when a result leaves the kernel.
+-- Assign the shadow SSA names first, including those used on back edges.
+private def origins (kind : Kind) (f : Function) : Array String := Id.run do
+  let mut flags := Array.replicate f.slots "false"
+  if kind == .helper then
+    for a in f.params, i in [:f.params.size] do
+      if a.ty matches .fp _ then flags := flags.set! i s!"%computed{i}"
+  for b in f.blocks do
+    for phi in b.phis do
+      if phi.ty matches .fp _ then flags := flags.set! phi.dst s!"%computed{phi.dst}"
+    for a in b.body do
+      match a with
+      | .calc d (.pureOp (.fp ..)) | .calc d (.pureOp (.sqrt ..))
+      | .calc d (.pureOp (.fpCast ..)) => flags := flags.set! d "true"
+      | .calc d (.pureOp (.fpSelect ..)) | .calc d (.call _ (.fp _) _) =>
+        flags := flags.set! d s!"%computed{d}"
+      | _ => pure ()
+  return flags
+
+-- Entry operands have already been normalized by the eager scalar emitter.
+private def origin (flags : Array String) : Value → String
+  | .lit _ => "false"
+  | .reg i => flags[i]?.getD "false"
+
+private def scratch (p : Program) : String :=
+  "  %scratch = alloca i64\n" ++
+    if p.functions.any (fun f => f.results.any (· matches .fp _)) then
+      "  %scratchFlag = alloca i1\n"
+    else ""
+
 private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Function) : String := Id.run do
   let mut ir := ""
   match kind with
   | .entry =>
     ir := s!"define i32 @{ABI.entry}(ptr %ctx, ptr %out, ptr %ops) \"llvos.lowered\" " ++ "{\nstart:\n"
-    ir := ir ++ "  %second = alloca ptr\n  %budget = alloca i64\n  store i64 -1, ptr %budget\n"
-    let width := p.kernels.foldl (fun n k => max n k.params.size) 1
-    ir := ir ++ s!"  %handles = alloca ptr, i64 {width}\n  %args = alloca i64, i64 {width}\n" ++
-      s!"  %modes = alloca i64, i64 {width}\n  %reads = alloca i8, i64 {width}\n"
-    for name in ABI.callbacks, slot in [:ABI.callbacks.size] do ir := ir ++ get "ops" "ptr" slot name
+    ir := ir ++ entryStorage p ++ "  %budget = alloca i64\n  store i64 -1, ptr %budget\n"
     for a in f.params, i in [:f.params.size] do
       if a.access != .scalar then
         ir := ir ++ s!"  %h{i} = call ptr %external(ptr %ctx, i64 {i})\n"
@@ -150,14 +189,22 @@ private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Funct
       if a.access == .scalar then ir := ir ++ unpack i a.ty s!"%arg{i}"
       else ir := ir ++ unpack i (.int 64) s!"%arg{i}" ++ get "views" "ptr" i s!"view{i}"
   | .helper =>
-    let args := joined (#["ptr %budget", "ptr %out"] ++ f.params.mapIdx formal)
-    ir := s!"define internal i32 {f.name}({args}) \"llvos.compute\" " ++ "{\nstart:\n"
-  return ir ++ "  %scratch = alloca i64\n"
+    let mut args := #["ptr %budget", "ptr %out"] ++ f.params.mapIdx formal
+    for a in f.params, i in [:f.params.size] do
+      if a.ty matches .fp _ then args := args.push s!"i1 %computed{i}"
+    if f.results[0]! matches .fp _ then args := args.push "ptr %outFlag"
+    ir := s!"define internal i32 {f.name}({joined args}) \"llvos.compute\" " ++ "{\nstart:\n"
+  return ir ++ scratch p
 
-private def emitCalc (p : Program) (d : Nat) (e : Expr) (native : Bool) : String := Id.run do
+private def emitCalc (p : Program) (d : Nat) (e : Expr) (native : Bool)
+    (flags : Array String := #[]) : String := Id.run do
   match e with
   | .pureOp op =>
     let mut ir := ""
+    if !flags.isEmpty then
+      if let .fpSelect _ c x y := op then
+        ir := s!"  %computed{d} = select i1 {c.llvm}, i1 {origin flags x}, i1 {origin flags y}\n"
+      if op.ty matches .fp _ then return ir ++ s!"  %v{d} = {op.llvm}\n"
     if let .binary k b _ y := op then
       if native && [.shl, .ashr, .lshr].contains k then
         ir := s!"  %safe{d} = icmp ult i{b} {y.llvm}, {b}\n" ++
@@ -165,6 +212,7 @@ private def emitCalc (p : Program) (d : Nat) (e : Expr) (native : Bool) : String
     return ir ++ op.emit d
   | .intToFP signed b t x =>
     let op := if signed then "sitofp" else "uitofp"
+    if native then return s!"  %v{d} = {op} i{b} {x.llvm} to {t.llvm}\n"
     return SSA.fpResult d t s!"{op} i{b} {x.llvm} to {t.llvm}"
   | .division signed rem b x y =>
     let op := (if signed then "s" else "u") ++ (if rem then "rem" else "div")
@@ -181,10 +229,18 @@ private def emitCalc (p : Program) (d : Nat) (e : Expr) (native : Bool) : String
     let name := p.functions[fn]!.name
     let xs := args.map typed
     if !native then return s!"  %v{d} = call {ty} {name}({joined xs})\n"
-    let actual := joined (#["ptr %budget", "ptr %scratch"] ++ xs)
-    return s!"  %call{d} = call i32 {name}({actual})\n  %ok{d} = icmp eq i32 %call{d}, 0\n" ++
-      guardIR s!"call{d}" s!"%ok{d}" s!"%call{d}" ++
-      s!"  %v{d} = load {ty}, ptr %scratch\n"
+    let mut actual := #["ptr %budget", "ptr %scratch"] ++ xs
+    for (t, x) in args do
+      if t matches .fp _ then actual := actual.push s!"i1 {origin flags x}"
+    if ty matches .fp _ then actual := actual.push "ptr %scratchFlag"
+    let mut ir := s!"  %call{d} = call i32 {name}({joined actual})\n  %ok{d} = icmp eq i32 %call{d}, 0\n" ++
+      guardIR s!"call{d}" s!"%ok{d}" s!"%call{d}"
+    if let .fp t := ty then
+      ir := ir ++ s!"  %computed{d} = load i1, ptr %scratchFlag\n"
+      if flags.isEmpty then
+        return ir ++ s!"  %raw{d} = load {ty}, ptr %scratch\n" ++
+          SSA.normalizeFP (toString d) t s!"%raw{d}" s!"%v{d}" s!"%computed{d}"
+    return ir ++ s!"  %v{d} = load {ty}, ptr %scratch\n"
 
 private def nativeAction (p : Program) (b : Binding) (site : String) (a : Action) : String := Id.run do
   let mut ir := ""
@@ -220,37 +276,94 @@ private def nativeAction (p : Program) (b : Binding) (site : String) (a : Action
   return ir ++ s!"  %status{site} = call i32 %status(ptr %ctx)\n  %ready{site} = icmp eq i32 %status{site}, 0\n" ++
     guardIR site s!"%ready{site}" "-1"
 
-private def nativeReturn (kind : Kind) (results : Array (Ty × Value)) (block : Nat) : String := Id.run do
+private def nativeReturn (kind : Kind) (results : Array (Ty × Value)) (block : Nat)
+    (flags : Array String) : String := Id.run do
   let mut ir := ""
   for (ty, x) in results, i in [:results.size] do
+    let mut operand := val ty x
     if kind == .helper then
-      ir := ir ++ s!"  store {ty} {val ty x}, ptr %out\n"
+      ir := ir ++ s!"  store {ty} {operand}, ptr %out\n"
+      if ty matches .fp _ then ir := ir ++ s!"  store i1 {origin flags x}, ptr %outFlag\n"
     else
       let name := s!"{block}_{i}"
-      let (conv, v) := pack ("result" ++ name) ty x
+      if let .fp t := ty then
+        let flag := origin flags x
+        if flag != "false" then
+          let dst := s!"%normalized{name}"
+          ir := ir ++ SSA.normalizeFP ("result" ++ name) t operand dst flag
+          operand := dst
+      let (conv, v) := packOperand ("result" ++ name) ty operand
       ir := ir ++ conv ++ put "out" "i64" i ("out" ++ name) v
   return ir ++ "  ret i32 0\n"
 
+-- Each slot is an eight-byte cell. Load and store the actual LLVM type
+-- so narrow integers, floating payloads and pointers cross intact.
+private def frameIO (slots : Array Outline.Slot) (name : String) (read : Bool) : String := Id.run do
+  let mut ir := ""
+  for s in slots, i in [:slots.size] do
+    let (ty, reg) := match s with
+      | .value d t => (toString t, s!"%v{d}")
+      | .handle d => ("ptr", s!"%h{d}")
+    let addr := s!"%frame.{name}.{i}"
+    ir := ir ++ s!"  {addr} = getelementptr i64, ptr %frame, i64 {i}\n"
+    ir := ir ++ if read then s!"  {reg} = load {ty}, ptr {addr}\n"
+      else s!"  store {ty} {reg}, ptr {addr}\n"
+  return ir
+
+private def emitPart (p : Program) (b : Binding) (part : Outline.Part) (id : String) :
+    String × String := Id.run do
+  let args := "ptr %ctx, ptr %ops, ptr %frame, ptr %budget"
+  let sym := "@llvos.part." ++ id
+  let mut body := s!"define internal i32 {sym}({args}) noinline " ++ "{\nstart:\n" ++
+    entryStorage p ++ scratch p ++ frameIO part.inputs "in" true
+  for a in part.body, j in [:part.body.size] do
+    body := body ++ match a with
+      | .calc d e => emitCalc p d e true
+      | _ => nativeAction p b (toString j) a
+  body := body ++ frameIO part.outputs "out" false ++ "  ret i32 0\n}\n"
+  -- The callee can return either a scalar fault or a runtime failure.
+  -- Test that status before touching any outputs or entering another part.
+  let code := s!"%part.{id}"
+  let call := frameIO part.inputs (id ++ ".in") false ++
+    s!"  {code} = call i32 {sym}({args})\n  %ok.{id} = icmp eq i32 {code}, 0\n" ++
+    guardIR ("part." ++ id) ("%ok." ++ id) code ++ frameIO part.outputs (id ++ ".out") true
+  return (body, call)
+
 private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : Option Binding) :
     String := Id.run do
+  let (plan, width) := if binding.isSome && kind == .entry then Outline.plan f else (#[], 0)
+  let flags := if binding.isSome && kind != .entry then origins kind f else #[]
+  let mut helpers := ""
   let mut ir := match binding with
     | none => sourceHeader p kind f
     | some b => nativeHeader p b kind f
+  if width > 0 then ir := ir ++ s!"  %frame = alloca i64, i64 {width}\n"
   ir := ir ++ "  br label %b0\n"
   for block in f.blocks, i in [:f.blocks.size] do
     ir := ir ++ s!"b{i}:\n"
     -- Give each original CFG edge a stable predecessor label even when
     -- safety checks split a block or a helper is inlined by LLVM.
-    for phi in block.phis do ir := ir ++ phi.llvm (fun j => s!"edge{j}")
+    for phi in block.phis do
+      ir := ir ++ phi.llvm (fun j => s!"edge{j}")
+      if !flags.isEmpty && (phi.ty matches .fp _) then
+        let inputs := phi.inputs.map fun (j, x) => s!"[ {origin flags x}, %edge{j} ]"
+        ir := ir ++ s!"  %computed{phi.dst} = phi i1 {joined inputs}\n"
     for m in block.moves do
       let incoming := m.inputs.map fun (j, x) => s!"[ %h{x}, %edge{j} ]"
       ir := ir ++ s!"  %h{m.dst} = phi ptr {String.intercalate ", " incoming}\n"
     if binding.isSome then
       if kind == .entry then ir := ir ++ s!"  call void %visit(ptr %ctx, i64 {i})\n"
       else ir := ir ++ tick i
-    for a in block.body, j in [:block.body.size] do
+    let parts := plan[i]?.getD #[]
+    if let some b := binding then
+      for part in parts, j in [:parts.size] do
+        let (body, call) := emitPart p b part s!"{i}.{j}"
+        helpers := helpers ++ body
+        ir := ir ++ call
+    let actions := if parts.isEmpty then block.body else #[]
+    for a in actions, j in [:actions.size] do
       match a with
-      | .calc dst e => ir := ir ++ emitCalc p dst e binding.isSome
+      | .calc dst e => ir := ir ++ emitCalc p dst e binding.isSome flags
       | .load dst ty x n =>
         if binding.isSome && kind == .kernel then
           ir := ir ++ s!"  %inside{dst} = icmp ult i64 {n.llvm}, %v{x}\n" ++
@@ -266,10 +379,10 @@ private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : O
           | some b => nativeAction p b s!"{i}_{j}" a
           | none => sourceAction p a
     if block.exit matches .ret then
-      ir := ir ++ if binding.isSome then nativeReturn kind block.returns i else sourceReturn block.returns i
+      ir := ir ++ if binding.isSome then nativeReturn kind block.returns i flags else sourceReturn block.returns i
     else
       ir := ir ++ s!"  br label %edge{i}\nedge{i}:\n" ++ block.exit.llvm (fun j => s!"b{j}")
-  return ir ++ "}\n"
+  return helpers ++ ir ++ "}\n"
 
 def emit (p : Program) (binding : Option Binding) : String := Id.run do
   let mut ir := if binding.isSome then "" else declarations

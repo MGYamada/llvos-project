@@ -233,6 +233,12 @@ The language generation and Runtime, Image and Trace versions are defined
 in [Lean](../LLVOS/ABI.lean). All four start at 1. The generated header
 also identifies scalar types, borrow modes, runtime callbacks and faults.
 
+During specialization, entry blocks longer than 256 actions are split
+into internal LLVM functions of at most 256 actions each. A launch counts
+as one action. The entry keeps the original branches, joins and Trace
+events. Each call checks its status before using any results or starting
+the next part, including when a kernel reports a failure at `wait`.
+
 ## Scalar computation and limits
 
 The scalar subset uses LLVM integer types from `i1` through `i64`, `float`
@@ -251,6 +257,10 @@ has a single return signature. Calls between scalar helpers must be acyclic.
 - Floating arithmetic, square root and precision conversions canonicalize
   NaNs. Copies, branches, argument passing, `phi` and `select` preserve
   every bit. Arithmetic uses the natural precision of each operation.
+  The JIT tracks whether a floating result came from arithmetic or a
+  copy, including across helper calls and loop edges. It normalizes
+  computed NaNs when a kernel returns or a helper returns to the entry.
+  The inner arithmetic loop needs no NaN checks for normalization.
 - Each kernel output position gets 1,000,000 basic block entries by default.
   Override this for a run with `--kernel-limit=N`. This counts the initial
   block, repeated entries and blocks entered by callees before LLVM

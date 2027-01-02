@@ -321,7 +321,7 @@ if(BUILD_TESTING)
       COMMAND_EXPAND_LISTS VERBATIM)
     add_custom_target(llo1_${client}_test ALL DEPENDS "${tool_bin}/llo1-${client}-test")
   endforeach()
-  foreach(suite llo1_ownership llo1_numeric llo1_reduce llo1_distribution llo1_source llo1_helpers)
+  foreach(suite llo1_ownership llo1_numeric llo1_reduce llo1_distribution llo1_source llo1_helpers llo1_codegen)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
     set_tests_properties(${suite} PROPERTIES TIMEOUT 240)
