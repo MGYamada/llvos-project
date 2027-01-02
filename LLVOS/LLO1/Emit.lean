@@ -265,7 +265,7 @@ private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : O
         ir := ir ++ match binding with
           | some b => nativeAction p b s!"{i}_{j}" a
           | none => sourceAction p a
-    if block.exit matches .ret _ then
+    if block.exit matches .ret then
       ir := ir ++ if binding.isSome then nativeReturn kind block.returns i else sourceReturn block.returns i
     else
       ir := ir ++ s!"  br label %edge{i}\nedge{i}:\n" ++ block.exit.llvm (fun j => s!"b{j}")

@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-from native import ROOT, check, run
+from support import ROOT, check, run
 
 
 def main(cmake, tools, llvm):

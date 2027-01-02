@@ -15,13 +15,12 @@ structure Index where
 def Index.dominates (idx : Index) (i j : Nat) : Bool := idx.dom[j]!.testBit i
 
 /-- Check the complete edge set before indexing it. Entry has no predecessor,
-    and every admitted block is reachable. Dead LLVM functions may still
-    be present in the input module without becoming distributed workers. -/
+    and traversal checks reachability before constructing the index. -/
 def connected (g : Graph) : Bool :=
-  !g.isEmpty && g.all (fun b => b.exit.targets.all fun j => 0 < j && j < g.size)
+  !g.isEmpty && g.all (fun b => b.targets.all fun j => 0 < j && j < g.size)
 
 def edges (g : Graph) : List (Nat × Nat) :=
-  g.toList.zipIdx.flatMap fun (b, i) => b.exit.targets.map (i, ·)
+  g.toList.zipIdx.flatMap fun (b, i) => b.targets.map (i, ·)
 
 def addPred (a : Array (List Nat)) (edge : Nat × Nat) :=
   a.modify edge.2 (edge.1 :: ·)
@@ -34,7 +33,7 @@ def traversal (g : Graph) : Except Nat (Array Nat) := do
   let mut seen := (Array.replicate g.size false).set! 0 true
   for i in [:g.size] do
     let some here := queue[i]? | throw (seen.findIdx (· == false))
-    for j in g[here]!.exit.targets do
+    for j in g[here]!.targets do
       if !seen[j]! then
         seen := seen.set! j true
         queue := queue.push j
@@ -77,17 +76,6 @@ def define (defs : Defs) (id : Nat) (ty : Ty) (block position : Nat) : Except St
   unless defs[id]? matches some none do throw s!"duplicate or invalid register {id}"
   return defs.set! id (some ⟨ty, block, position⟩)
 
-def inferInputs (g : Graph) (inputs : Array ScalarType) : Except String Defs := do
-  let mut defs : Defs := Array.replicate (registers g inputs.size) none
-  for t in inputs, i in [:inputs.size] do defs ← define defs i (.ofScalar t) 0 0
-  for b in g, i in [:g.size] do
-    for p in b.phis do defs ← define defs p.dst p.ty i 0
-    for (id, e) in b.body, k in [1:b.body.size+1] do defs ← define defs id e.ty i k
-  return defs
-
-def infer (g : Graph) (args : Nat) (input := ScalarType.i64) : Except String Defs :=
-  inferInputs g (Array.replicate args input)
-
 def available (defs : Defs) (idx : Index) (block pos : Nat) (ty : Ty) : Value → Bool
   | .lit v => match ty with
     | .int bits => validWidth bits && v ≤ mask bits
@@ -103,57 +91,20 @@ def use (defs : Defs) (idx : Index) (block pos : Nat) (ty : Ty) (v : Value) :
   unless available defs idx block pos ty v do
     throw s!"invalid {ty} operand {repr v} in block {block} (type or dominance)"
 
-def legal (boot : Bool) : Expr → Bool
-  | .binary op b _ y =>
-    if op == .lshr || op == .ashr || op == .shl then
-      match y with
-      | .lit amount => amount.toNat < b
-      | .reg .. => false
-    else true
+def legal : Expr → Bool
   | .cast op b d _ => if op == .trunc then d < b else b < d
   | .fp _ ty .. | .sqrt ty .. | .fcmp _ ty .. | .fpSelect ty .. => ty.isFloat
   | .fpCast src dst _ => dst.isFloat && src != dst
-  | .fpExternal ty => boot && ty.isFloat
-  | .external _ => boot
   | _ => true
 
-def phiOK (g : Graph) (idx : Index) (defs : Defs) (i : Nat) (p : Phi) : Bool :=
-  !p.inputs.isEmpty && (p.inputs.toList.map Prod.fst).mergeSort == idx.preds[i]!.mergeSort &&
-    p.inputs.all fun (j, v) =>
-      available defs idx j (g[j]!.body.size + 1) p.ty v &&
-      (p.inputs.find? (·.1 == j)).map Prod.snd == some v
+def matchesPreds (idx : Index) (i : Nat) (preds : List Nat) : Bool :=
+  !preds.isEmpty && preds.mergeSort == idx.preds[i]!.mergeSort
 
-def phisOK (g : Graph) (idx : Index) (defs : Defs) : Bool :=
-  g.toList.zipIdx.all fun (b, i) => b.phis.all (phiOK g idx defs i)
-
-def operands (g : Graph) (idx : Index) (defs : Defs) (boot : Bool)
-    (output := ScalarType.i64) : Except String Unit := do
-  for b in g, i in [:g.size] do
-    for (_, e) in b.body, k in [1:b.body.size+1] do
-      unless legal boot e do
-        let reason := match e with
-          | .binary op bits _ (.reg _) => s!"{repr op} requires a literal shift count in 0..{bits-1}"
-          | .binary op bits _ (.lit n) => s!"{repr op} shift count {n} is outside 0..{bits-1}"
-          | .cast .. => "invalid cast"
-          | .external .. | .fpExternal .. => "invalid external operation"
-          | _ => "invalid floating-point operation"
-        throw s!"{reason} in block {i}, instruction {k}"
-      for (ty, v) in e.uses do use defs idx i k ty v
-    for (ty, v) in b.exit.usesFor output do use defs idx i (b.body.size+1) ty v
-    match b.exit with
-    | .ret v => unless v.isNone == boot do throw s!"invalid return type in block {i}"
-    | .switch bits _ _ cases =>
-      let keys := cases.toList.map Prod.fst
-      unless keys.Nodup && keys.all (· ≤ mask bits) do throw s!"invalid switch cases in block {i}"
-    | _ => pure ()
-
-/-- The same admission is used when decoding a saved graph. -/
-def validate (g : Graph) (boot := false) (input := ScalarType.i64) (output := ScalarType.i64) :
-    Except String Index := do
-  let idx ← index g
-  let defs ← infer g (if boot then 3 else 1) input
-  unless phisOK g idx defs do throw "phi inputs must match predecessor edges, types and dominance"
-  operands g idx defs boot output
-  return idx
+/-- A switch can have multiple edges to a block. All edges from the same
+    predecessor must agree with the input selected by enter. -/
+def phiAvailable (defs : Defs) (idx : Index) (endPos : Nat → Nat) (p : Phi) : Bool :=
+  p.inputs.all fun (j, v) =>
+    available defs idx j (endPos j) p.ty v &&
+    (p.inputs.find? (·.1 == j)).map Prod.snd == some v
 
 end LLVOS.SSA

@@ -67,7 +67,7 @@ def compile (path : String) (bytes : ByteArray) (opts : Options) :
 def Options.explicit (opts : Options) : Bool := opts.entry.isSome || !opts.libraries.isEmpty
 
 /-- Plain host modules go to stock LLVM. No distributed entry is discovered
-    by unwrapping a host module or lowering an old source dialect. -/
+    by unwrapping a host module. -/
 inductive Document where
   | host (ir : ByteArray)
   | source (image : Image) (program : Program)
@@ -93,7 +93,7 @@ private def hostDocument (ir : ByteArray) (disassembled : Bool) : IO (Except Dia
 
 def readDocument (file : String) (bytes : ByteArray) (opts : Options) :
     IO (Except Diagnostic Document) := do
-  if opts.explicit || isModule bytes || (String.fromUTF8? bytes).any Reader.markers then
+  if opts.explicit || isModule bytes then
     return (← compile file bytes opts).map fun (im, p) => .source im p
   let magic := (bytes.extract 0 4).data
   let binary := magic == #[0x42, 0x43, 0xc0, 0xde] || magic == #[0xde, 0xc0, 0x17, 0x0b]

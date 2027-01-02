@@ -103,7 +103,7 @@ private def linkChecks (config : FilePath) : IO (Array Check) := do
     let fix := s!"Use the Lean {Lean.versionString} compiler and its matching leanc."
     let mut result := #[← executable "lean" lean fix (·.startsWith s!"Lean (version {Lean.versionString},"),
                         ← executable "leanc" leanc fix]
-    for lib in ["libllo1_cpu.a", "libllvos_LLVOS.a", "libllvos_FinSystem.a", "libllvos_CoTangent.a"] do
+    for lib in ["libllo1_cpu.a", "libllvos_LLVOS.a"] do
       let some path := args.find? (fun a => (FilePath.mk a).fileName == some lib) | do
         result := result.push (check lib config false "absent from link configuration" sdk)
         continue

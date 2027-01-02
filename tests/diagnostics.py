@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from native import ROOT, check, run
+from support import ROOT, check, run
 
 CLI = ROOT / ".lake/build/bin/llvos"
 SAMPLE = (ROOT / "examples/llo1-step.llo").read_text()
@@ -73,8 +73,19 @@ def exercise(path):
                "%v = load.neighbor i64 %x, 1", "%z = add i64 %nodes, 1"]:
         path.write_text(SAMPLE.replace("wait %t", op))
         report("rejected", path)
-    for cmd in ["--emit-windows", "--emit-protocol", "--check-traces", "--check-window-trace"]:
-        run([CLI, cmd, path, 1, 0], success=False, expected_exit=1)
+    # No alternate command may re-enter a retired source parser.
+    path.write_text("define llo @boot() {\n  ret void\n}\n")
+    help_text, _ = run([CLI, "--help"])
+    output = path.with_suffix(".out")
+    for cmd, rest in [
+        ("--emit-windows", [1, 0]), ("--emit-protocol", [1, 0]),
+        ("--check-traces", [1, 0]), ("--check-window-trace", [1, 0]),
+        ("--emit-device-llvm", []), ("--emit-device-plan", [1, 0]),
+        ("--check-device-trace", [1, 0, "trace.json"]),
+        ("--emit-ptx", ["-o", output]), ("--emit-tile", ["-o", output]),
+    ]:
+        _, err = run([CLI, cmd, path, *rest], success=False, expected_exit=1)
+        check(cmd not in help_text and "llvos FILE.llo" in err and not output.exists(), (cmd, err))
 
 
 if __name__ == "__main__":

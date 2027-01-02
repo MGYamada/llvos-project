@@ -1,12 +1,10 @@
 module
 
-public import LLVOS.Parser
+public import LLVOS.FloatLiteral
 
 public section
 
-/-! Dispatch on LLO syntax, independently of the filename. Keep pure LLVM
-    modules intact. In particular no synthesized entry, target triple, data
-    layout, or MPI dependencies belong on that path. -/
+/-! LLVM tools for checking, reading and linking ordinary host modules. -/
 
 namespace LLVOS.Reader
 open System
@@ -51,28 +49,14 @@ def visible (text : String) : String := Id.run do
     lines := lines.push body
   return String.intercalate "\n" lines.toList
 
-def markers (text : String) : Bool := Id.run do
-  let mut quoted := false
-  for line in text.splitOn "\n" do
-    let (start, inside) := unquoted line quoted
-    quoted := inside
-    match (start.splitToList Char.isWhitespace).filter (· != "") with
-    | "system" :: _ | "protocol" :: _ | "define" :: "llo" :: _ => return true
-    | _ => pure ()
-  return false
-
 structure Tools where
   bin : FilePath
   cc : String
 
-def tools (nativeBin : Option FilePath := none) : IO Tools := do
+def tools : IO Tools := do
   let cc := (← IO.getEnv "CC").getD "cc"
   let override ← IO.getEnv "LLVM_CONFIG"
   if override.isNone then
-    -- Standalone llvos-lli + llvos-run deployments have no SDK. Their
-    -- parent directory need not be related to the tools at all.
-    if let some bin := nativeBin then
-      if (← IO.getEnv "LLVOS_LINK_CONFIG").isNone then return ⟨bin, cc⟩
     let config := (← linkConfig).withExtension "llvm"
     if ← config.pathExists then
       if let bin :: compiler :: _ := (← IO.FS.readFile config).splitOn "\n" then
@@ -128,22 +112,15 @@ def disassemble (bytes : ByteArray) : IO (Except Diagnostic ByteArray) := do
 
 /-- Resolve LLVM identifiers and attributes with LLVM's own reader while
     keeping the original bytes available to the caller. -/
-def canonicalBytes (bytes : ByteArray) (fallback : Option Diagnostic := none)
-    (nativeBin : Option FilePath := none) : IO (Except Diagnostic String) := do
-  let t ← try tools nativeBin catch e =>
-    if let some d := fallback then return .error d
-    throw e
+def canonicalBytes (bytes : ByteArray) : IO (Except Diagnostic String) := do
+  let t ← tools
   IO.FS.withTempDir fun dir => do
     match ← assemble t bytes dir true with
-    | .error d => return .error ((fallback.filter (·.line == d.line)).getD d)
+    | .error d => return .error d
     | .ok bc =>
       let r ← invoke (t.bin / "llvm-dis") #[bc.toString, "-o", "-"]
       if r.exitCode != 0 then throw <| IO.userError r.stderr
       return .ok r.stdout
-
-def canonical (text : String) (fallback : Option Diagnostic := none)
-    (nativeBin : Option FilePath := none) : IO (Except Diagnostic String) :=
-  canonicalBytes text.toUTF8 fallback nativeBin
 
 def link (bytes : ByteArray) (output : String) : IO Unit := do
   let t ← tools

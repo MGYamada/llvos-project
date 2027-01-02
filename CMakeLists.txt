@@ -63,10 +63,9 @@ find_program(LEAN lean REQUIRED)
 execute_process(COMMAND "${LEAN}" --print-prefix WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   OUTPUT_VARIABLE LEAN_PREFIX OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 set(LEAN_BUILD "${CMAKE_SOURCE_DIR}/.lake/build/lib")
-set(lean_archives "${LEAN_BUILD}/libllvos_LLVOS.a" "${LEAN_BUILD}/libllvos_FinSystem.a"
-  "${LEAN_BUILD}/libllvos_CoTangent.a")
+set(lean_archives "${LEAN_BUILD}/libllvos_LLVOS.a")
 add_custom_target(llvos ALL
-  COMMAND "${LAKE}" build llvos LLVOS:static FinSystem:static CoTangent:static
+  COMMAND "${LAKE}" build llvos LLVOS:static
   BYPRODUCTS ${lean_archives}
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" VERBATIM)
 
@@ -262,7 +261,7 @@ install(FILES ${lean_archives} DESTINATION "${llvos_home}" COMPONENT SDK)
 install(FILES examples/llo1-step.llo
   examples/llo1-reverse.llo examples/llo1-wait.llo examples/llo1-carry.llo examples/llo1-parts.llo
   examples/llo1-gather.llo examples/llo1-reduce.llo
-  examples/device.llo examples/device-split.llo examples/device-llvm.llo DESTINATION share/llvos/examples COMPONENT SDK)
+  DESTINATION share/llvos/examples COMPONENT SDK)
 
 set(installed_flags "")
 foreach(flag IN LISTS flags)
@@ -329,5 +328,9 @@ if(BUILD_TESTING)
   add_test(NAME llvm_cli COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/llvm_cli.py" "${tool_bin}" "${LLVM_BINDIR}")
   set_tests_properties(llvm_cli PROPERTIES TIMEOUT 180)
-  add_subdirectory(tests/model)
+  foreach(suite diagnostics scaling)
+    add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_SOURCE_DIR}/tests/${suite}.py")
+    set_tests_properties(${suite} PROPERTIES TIMEOUT 180)
+  endforeach()
 endif()

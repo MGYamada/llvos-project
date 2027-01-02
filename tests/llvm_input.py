@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from native import ROOT, check, run
+from support import ROOT, check, run
 
 
 CLI = ROOT / ".lake/build/bin/llvos"

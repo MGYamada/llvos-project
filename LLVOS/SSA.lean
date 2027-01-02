@@ -4,30 +4,29 @@ public import LLVOS.Floating
 
 @[expose] public section
 
-/-! Numeric SSA shared by the verified worker subset and orchestration.
+/-! Numeric SSA shared by LLO entries, kernels and scalar helpers.
     Integer widths and floating-point formats remain distinct even when
     their storage widths agree.
     All labels and registers are allocated by the compiler. -/
 
 namespace LLVOS.SSA
-open Lean
 
 inductive Value where
   | reg (id : Nat)
   | lit (word : UInt64)
-  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
+  deriving Inhabited, DecidableEq, Repr
 
 inductive Binary where
   | add | sub | mul | band | bor | bxor | shl | lshr | ashr
-  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
+  deriving Inhabited, DecidableEq, Repr
 
 inductive Predicate where
   | eq | ne | ult | ule | ugt | uge | slt | sle | sgt | sge
-  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
+  deriving Inhabited, DecidableEq, Repr
 
 inductive Cast where
   | trunc | zext | sext
-  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
+  deriving Inhabited, DecidableEq, Repr
 
 inductive Ty where
   | int (bits : Nat)
@@ -44,7 +43,7 @@ instance : ToString Ty where
 inductive FCmp where
   | never | oeq | ogt | oge | olt | ole | one | ord
   | uno | ueq | ugt | uge | ult | ule | une | always
-  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
+  deriving Inhabited, DecidableEq, Repr
 
 def FCmp.test (op : FCmp) (ty : ScalarType) (x y : UInt64) : Bool :=
   -- Widening binary32 values for comparison is exact. Never store the
@@ -82,10 +81,7 @@ inductive Expr where
   | fpCast (src dst : ScalarType) (x : Value)
   | fcmp (op : FCmp) (ty : ScalarType) (x y : Value)
   | fpSelect (ty : ScalarType) (c x y : Value)
-  /-- A checked runtime callback, never available to LLVM workers. -/
-  | external (bits : Nat)
-  | fpExternal (ty : ScalarType)
-  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
+  deriving Inhabited, DecidableEq, Repr
 
 structure Phi where
   dst : Nat
@@ -93,39 +89,20 @@ structure Phi where
   inputs : Array (Nat × Value)
   deriving Inhabited, DecidableEq, Repr
 
-/-- Retain the original integer phi encoding exactly. -/
-instance : ToJson Phi where
-  toJson p :=
-    let tag := match p.ty with
-      | .int b => ("bits", toJson b)
-      | .fp t => ("float", toJson t)
-    Json.mkObj [("dst", toJson p.dst), tag, ("inputs", toJson p.inputs)]
-
-instance : FromJson Phi where
-  fromJson? j := do
-    let ty ← if (← j.getObj?).contains "bits" then Ty.int <$> j.getObjValAs? Nat "bits"
-      else Ty.fp <$> j.getObjValAs? ScalarType "float"
-    return ⟨← j.getObjValAs? Nat "dst", ty, ← j.getObjValAs? (Array (Nat × Value)) "inputs"⟩
-
 inductive Exit where
   | jump (dest : Nat)
   | branch (c : Value) (yes no : Nat)
   | switch (bits : Nat) (v : Value) (other : Nat) (cases : Array (UInt64 × Nat))
-  | ret (v : Option Value)
-  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
+  | ret
+  deriving Inhabited, DecidableEq, Repr
 
-structure Block where
-  phis : Array Phi
-  body : Array (Nat × Expr)
-  exit : Exit
-  deriving Inhabited, DecidableEq, Repr, FromJson, ToJson
-
-abbrev Graph := Array Block
+/-- One terminator per block suffices to compute dominance and predecessors. -/
+abbrev Graph := Array Exit
 
 def Expr.ty : Expr → Ty
-  | .binary _ b .. | .select b .. | .cast _ _ b _ | .external b => .int b
+  | .binary _ b .. | .select b .. | .cast _ _ b _ => .int b
   | .cmp .. | .fcmp .. => .int 1
-  | .fp _ t .. | .sqrt t .. | .fpCast _ t .. | .fpSelect t .. | .fpExternal t => .fp t
+  | .fp _ t .. | .sqrt t .. | .fpCast _ t .. | .fpSelect t .. => .fp t
 
 def Expr.uses : Expr → List (Ty × Value)
   | .binary _ b x y | .cmp _ b x y => [(.int b, x), (.int b, y)]
@@ -135,21 +112,17 @@ def Expr.uses : Expr → List (Ty × Value)
   | .sqrt t x => [(.fp t, x)]
   | .fpCast s _ x => [(.ofScalar s, x)]
   | .fpSelect t c x y => [(.int 1, c), (.fp t, x), (.fp t, y)]
-  | .external .. | .fpExternal .. => []
 
 def Exit.targets : Exit → List Nat
   | .jump d => [d]
   | .branch _ t f => [t, f]
   | .switch _ _ d cases => d :: cases.toList.map Prod.snd
-  | .ret _ => []
+  | .ret => []
 
-def Exit.usesFor (output : ScalarType) : Exit → List (Ty × Value)
+def Exit.uses : Exit → List (Ty × Value)
   | .branch c .. => [(.int 1, c)]
   | .switch b v .. => [(.int b, v)]
-  | .ret (some v) => [(.ofScalar output, v)]
   | _ => []
-
-def Exit.uses := Exit.usesFor .i64
 
 def validWidth (b : Nat) : Bool := 0 < b && b ≤ 64
 
@@ -205,7 +178,6 @@ def Expr.eval (regs : Array UInt64) : Expr → UInt64
   | .fpCast src dst x => castWord src dst (x.read regs)
   | .fcmp op ty x y => (op.test ty (x.read regs) (y.read regs)).toUInt64
   | .fpSelect _ c x y => if c.read regs == 1 then x.read regs else y.read regs
-  | .external _ | .fpExternal _ => 0  -- replaced with the effect result in boot
 
 /-- All operands use the pre-edge register file, including on self edges. -/
 def enter (phis : Array Phi) (pred : Nat) (regs : Array UInt64) : Except String (Array UInt64) := do
@@ -223,42 +195,6 @@ def Exit.next (regs : Array UInt64) : Exit → Option Nat
   | .jump d => some d
   | .branch c t f => some (if c.read regs == 1 then t else f)
   | .switch _ v d cs => some (((cs.find? (·.1 == v.read regs)).map Prod.snd).getD d)
-  | .ret _ => none
-
-def registers (g : Graph) (args : Nat) : Nat :=
-  g.foldl (fun k b => k + b.phis.size + b.body.size) args
-
-structure State where
-  regs : Array UInt64
-  pc : Nat := 0
-  pred : Nat := 0
-  position : Nat := 0
-
-/-- Simultaneous phi assignments occur on entry. A transition then
-    evaluates one ordinary instruction or the terminator, never a loop. -/
-def step (g : Graph) (s : State) : Except String (Sum UInt64 State) := do
-  let some b := g[s.pc]? | throw "missing worker block"
-  let regs ← if s.position == 0 then enter b.phis s.pred s.regs else pure s.regs
-  if let some (dst, e) := b.body[s.position]? then
-    return .inr { s with regs := regs.set! dst (e.eval regs), position := s.position + 1 }
-  if let some target := b.exit.next regs then
-    return .inr { regs, pc := target, pred := s.pc }
-  let .ret (some v) := b.exit | throw "worker needs a value"
-  return .inl (v.read regs)
-
-/-- Consume each state exactly once. A for-loop with an early return retains
-    the old state during step, forcing a full register copy on each write. -/
-def run.go (g : Graph) (s : State) : Nat → Except String UInt64
-  | 0 => .error "worker reference execution exhausted its instruction limit"
-  | fuel + 1 =>
-    match step g s with
-    | .error msg => .error msg
-    | .ok (.inl x) => .ok x
-    | .ok (.inr next) => run.go g next fuel
-
-/-- A reference run is bounded independently of verification. Native code
-    retains the LLVM loop and does not impose this interpreter limit. -/
-def run (g : Graph) (arg : UInt64) (fuel : Nat := 1000000) : Except String UInt64 :=
-  run.go g { regs := (Array.replicate (registers g 1) (0 : UInt64)).set! 0 arg } fuel
+  | .ret => none
 
 end LLVOS.SSA

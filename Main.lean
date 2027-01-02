@@ -1,7 +1,5 @@
 import LLVOS.LLO1.Inspect
 import LLVOS.Doctor
-import LLVOS.Targets
-import LLVOS.Device.Plan
 
 open LLVOS System
 
@@ -26,13 +24,7 @@ private def usage := version ++ "\n\n" ++
   "Use --link-llvm=FILE.ll or --link-llvm=FILE.bc for each calculation library.\n" ++
   "Bind arguments with --llvos-arg=NAME=VALUE when checking or running a program.\n" ++
   "Run with mpiexec -n SIZE llvos-lli [--llvos-broadcast|--llvos-per-rank] FILE.llo\n" ++
-  "or mpiexec -n SIZE llvos-image IMAGE. See llvos-lli --help for launch options.\n\n" ++
-  "Offline device fixtures only (no LLO 1 execution)\n" ++
-  "  llvos --emit-device-llvm FILE.llo\n" ++
-  "  llvos --emit-device-plan FILE.llo SIZE RANK\n" ++
-  "  llvos --check-device-trace FILE.llo SIZE RANK TRACE.json\n" ++
-  "  llvos --emit-ptx FILE.llo -o OUTPUT\n" ++
-  "  llvos --emit-tile FILE.llo -o OUTPUT"
+  "or mpiexec -n SIZE llvos-image IMAGE. See llvos-lli --help for launch options."
 
 private def number (s : String) : IO Nat :=
   IO.ofExcept (Parser.number s 2147483647)
@@ -85,15 +77,6 @@ private def link (opts : LLO1.Options) (file output : String) : IO Unit := do
   | .host ir => LLO1.stage output fun path => Reader.link ir path.toString
   | .source im _ => LLO1.linkImage im output
 
--- The offline device tools still operate on their original source fixtures.
--- A fixture is never passed to the CPU compiler, Image reader or MPI launcher.
-private def device (file : String) (args : List String) : IO Execution := do
-  unless file.endsWith ".llo" do throw <| IO.userError "expected an offline .llo device fixture"
-  let input ← IO.ofExcept ((← parseDistributed (← IO.FS.readFile file)).mapError toString)
-  let params := args.toArray.map ("--llvos-arg=" ++ ·)
-  IO.ofExcept (input.prepare params (← IO.getEnv "LLVOS_PLACEMENT")
-    (← IO.getEnv "LLVOS_HOST_LIMIT_BYTES") (← IO.getEnv "LLVOS_WINDOW_DISABLE"))
-
 private def run (args bindings : List String) (opts : LLO1.Options) : IO Unit := do
   let command := args.headD ""
   if opts.explicit && command.startsWith "-" && !["--check", "--inspect", "--emit-llo-ir",
@@ -102,7 +85,6 @@ private def run (args bindings : List String) (opts : LLO1.Options) : IO Unit :=
   if !bindings.isEmpty && (!command.startsWith "--" ||
       ["--help", "--version", "--emit-llo-ir", "--emit-image", "--embed-image"].contains command) then
     throw <| IO.userError "pass --llvos-arg when checking, specializing or running the program"
-  let load := fun file => device file bindings
   match args with
   | ["--help"] | ["-h"] => printResult usage
   | ["--version"] => printResult version
@@ -154,20 +136,6 @@ private def run (args bindings : List String) (opts : LLO1.Options) : IO Unit :=
     let (_, p) ← compile file opts
     for path in [output, output ++ ".json"] do LLO1.distinctOutput (file :: opts.libraries.toList) path
     LLO1.emitObject p bindings (← number n) (← number rank) file triple output
-  | ["--emit-device-llvm", file] =>
-    printResult (Device.nvptx (← Targets.kernels (← load file)))
-  | ["--emit-device-plan", file, n, rank] =>
-    let plan ← IO.ofExcept (Device.plan (← load file) (← number n) (← number rank))
-    printResult (plan.description.pretty 100)
-  | ["--check-device-trace", file, n, rank, trace] =>
-    let plan ← IO.ofExcept (Device.plan (← load file) (← number n) (← number rank))
-    let record ← IO.ofExcept (Lean.Json.parse (← IO.FS.readFile trace))
-    IO.ofExcept (plan.check record)
-    printResult "offline device trace accepted"
-  | ["--emit-ptx", file, "-o", output] =>
-    Targets.emitPTX (← Targets.kernels (← load file)) file output
-  | ["--emit-tile", file, "-o", output] =>
-    Targets.emitTile (← Targets.kernels (← load file)) file output
   | [file, "-o", output] => link opts file output
   | [file] => link opts file "a.out"
   | _ => throw (IO.userError usage)

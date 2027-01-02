@@ -1,7 +1,11 @@
 module
 
-public import LLVOS.IR
+public import LLVOS.Floating
 public import LLVOS.Diagnostic
+
+/-- External decimal fields consist of ASCII digits with no separators. -/
+public def LLVOS.decimalNat? (s : String) : Option Nat :=
+  if s.isEmpty || !s.all Char.isDigit then none else s.toNat?
 
 namespace LLVOS.Parser
 

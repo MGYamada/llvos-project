@@ -7,7 +7,7 @@ import sys
 import tempfile
 from time import perf_counter
 
-from native import ROOT, check, run
+from support import ROOT, check, run
 
 
 CLI = ROOT / ".lake/build/bin/llvos"

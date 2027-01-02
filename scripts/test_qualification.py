@@ -1,6 +1,6 @@
 """Exercise private evidence checks in public CI with synthetic records."""
 
-from collections import Counter
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 import sys
@@ -13,73 +13,53 @@ from check_ctest import check_ctest, REQUIRED
 from verify_vm import compare_archive, summarize
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from multihost import Campaign, SUITE, check_cache, check_short_windows
+from multihost import INPUTS, SUITE, check_cache, check_trace, schedule, validate_schedule
 
 
 class QualificationTests(unittest.TestCase):
-    def test_short_window_policy(self):
-        for name in ("memory", "split", "split-reverse"):
-            writes = int(name != "memory")
-            common = dict(partials=1 + writes, updates=4 * (1 + writes))
-            rma = Counter(get=3, put=writes, **common)
-            messages = Counter(messages=3 + writes, **common)
-            for revision in (3, 4, 5, 6, 7, 8):
-                good, wrong = (rma, messages) if revision < 5 else (messages, rma)
-                check_short_windows(name, good, revision, None)
-                check_short_windows(name, messages, revision, "rma")
-                with self.assertRaises(AssertionError):
-                    check_short_windows(name, wrong, revision, None)
-                with self.assertRaises(AssertionError):
-                    check_short_windows(name, rma, revision, "rma")
-
     def test_vm_schedule(self):
-        original = Campaign.schedule(1)
-        previous = Campaign.schedule(2)
-        floating = Campaign.schedule(3)
-        control = Campaign.schedule(4)
-        inputs = Campaign.schedule(5)
-        extents = Campaign.schedule(6)
-        linked_jobs = Campaign.schedule(7)
-        current = Campaign.schedule(SUITE)
-        self.assertEqual(tuple(map(len, (original, previous, floating, control, inputs, extents, linked_jobs, current))),
-                         (62, 73, 77, 82, 87, 91, 101, 104))
-        self.assertEqual(previous[:62], original)
-        self.assertEqual(floating[:73], previous)
-        self.assertEqual(control[:77], floating)
-        self.assertEqual(inputs[:82], control)
-        self.assertEqual(extents[:87], inputs)
-        self.assertEqual(linked_jobs[:91], extents)
-        self.assertEqual(current[:101], linked_jobs)
-        self.assertEqual(current[101:], [(name, name, (2, 1), None, {})
-                                         for name in ("gradient-descent", "matmul", "tensor-contract")])
-        self.assertEqual([(key, opts["delivery"], opts.get("veto")) for key, *_, opts in inputs[82:]],
-                         [("lli", "source", None), ("lli", "bitcode", None),
-                          ("lli", "missing", "input"), ("lli", "corrupt", "input"),
-                          ("from-bc", "deployed", None)])
-        self.assertEqual(extents[87:], [
-            (key, "profile", (2, 1), None, dict(delivery=mode, length=n))
-            for key, mode in (("profile-lli", "bitcode"), ("profile-deployed", "deployed"))
-            for n in (256, 512)])
-        for offset, suffix in [(91, "lli"), (95, "deployed")]:
-            linked, *runs = current[offset:offset+4]
-            self.assertEqual(linked[:3], ("linked-" + suffix, "llvm-worker", (2, 1)))
-            self.assertEqual([(k, opts["cache"], opts["binding"]) for k, *_, opts in runs], [
-                ("parameters-" + suffix, status, values) for status, values in
-                [("miss", [5, 3, 7, 1]), ("hit", [5, 3, 7, 1]), ("miss", [1, 8, 23, 0])]])
-        self.assertEqual(linked_jobs[99:], [
-            ("device-split-lli", "device-split", (1, 1), None, dict(delivery="bitcode", length=n))
-            for n in (513, 515)])
-        self.assertEqual([(name, slots, probe, opts.get("policy"))
-                          for _, name, slots, probe, opts in floating[73:]], [
-            ("floating", (1, 1), None, None), ("fp-pairs", (1, 1), "fp", None),
-            ("floating", (2, 1), None, None), ("fp-pairs", (2, 1), "fp", "parity"),
-        ])
-        self.assertEqual([(name, slots, probe, opts.get("policy"))
-                          for _, name, slots, probe, opts in control[77:]], [
-            ("decision", (2, 2), None, "decision"), ("subgroup", (2, 2), None, None),
-            ("feedback", (1, 1), None, None), ("jacobi-f64", (1, 1), None, None),
-            ("llvm-worker", (2, 1), None, None),
-        ])
+        jobs = schedule()
+        self.assertEqual(len(jobs), 30)
+        for name in INPUTS:
+            self.assertEqual({(j["mode"], tuple(j["slots"])) for j in jobs if j["name"] == name
+                              and not j.get("error") and not j.get("trace")},
+                             {("source", (1,)), ("image", (2,)), ("source", (1, 1)), ("image", (2, 1))})
+        self.assertEqual([(j["mode"], j.get("cache")) for j in jobs if "trace" in j],
+                         [("image", "miss"), ("embedded", "hit"), ("embedded", None)])
+        guests = [dict(name=n, ip=n, boot=n, hostname=n) for n in ("a", "b")]
+        names = {"llvos-run", "llvos-lli", "llvos-image", "reverse"} | {f"{n}.image" for n in INPUTS}
+        report = dict(complete=True, suite=SUITE, guests=guests,
+                      sources={job["name"]: "input" for job in jobs},
+                      binaries={n: {"sha256": dict(a="one", b="one")} for n in names},
+                      jobs=[dict(spec=j) for j in jobs])
+        validate_schedule(report)
+        for mutate in (lambda r: r["guests"][0].update(boot="b"),
+                       lambda r: r["jobs"].pop(),
+                       lambda r: r["jobs"][0]["spec"].update(slots=[2, 1]),
+                       lambda r: r["binaries"].pop("llvos-run"),
+                       lambda r: r["binaries"]["reverse"]["sha256"].update(b="other"),
+                       lambda r: r["sources"].pop("wait"),
+                       lambda r: r.update(complete=False)):
+            changed = deepcopy(report)
+            mutate(changed)
+            with self.assertRaises(AssertionError):
+                validate_schedule(changed)
+
+    def test_reverse_trace(self):
+        inp = dict(entry="@run", limit=1000000, placement=[2, 2, 0], ranks=3, processes=3,
+                   program="a" * 64, parameters=[dict(name="data", access=2, type=64, length=4,
+                       sha256="73e200e2b048c86d4e8c86b86bf62bbda84c7384e34e250b01aa30ab29d234a4")])
+        record = dict(format="llvos.trace", generation=1, runtime=1, image=1, trace=1,
+                      inputs=inp, arrays=[dict(name="data",
+                          sha256="11f24b88c083933c2ef896f0edf4e61cfccd22ea2e8bb5e72774d93183ccf98b")],
+                      events=[["block", 0], ["launch", 0, 0], ["borrow", 0, 0, 0, 4, 2],
+                              ["wait", 0], ["commit", 0, 0, 4], ["return", 0]],
+                      results=[], error="")
+        check_trace(record)
+        for damaged in (dict(trace=2), dict(arrays=[]), dict(events=record["events"][:-1]),
+                        dict(inputs=dict(inp, placement=[0, 1, 2])), dict(inputs=dict(inp, parameters=[]))):
+            with self.assertRaises(AssertionError):
+                check_trace({**record, **damaged})
 
     def test_cross_host_cache(self):
         good = "\n".join(f"LLVOS {kind} rank={rank} {detail}" for rank in range(3)
@@ -90,18 +70,6 @@ class QualificationTests(unittest.TestCase):
                     good.replace("load_ms", "compile_ms"), good + "\nerror"):
             with self.assertRaises(AssertionError):
                 check_cache(bad, 3, "hit")
-
-    def test_cross_host_decisions(self):
-        for name, crossings, syncs in (("decision", 6, 12), ("subgroup", 1, 2)):
-            counts = Counter({"flow-receive": crossings, "flow-confirm": crossings,
-                              "flow-sync": syncs})
-            Campaign.coverage(name, (2, 2), counts)
-            for event in counts:
-                for delta in (-1, 1):
-                    altered = counts.copy()
-                    altered[event] += delta
-                    with self.assertRaises(AssertionError):
-                        Campaign.coverage(name, (2, 2), altered)
 
     def test_suites(self):
         suite = ET.Element("testsuite")
@@ -139,7 +107,7 @@ class QualificationTests(unittest.TestCase):
 
     def test_identical_binary(self):
         hashes = {"a": "one", "b": "two"}
-        report = dict(guests=[{"name": g} for g in hashes], jobs=[], negative_controls={},
+        report = dict(guests=[{"name": g} for g in hashes], jobs=[],
                       binaries={"example": {"sha256": hashes}})
         with self.assertRaises(SystemExit):
             summarize(report)

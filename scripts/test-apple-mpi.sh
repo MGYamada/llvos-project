@@ -12,11 +12,10 @@ setup="$root/builds/$name"
 container system status
 mkdir -p "$cache" "$root/builds"
 mkdir -m 700 "$setup"
-lake build llvos llvos_model_tests
-.lake/build/bin/llvos --check examples/llo1-step.llo
-# The archived VM suite still exercises the previous source model.
-.lake/build/bin/llvos_model_tests --check examples/llvm-worker.llo
-.lake/build/bin/llvos_model_tests --check examples/profile.llo --llvos-arg=N=512
+lake build llvos
+for program in examples/llo1-*.llo; do
+    .lake/build/bin/llvos --check "$program"
+done
 
 bash scripts/arm64-tools.sh fetch "$cache" native
 
@@ -30,7 +29,7 @@ then
 fi
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$setup/project.tar.gz" \
     CMakeLists.txt LICENSE NOTICE lean-toolchain lakefile.toml lake-manifest.json FinSystem FinSystem.lean \
-    CoTangent CoTangent.lean LLVOS LLVOS.lean Main.lean Tests.lean scripts native tests examples concept
+    CoTangent CoTangent.lean LLVOS LLVOS.lean Main.lean Tests.lean scripts native tests examples
 
 a="llvos-a-$$"
 b="llvos-b-$$"

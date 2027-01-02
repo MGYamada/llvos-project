@@ -233,7 +233,7 @@ private def expression (regs : Names) (functions : Array Signature) (rhs : List 
       if let .lit n := y then
         if n.toNat >= b then throw <| diagnostic .invalidRange "invalid shift count"
   | _ =>
-    unless SSA.legal false e do throw <| diagnostic .typeMismatch "invalid scalar operation or cast"
+    unless SSA.legal e do throw <| diagnostic .typeMismatch "invalid scalar operation or cast"
   return .pureOp e
 
 private structure Scope where
@@ -357,7 +357,7 @@ def parseBody (d : Definition) (loc : Locations) (kind : Kind) (sig : Signature)
         unless !vs.isEmpty && values.map Prod.fst == sig.results do
           let types := if sig.results.isEmpty then "void" else String.intercalate ", " (sig.results.toList.map toString)
           throw <| (diagnostic .typeMismatch s!"expected ret {types}").onLine b.term.number
-        pure (SSA.Exit.ret none, values)
+        pure (SSA.Exit.ret, values)
       else do
         let term ← (SSA.Text.terminator s.scalars labels b.term.words).mapError (·.onLine b.term.number)
         pure (term, #[])

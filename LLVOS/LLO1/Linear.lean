@@ -199,7 +199,7 @@ def validate (f : Function) (rows : Array Positions) (idx : SSA.Index) (defs : S
     let mut s := first
     for a in b.body, line in rows[i]!.body do
       s ← (step s a).mapError (·.onLine line)
-    if b.exit matches .ret _ then (finish s).mapError (·.onLine rows[i]!.term)
+    if b.exit matches .ret then (finish s).mapError (·.onLine rows[i]!.term)
     for j in b.exit.targets do
       let moves := f.blocks[j]!.moves
       let state ← (move s moves i).mapError (·.onLine rows[i]!.term)

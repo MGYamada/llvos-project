@@ -6,7 +6,7 @@ import platform
 import re
 import subprocess
 
-from native import check
+from support import check
 
 
 def clients(cmake, cwd, prefix, invoke):

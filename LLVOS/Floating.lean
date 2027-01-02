@@ -1,10 +1,8 @@
 module
 
-public import Lean.Data.Json.FromToJson.Basic
-
 @[expose] public section
 
-/-! Values travel across the worker ABI as words. Only arithmetic and
+/-! The scalar evaluator stores bit patterns in words. Only arithmetic and
     conversions interpret those words. In particular, a copy must not call
     Float.ofBits: Lean canonicalizes NaNs on the way into and out of Float. -/
 
@@ -12,7 +10,7 @@ namespace LLVOS
 
 inductive ScalarType where
   | i64 | f32 | f64
-  deriving Repr, DecidableEq, Inhabited, Lean.FromJson, Lean.ToJson
+  deriving Repr, DecidableEq, Inhabited
 
 instance : ToString ScalarType where
   toString
@@ -27,12 +25,6 @@ def ScalarType.llvm : ScalarType → String
 
 def ScalarType.isFloat (t : ScalarType) : Bool := t != .i64
 
-/-- Runtime tag, independent of the size of the wire representation. -/
-def ScalarType.code : ScalarType → Nat
-  | .i64 => 0
-  | .f32 => 1
-  | .f64 => 2
-
 def ScalarType.bytes (t : ScalarType) : Nat := if t == .f32 then 4 else 8
 
 def ScalarType.valid (t : ScalarType) (x : UInt64) : Bool :=
@@ -46,7 +38,7 @@ def ScalarType.format (ty : ScalarType) (x : UInt64) : String :=
 
 inductive FPOp where
   | add | sub | mul | div
-  deriving Repr, DecidableEq, Lean.FromJson, Lean.ToJson
+  deriving Repr, DecidableEq
 
 def FPOp.mnemonic : FPOp → String
   | .add => "fadd"
@@ -90,18 +82,5 @@ def castWord (src dst : ScalarType) (x : UInt64) : UInt64 :=
   | .f32, .f64 => encode64 (Float32.ofBits x.toUInt32).toFloat
   | .f64, .f32 => encode32 (Float.ofBits x).toFloat32
   | _, _ => panic! "invalid scalar conversion"
-
-inductive FieldOp where
-  | add | mul
-  deriving Repr, DecidableEq, Lean.FromJson, Lean.ToJson
-
-def FieldOp.code : FieldOp → Nat
-  | .add => 0
-  | .mul => 1
-
-def FieldOp.eval (op : FieldOp) (ty : ScalarType) (x y : UInt64) : UInt64 :=
-  match op with
-  | .add => FPOp.add.eval ty x y
-  | .mul => FPOp.mul.eval ty x y
 
 end LLVOS

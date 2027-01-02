@@ -7,7 +7,7 @@ import shutil
 import sys
 import tempfile
 
-from native import ROOT, check, run
+from support import ROOT, check, run
 import sdk_clients
 
 
@@ -102,7 +102,11 @@ def main(cmake, build, llvm, mpi):
         (override / "llvm-dis").write_text("#!/bin/sh\nprintf 'LLVM version 23.1.70\\n'\n")
         doctor("source", env=source_env, failure="llvm-dis")
 
-        check(not (lib / "libllvos_runtime.a").exists() and not (lib / "bin/llvos-tool").exists(), lib)
+        check({p.name for p in lib.glob("*.a")} == {"libllo1_cpu.a", "libllvos_LLVOS.a"}, lib)
+        check(not (lib / "bin/llvos-tool").exists(), lib)
+        for example in step.parent.glob("*.llo"):
+            check(example.read_text().startswith("llo 1\n"), example)
+            invoke("llvos", "--check", example)
         src = cwd / "entry.llo"
         src.write_text(step.read_text().replace("add i64 %index, 1", "call i64 @twice(i64 %index)"))
         helper = cwd / "helper.ll"

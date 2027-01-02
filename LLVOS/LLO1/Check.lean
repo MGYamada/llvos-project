@@ -39,8 +39,7 @@ private def operands (f : Function) (kind : Kind) (rows : Array Positions) (idx 
   for i in idx.order do
     let b := f.blocks[i]!
     let term := rows[i]!.term
-    let validInputs := fun (preds : List Nat) =>
-      !preds.isEmpty && preds.mergeSort == idx.preds[i]!.mergeSort
+    let validInputs := SSA.matchesPreds idx i
     for m in b.moves do
       unless validInputs (m.inputs.map Prod.fst) &&
           m.inputs.all (fun (j, x) => m.inputs.lookup j == some x) do
@@ -48,10 +47,8 @@ private def operands (f : Function) (kind : Kind) (rows : Array Positions) (idx 
     for p in b.phis do
       unless validInputs (p.inputs.toList.map Prod.fst) do
         throw <| failAt term "phi inputs must match predecessor edges"
-      for (pred, v) in p.inputs do
-        unless SSA.available defs idx pred (f.blocks[pred]!.body.size+1) p.ty v &&
-            p.inputs.toList.lookup pred == some v do
-          throw <| failAt term "invalid phi input type, value or dominance"
+      unless SSA.phiAvailable defs idx (fun j => f.blocks[j]!.body.size + 1) p do
+        throw <| failAt term "invalid phi input type, value or dominance"
       if p.inputs.all (·.2 == p.inputs[0]!.2) && availableAtStartup known p.inputs[0]!.2 then
         known := known.set! p.dst true
     for a in b.body, k in [1:b.body.size+1] do
@@ -75,7 +72,7 @@ private def operands (f : Function) (kind : Kind) (rows : Array Positions) (idx 
       unless (cases.toList.map Prod.fst).Nodup do throw <| failAt term "duplicate switch case"
 
 private def validate (f : Function) (kind : Kind) (rows : Array Positions) : Except Diagnostic Unit := do
-  let graph := f.blocks.map fun b => SSA.Block.mk #[] #[] b.exit
+  let graph := f.blocks.map (·.exit)
   let idx ← asDiagnostic (SSA.index graph)
   let defs ← definitions f kind
   operands f kind rows idx defs
