@@ -19,6 +19,15 @@ private def symbol (name : String) : Except Diagnostic Unit := do
       name.startsWith "@__llvos" || name.startsWith "@llvm." then
     throw <| diagnostic .invalidIdentifier s!"reserved symbol {name}"
 
+-- LLVM prints a display-only comment before the is.fpclass mask. Remove
+-- it from verified library text before the tokens become part of an Image.
+private def libraryWords (ws : List String) : List String := Id.run do
+  let _ :: "=" :: "call" :: "i1" :: fn :: _ := ws | return ws
+  unless fn.startsWith "@llvm.is.fpclass." do return ws
+  let [before, comment] := ws.splitOn "/*" | return ws
+  let [_, after] := comment.splitOn "*/" | return ws
+  return before ++ after
+
 /-- The library path only receives LLVM-verified, disassembled IR. Reject
     unsupported module constructs instead of erasing their semantics. -/
 private def definitions (lines : List Line) (library : Bool) :
@@ -37,7 +46,7 @@ private def definitions (lines : List Line) (library : Bool) :
         body := #[]
         locs := #[]
       else
-        body := body.push line.words
+        body := body.push (if library then libraryWords line.words else line.words)
         locs := locs.push line.number
     else
       if library && line.words.head? == some "source_filename" then continue
@@ -175,13 +184,20 @@ def signature (d : Definition) (kind : Kind) : Except Diagnostic (Signature × C
   | .helper => results := #[← tyOf tag]
   return (⟨name, params, results⟩, count)
 
+private def typedValue (regs : Names) (ws : List String) : Except Diagnostic (Ty × Value) := do
+  let bad := diagnostic .syntaxError "expected a typed scalar operand"
+  let (t, x) ← match ws with
+    | [t, x] => pure (t, x)
+    | [t, nan, "(", payload, ")"] =>
+      -- LLVM 23 prints NaN payloads with parentheses.
+      unless ["nan", "snan", "-nan", "-snan", "+nan", "+snan"].contains nan do throw bad
+      pure (t, nan ++ "(" ++ payload ++ ")")
+    | _ => throw bad
+  let ty ← tyOf t
+  return (ty, ← operand regs ty x)
+
 private def typedValues (regs : Names) (ws : List String) : Except Diagnostic (Array (Ty × Value)) := do
-  let mut out := #[]
-  for pair in items ws do
-    let [t, x] := pair | throw <| diagnostic .syntaxError "expected a typed scalar operand"
-    let ty ← tyOf t
-    out := out.push (ty, ← operand regs ty x)
-  return out
+  return (← (items ws).mapM (typedValue regs)).toArray
 
 private def stripParen (ws : List String) : Except Diagnostic (List String) := do
   let ")" :: rest := ws.reverse | throw <| diagnostic .syntaxError "missing closing parenthesis"
@@ -194,13 +210,6 @@ private def expression (regs : Names) (functions : Array Signature) (rhs : List 
     let ty ← tyOf t
     let operands ← stripParen args
     let vals ← typedValues regs operands
-    if name == "@llvm.sqrt.f32" || name == "@llvm.sqrt.f64" then
-      let expected := if name == "@llvm.sqrt.f32" then ScalarType.f32 else .f64
-      unless ty == .fp expected && vals.map Prod.fst == #[ty] do
-        let arg := match operands with | [_, x] => x | _ => "%x"
-        throw <| diagnostic .typeMismatch "wrong square root signature" []
-          (some s!"Use call {expected.llvm} {name}({expected.llvm} {arg})")
-      return .pureOp (.sqrt expected vals[0]!.2)
     let some id := functions.findIdx? (·.name == name) |
       throw <| diagnostic .unknownWorker s!"unresolved {ty} function {name}"
     let f := functions[id]!
@@ -245,6 +254,8 @@ private def expression (regs : Names) (functions : Array Signature) (rhs : List 
 private structure Scope where
   scalars : Names := {}
   handles : Names := {}
+  -- The aggregate itself is not a scalar. Only extractvalue can name it.
+  pairs : Std.HashMap String (Nat × Ty × Ty) := {}
   slots : Nat := 0
 
 private def Scope.insert (s : Scope) (x : String) (handle : Bool) : Scope :=
@@ -271,16 +282,56 @@ private def scopeOf (sig : Signature) (kind : Kind) (blocks : Array SSA.Text.Blo
         | _ => []
       for (x, isHandle) in ids do
         (identifier x).mapError (·.onLine l.number)
-        if s.scalars.contains x || s.handles.contains x || labels.contains x then
+        if s.scalars.contains x || s.handles.contains x || s.pairs.contains x || labels.contains x then
           throw <| (diagnostic .duplicateName s!"duplicate SSA name {x}").onLine l.number
-        s := s.insert x isHandle
+        if let _ :: "=" :: "call" :: "{" :: t :: "," :: u :: "}" :: _ := l.words then
+          let fst ← (tyOf t).mapError (·.onLine l.number)
+          let snd ← (tyOf u).mapError (·.onLine l.number)
+          s := {s with pairs := s.pairs.insert x (s.slots, fst, snd), slots := s.slots + 2}
+        else s := s.insert x isHandle
   return s
+
+private def intrinsicCall (regs : Names) (dst : Nat) (results : Array Ty)
+    (name : String) (rest : List String) : Except Diagnostic Action := do
+  let operands ← stripParen rest
+  let mut args := #[]
+  let mut spellings := #[]
+  let mut metadata := #[]
+  for field in items operands do
+    if let ["metadata", s] := field then
+      unless args.size == 1 && s.startsWith "!\"" && s.endsWith "\"" do
+        throw <| diagnostic .invalidArgument "expected literal conversion metadata after the first operand"
+      metadata := metadata.push ((s.drop 2).dropEnd 1).toString
+    else
+      args := args.push (← typedValue regs field)
+      spellings := spellings.push (String.join (field.drop 1))
+  return .intrinsic dst (← Intrinsic.check name results args spellings.toList metadata.toList)
 
 private def action (s : Scope) (kind : Kind) (functions kernels : Array Signature)
     (ws : List String) : Except Diagnostic Action := do
   let regs := s.scalars
   let handle := lookup s.handles
   match ws with
+  | dst :: "=" :: "call" :: "{" :: _ :: "," :: _ :: "}" :: name :: "(" :: rest =>
+    let some (id, fst, snd) := s.pairs[dst]? | throw <| diagnostic .syntaxError "expected a result pair"
+    return ← intrinsicCall regs id #[fst, snd] name rest
+  | [dst, "=", "extractvalue", "{", t, ",", u, "}", src, ",", idx] =>
+    let some (id, fst, snd) := s.pairs[src]? |
+      throw <| diagnostic .invalidReference s!"expected an intrinsic result pair, got {src}"
+    unless (← tyOf t) == fst && (← tyOf u) == snd do
+      throw <| diagnostic .typeMismatch s!"incorrect result pair type for {src}"
+    let k ← Parser.number idx 1
+    let v := Value.reg (id+k)
+    -- An identity select preserves NaN bits and participates in the usual
+    -- scalar dominance and startup-availability checks.
+    let copy := match (if k == 0 then fst else snd) with
+      | .int b => SSA.Expr.select b (.lit 1) v v
+      | .fp ty => SSA.Expr.fpSelect ty (.lit 1) v v
+    return .calc (← lookup regs dst) (.pureOp copy)
+  | dst :: "=" :: "call" :: t :: name :: "(" :: rest =>
+    if name.startsWith "@llvm." then
+      return ← intrinsicCall regs (← lookup regs dst) #[← tyOf t] name rest
+    return .calc (← lookup regs dst) (← expression regs functions ("call" :: t :: name :: "(" :: rest))
   | [dst, "=", "load", t, x, ",", i] =>
     if kind == .helper then throw <| diagnostic .unknownInstruction "calculation functions cannot access slices"
     return .load (← lookup regs dst) (← element t) (← handle x) (← value regs 64 i)

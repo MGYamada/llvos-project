@@ -47,13 +47,13 @@ def Read.code : Read → Nat
   | .index => 2
 
 inductive Fault where
-  | bounds | division | shift | limit
+  | bounds | division | shift | limit | intrinsic
   deriving DecidableEq, Repr, Inhabited
 
-def Fault.all : Array Fault := #[.bounds, .division, .shift, .limit]
-def Fault.names := #["bounds", "division", "shift", "limit"]
+def Fault.all : Array Fault := #[.bounds, .division, .shift, .limit, .intrinsic]
+def Fault.names := #["bounds", "division", "shift", "limit", "intrinsic"]
 def Fault.messages := #["load out of bounds", "invalid integer division", "invalid shift count",
-  "kernel execution limit exceeded"]
+  "kernel execution limit exceeded", "invalid intrinsic operand"]
 def Fault.code (f : Fault) : Nat := Fault.all.idxOf f + 1
 def Fault.message (f : Fault) : String := Fault.messages[f.code - 1]!
 

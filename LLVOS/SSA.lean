@@ -77,7 +77,6 @@ inductive Expr where
   | cast (op : Cast) (src dst : Nat) (x : Value)
   | select (bits : Nat) (c x y : Value)
   | fp (op : FPOp) (ty : ScalarType) (x y : Value)
-  | sqrt (ty : ScalarType) (x : Value)
   | fpCast (src dst : ScalarType) (x : Value)
   | fcmp (op : FCmp) (ty : ScalarType) (x y : Value)
   | fpSelect (ty : ScalarType) (c x y : Value)
@@ -102,14 +101,13 @@ abbrev Graph := Array Exit
 def Expr.ty : Expr → Ty
   | .binary _ b .. | .select b .. | .cast _ _ b _ => .int b
   | .cmp .. | .fcmp .. => .int 1
-  | .fp _ t .. | .sqrt t .. | .fpCast _ t .. | .fpSelect t .. => .fp t
+  | .fp _ t .. | .fpCast _ t .. | .fpSelect t .. => .fp t
 
 def Expr.uses : Expr → List (Ty × Value)
   | .binary _ b x y | .cmp _ b x y => [(.int b, x), (.int b, y)]
   | .cast _ b _ x => [(.int b, x)]
   | .select b c x y => [(.int 1, c), (.int b, x), (.int b, y)]
   | .fp _ t x y | .fcmp _ t x y => [(.fp t, x), (.fp t, y)]
-  | .sqrt t x => [(.fp t, x)]
   | .fpCast s _ x => [(.ofScalar s, x)]
   | .fpSelect t c x y => [(.int 1, c), (.fp t, x), (.fp t, y)]
 
@@ -174,7 +172,6 @@ def Expr.eval (regs : Array UInt64) : Expr → UInt64
     (if op == .sext then signExtend src (x.read regs) else x.read regs) &&& mask dst
   | .select _ c x y => if c.read regs == 1 then x.read regs else y.read regs
   | .fp op ty x y => op.eval ty (x.read regs) (y.read regs)
-  | .sqrt ty x => sqrtWord ty (x.read regs)
   | .fpCast src dst x => castWord src dst (x.read regs)
   | .fcmp op ty x y => (op.test ty (x.read regs) (y.read regs)).toUInt64
   | .fpSelect _ c x y => if c.read regs == 1 then x.read regs else y.read regs

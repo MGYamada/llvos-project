@@ -23,6 +23,9 @@ private def definitions (f : Function) (kind : Kind) : Except Diagnostic SSA.Def
     for a in b.body, j in [1:b.body.size+1] do
       match a with
       | .calc dst e => defs ← asDiagnostic (SSA.define defs dst e.ty i j)
+      | .intrinsic dst fn =>
+        for ty in fn.results, k in [:fn.results.size] do
+          defs ← asDiagnostic (SSA.define defs (dst+k) ty i j)
       | .load dst ty .. => defs ← asDiagnostic (SSA.define defs dst ty i j)
       | _ => pure ()
   return defs
@@ -68,6 +71,9 @@ private def operands (f : Function) (kind : Kind) (rows : Array Positions) (idx 
             throw <| failAt row "load requires a readable slice of the same element type"
       | .calc dst e =>
         known := known.set! dst (e.uses.all fun (_, x) => availableAtStartup known x)
+      | .intrinsic dst fn =>
+        let ready := fn.args.all fun (_, x) => availableAtStartup known x
+        for k in [:fn.results.size] do known := known.set! (dst+k) ready
       | .alloc _ _ n _ =>
         unless availableAtStartup known n do throw <| failAt row "allocation length must be known at startup"
       | _ => pure ()

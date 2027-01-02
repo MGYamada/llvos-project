@@ -106,8 +106,33 @@ private def testLLO1 : IO Unit := do
       "generated permission tag"
   IO.println "LLO 1 binding, Image re-admission, linear tickets and reference execution passed"
 
+private def testIntrinsics : IO Unit := do
+  let source := "llo 1
+define llo @run(i64 %n, double %x) system %size {
+  %pair = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %n, i64 1)
+  %length = extractvalue { i64, i1 } %pair, 0
+  %overflow = extractvalue { i64, i1 } %pair, 1
+  %a = alloc double %length
+  %s = call double @llvm.sin.f64(double %x)
+  %c = call double @llvm.cos.f64(double %x)
+  %count = call i64 @llvm.ctpop.i64(i64 %n)
+  release %a
+  ret double %s, double %c, i64 %count, i1 %overflow
+}"
+  let admit := fun text => (LLO1.parse text >>= LLO1.check).mapError toString
+  let p ← IO.ofExcept (admit source)
+  let result ← IO.ofExcept (LLO1.runReference p 2 ["n=7", "x=-0.0"])
+  ensure (result.results == #[0x8000000000000000, 0x3ff0000000000000, 3, 0])
+    "reference intrinsics, signed zero and pair projections"
+  rejects (admit (source.replace "@llvm.sin.f64" "@llvm.sin.f32")) "wrong signature"
+  rejects (admit (source.replace "@llvm.ctpop.i64" "@llvm.unknown.i64")) "unsupported intrinsic"
+  let names := LLO1.Intrinsic.catalog.map Prod.fst
+  ensure (names.eraseDups.length == names.length) "unique intrinsic names"
+  IO.println "LLVM intrinsic validation and reference execution passed"
+
 def main : IO Unit := do
   testSystems
   testCoTangent
   testSSA
   testLLO1
+  testIntrinsics

@@ -4,6 +4,7 @@
 #include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/IRReader/IRReader.h>
@@ -13,6 +14,8 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
+#include <algorithm>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 
@@ -27,6 +30,26 @@ void verify(const llvm::Module &m) {
 
 bool reserved(llvm::StringRef name) {
     return name.starts_with("llvos.") || name.starts_with("llvos_") || name.starts_with("__llvos");
+}
+
+// LLVM verifies the overload. Lean checks the precise LLO signature and
+// immediate operands again, including when loading a saved Image.
+bool supportedIntrinsic(const llvm::Function &f) {
+    static const llvm::StringRef names[] = {
+#include "LLO1Intrinsics.inc"
+    };
+    auto id = f.getIntrinsicID();
+    if (!id || !f.isDeclaration()) return false;
+    auto base = llvm::Intrinsic::getBaseName(id);
+    if (std::find(std::begin(names), std::end(names), base) == std::end(names)) return false;
+    auto scalar = [](llvm::Type *t) {
+        return t->isFloatTy() || t->isDoubleTy() || (t->isIntegerTy() && t->getIntegerBitWidth() <= 64);
+    };
+    for (const auto &arg : f.args())
+        if (!scalar(arg.getType()) && !arg.getType()->isMetadataTy()) return false;
+    if (auto *pair = llvm::dyn_cast<llvm::StructType>(f.getReturnType()))
+        return pair->getNumElements() == 2 && scalar(pair->getElementType(0)) && scalar(pair->getElementType(1));
+    return scalar(f.getReturnType());
 }
 
 void rejectDistributed(const llvm::AttributeList &attrs) {
@@ -120,7 +143,7 @@ struct Interfaces {
                 throw std::runtime_error("expected an ordinary function, found reserved symbol " + label);
             rejectDistributed(f.getAttributes());
             if (name.starts_with("llvm.")) {
-                if (name != "llvm.sqrt.f32" && name != "llvm.sqrt.f64")
+                if (!supportedIntrinsic(f))
                     throw std::runtime_error("unsupported intrinsic " + label);
                 continue;
             }

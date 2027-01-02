@@ -47,6 +47,10 @@ define llo @run() system 2 {
 use the MPI size or an integer launch argument. No process creation,
 placement or neighbor instructions are needed inside a kernel.
 
+Use [checked LLVM intrinsics](docs/llo1-intrinsics.md) in entries, kernels
+and scalar helpers. The [two-source wave example](examples/llo1-waves.llo)
+uses `@llvm.sqrt.f64`, `@llvm.sin.f64` and `@llvm.cos.f64` directly.
+
 ## Build the native compiler and runtime
 
 Use CMake 3.24 or later, C++17, LLVM 23.1.7 with

@@ -3,6 +3,7 @@ module
 public import LLVOS.ABI
 public import LLVOS.SSA.Parse
 public import LLVOS.SSA.Emit
+public import LLVOS.LLO1.Intrinsic
 public import Lean.Data.Json
 
 @[expose] public section
@@ -157,6 +158,8 @@ inductive Argument where
 
 inductive Action where
   | calc (dst : Nat) (expr : Expr)
+  /-- Each result occupies one scalar slot, starting at dst. -/
+  | intrinsic (dst : Nat) (fn : Intrinsic.Call)
   | load (dst : Nat) (ty : Ty) (owner : Nat) (index : Value)
   | alloc (dst : Nat) (ty : Ty) (n initial : Value)
   | split (left right owner : Nat) (cut : Value)
@@ -168,6 +171,7 @@ inductive Action where
 
 def Action.uses : Action → List (Ty × Value)
   | .calc _ e => e.uses
+  | .intrinsic _ fn => fn.args.toList
   | .load _ _ _ i | .split _ _ _ i => [(.int 64, i)]
   | .alloc _ ty n v => [(.int 64, n), (ty, v)]
   | .launch _ _ args => args.toList.filterMap fun a => match a with

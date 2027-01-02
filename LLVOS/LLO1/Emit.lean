@@ -2,6 +2,7 @@ module
 
 public import LLVOS.LLO1.Transfer
 import LLVOS.LLO1.Outline
+import LLVOS.LLO1.IntrinsicIR
 
 public section
 
@@ -82,7 +83,7 @@ private def sourceAction (p : Program) : Action → String
   | .wait t => s!"  call void @llvos.wait(ptr %h{t})\n"
   | .release x => s!"  call void @llvos.release(ptr %h{x})\n"
   | .load d ty x n => s!"  %v{d} = call {ty} @llvos.load.{ty}(ptr %h{x}, i64 {n.llvm})\n"
-  | .calc .. => unreachable!
+  | .calc .. | .intrinsic .. => unreachable!
 
 private def sourceReturn (results : Array (Ty × Value)) (block : Nat) : String := Id.run do
   if results.isEmpty then return "  ret void\n"
@@ -124,10 +125,6 @@ private def get (base ty : String) (slot : Nat) (name : String) : String :=
   s!"  %{name}.addr = getelementptr {ty}, ptr %{base}, i64 {slot}\n" ++
   s!"  %{name} = load {ty}, ptr %{name}.addr\n"
 
-private def guardIR (name ok code : String) : String :=
-  s!"  br i1 {ok}, label %pass.{name}, label %fail.{name}\nfail.{name}:\n" ++
-  s!"  ret i32 {code}\npass.{name}:\n"
-
 private def tick (i : Nat) : String :=
   s!"  %fuel{i} = load i64, ptr %budget\n  %room{i} = icmp ne i64 %fuel{i}, 0\n" ++
   guardIR s!"fuel{i}" s!"%room{i}" (toString Fault.limit.code) ++
@@ -141,9 +138,8 @@ private def entryStorage (p : Program) : String := Id.run do
   for name in ABI.callbacks, slot in [:ABI.callbacks.size] do ir := ir ++ get "ops" "ptr" slot name
   return ir
 
--- There is no bitcast in checked scalar code. Arithmetic and comparisons
--- cannot observe a NaN payload. Follow copies through the selected edge
--- and scalar calls, and normalize only when a result leaves the kernel.
+-- Follow copies through the selected edge and scalar calls. Normalize at
+-- kernel results and before operations that can inspect NaN bits.
 -- Assign the shadow SSA names first, including those used on back edges.
 private def origins (kind : Kind) (f : Function) : Array String := Id.run do
   let mut flags := Array.replicate f.slots "false"
@@ -155,7 +151,11 @@ private def origins (kind : Kind) (f : Function) : Array String := Id.run do
       if phi.ty matches .fp _ then flags := flags.set! phi.dst s!"%computed{phi.dst}"
     for a in b.body do
       match a with
-      | .calc d (.pureOp (.fp ..)) | .calc d (.pureOp (.sqrt ..))
+      | .intrinsic d fn =>
+        if !Builtin.bitwise fn.op then
+          for t in fn.results, i in [:fn.results.size] do
+            if t matches .fp _ then flags := flags.set! (d+i) "true"
+      | .calc d (.pureOp (.fp ..))
       | .calc d (.pureOp (.fpCast ..)) => flags := flags.set! d "true"
       | .calc d (.pureOp (.fpSelect ..)) | .calc d (.call _ (.fp _) _) =>
         flags := flags.set! d s!"%computed{d}"
@@ -283,7 +283,7 @@ private def nativeAction (p : Program) (b : Specialization) (site : String) (a :
   | .release x => ir := s!"  call void %release(ptr %ctx, ptr %h{x})\n"
   | .load d ty x n =>
     ir := s!"  %word{d} = call i64 %load(ptr %ctx, ptr %h{x}, i64 {n.llvm})\n" ++ unpack d ty s!"%word{d}"
-  | .calc .. => unreachable!
+  | .calc .. | .intrinsic .. => unreachable!
   return ir ++ s!"  %status{site} = call i32 %status(ptr %ctx)\n  %ready{site} = icmp eq i32 %status{site}, 0\n" ++
     guardIR site s!"%ready{site}" "-1"
 
@@ -330,6 +330,7 @@ private def emitPart (p : Program) (b : Specialization) (part : Outline.Part) (i
   for a in part.body, j in [:part.body.size] do
     body := body ++ match a with
       | .calc d e => emitCalc p d e true
+      | .intrinsic d fn => Builtin.emit d fn true #[]
       | _ => nativeAction p b (toString j) a
   body := body ++ frameIO part.outputs "out" false ++ "  ret i32 0\n}\n"
   -- The callee can return either a scalar fault or a runtime failure.
@@ -376,6 +377,7 @@ private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : O
     for a in actions, j in [:actions.size] do
       match a with
       | .calc dst e => ir := ir ++ emitCalc p dst e binding.isSome flags
+      | .intrinsic d fn => ir := ir ++ Builtin.emit d fn binding.isSome flags
       | .load dst ty x n =>
         if binding.isSome && kind == .kernel then
           -- Check the original index against the full slice. Only the
@@ -403,7 +405,7 @@ def emit (p : Program) (binding : Option Binding) : String := Id.run do
   let mut ir := if binding.isSome then "" else declarations
   let binding := binding.map fun b =>
     Specialization.mk b (p.kernels.map fun k => k.params.mapIdx fun i _ => k.readMode i)
-  ir := ir ++ "declare float @llvm.sqrt.f32(float)\ndeclare double @llvm.sqrt.f64(double)\n"
+  ir := ir ++ Builtin.declarations p binding.isSome
   for f in p.functions do ir := ir ++ emitFunction p .helper f binding
   for f in p.kernels, i in [:p.kernels.size] do
     let reads := (binding.map fun b => b.reads[i]!).getD #[]
