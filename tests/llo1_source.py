@@ -31,6 +31,11 @@ def test(t):
         return invoke(t.mpi, "-n", 1, lli, *root, ":", "-n", 2, lli, *peers, **opts)
 
     assert launch(source) == "4"
+    for flags in ([], [BROADCAST], [LOCAL]):
+        launch(*flags, "--llvos-arg", "N=512", source, error="--llvos-arg=NAME=VALUE")
+        launch(*flags, source, "--llvos-arg", "N=512", error="--llvos-arg=NAME=VALUE")
+    mixed([LOCAL, source], [LOCAL, "--llvos-arg", "N=512", source], error="--llvos-arg=NAME=VALUE")
+    launch(source, "input.dat", error="unexpected argument 'input.dat'")
     assert launch(BROADCAST, "-", stdin=sample) == "4"
     assert mixed([BROADCAST, source], [BROADCAST, missing]) == "4"
     mixed([LOCAL, source], [LOCAL, missing], error="cannot open .llo source")

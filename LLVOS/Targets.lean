@@ -28,6 +28,7 @@ def save (src output : String) (bytes : ByteArray) (metadata : List (String × J
     (versions : List (String × Json)) : IO Unit := do
   if output.isEmpty || output == "-" then throw <| IO.userError "specify a file for -o OUTPUT and its .json manifest"
   let manifest := output ++ ".json"
+  let mut existing := #[]
   for file in [output, manifest] do
     match ← (FilePath.symlinkMetadata file).toBaseIO with
     | .error (.noFileOrDirectory ..) => pure ()
@@ -36,18 +37,35 @@ def save (src output : String) (bytes : ByteArray) (metadata : List (String × J
       unless info.type == .file do throw <| IO.userError s!"output {file} must be a regular file"
       if src != "-" && (← IO.FS.realPath src) == (← IO.FS.realPath file) then
         throw <| IO.userError "refusing to overwrite the input program"
-  let fields := [("version", toJson 1), ("llvm", toJson "23.1.7"), ("bytes", toJson bytes.size)] ++ versions
+      existing := existing.push file
+  let fields := [("version", toJson 1), ("llvm", toJson Reader.llvmVersion), ("bytes", toJson bytes.size)] ++ versions
   -- Stage both files next to their destinations. Replacing a directory
   -- entry by rename also preserves the source behind a hard link.
   let dir := ((FilePath.mk output).parent.getD ".") /
     s!".llvos-{← IO.Process.getPID}-{← IO.monoNanosNow}"
+  let oldManifest := dir / "previous.json"
+  let oldOutput := dir / "previous"
+  let published ← IO.mkRef false
   IO.FS.createDir dir
   try
     IO.FS.writeBinFile (dir / "artifact") bytes
     IO.FS.writeFile (dir / "manifest") ((Json.mkObj (fields ++ metadata)).compress ++ "\n")
+    -- Withdraw the old manifest first. Even an interruption between
+    -- renames cannot leave it describing a newly published artifact.
+    if existing.contains manifest then IO.FS.rename manifest oldManifest
+    if existing.contains output then IO.FS.rename output oldOutput
     IO.FS.rename (dir / "artifact") output
+    published.set true
     IO.FS.rename (dir / "manifest") manifest
-  finally
+  catch err =>
+    try
+      if (← published.get) && !existing.contains output then IO.FS.removeFile output
+      if ← oldOutput.pathExists then IO.FS.rename oldOutput output
+      if ← oldManifest.pathExists then IO.FS.rename oldManifest manifest
+    catch restore =>
+      throw <| IO.userError s!"{err}\nRestore failed: {restore}\nRecovery files retained in {dir}"
     IO.FS.removeDirAll dir
+    throw err
+  IO.FS.removeDirAll dir
 
 end LLVOS.Targets

@@ -5,6 +5,10 @@ with its Runtime and SDK components. Keep the directory layout intact.
 `llvos doctor --profile sdk --json` checks the tools, headers, library
 and plugin. [Installation tests](../tests/sdk_clients.py) move the
 installation before building and running clients.
+The SDK check compares the MPI library's product banner with the configured
+`mpiexec --version`. A recognized Open MPI versus MPICH/Hydra mismatch
+fails the check. An unidentified site wrapper can pass the availability
+check with an explicit "compatibility unverified" note. No job is started.
 
 ## C and C++ checkers
 
@@ -16,6 +20,12 @@ starts MPI or executes the program being inspected. Each invocation
 uses temporary files for input and output, allowing binary data and
 reports larger than a pipe buffer. The checker inherits the caller's
 environment and working directory.
+
+The client supports `SIGCHLD` set to `SIG_IGN` or `SA_NOCLDWAIT` and leaves
+the host process's signal settings alone. The checker runs with default
+`SIGCHLD` handling for its own subprocesses. When the OS discards its exit
+status, the client recovers the result from the matching CLI's complete
+v1 report. Missing or truncated output in this case yields `NULL` and `EIO`.
 
 ```cmake
 cmake_minimum_required(VERSION 3.24)

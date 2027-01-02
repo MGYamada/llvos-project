@@ -38,6 +38,9 @@ Each `define llo` entry declares `system N`, `system %size` (MPI size), or
 `system %P` for one of its own `i64` parameters. The count must be in
 1 through 2³¹−1. Use `--entry=NAME` to select one of several entries at
 compile time. Bind scalar arguments with `--llvos-arg=P=8` at execution.
+Keep the option and binding together as one word. Linked executables
+reject extra file names and unknown options. Ordinary LLVM programs run
+by `llvos-lli` receive the words after their input file unchanged.
 Use `--link-llvm=FILE.ll` or `--link-llvm=FILE.bc` to supply ordinary
 calculation functions within the checked scalar subset. Neither a generated
 LLVM module nor a library can serve as a distributed source.
@@ -106,6 +109,10 @@ with the callback order, target and ABI. It also supports
 `x86_64-unknown-linux-gnu` and `arm64-apple-macosx`. A rank object needs
 matching runtime callbacks. Use an Image or an embedded executable to
 launch a complete program.
+An update removes the previous manifest from view first and publishes the
+new manifest last. A failed rename restores the old pair. If restoration
+itself fails, the diagnostic identifies the directory with recovery files.
+Use one writer per path and treat a missing manifest as incomplete output.
 
 ## External arrays
 
@@ -263,7 +270,10 @@ extension leaves these numbers unchanged.
 
 For repeated runs, set `LLVOS_JIT_CACHE` to an absolute path to a private
 directory owned by the current user. Treat cached objects as executable
-code. `LLVOS_TIMING=1` reports per-rank input, MPI startup, admission,
+code. Interrupted writes may leave `*.llvos-obj.tmp.*` files. Remove those
+files only while no jobs are using the cache. A later write uses a fresh
+name and leaves other writers' temporary files alone.
+`LLVOS_TIMING=1` reports per-rank input, MPI startup, admission,
 specialization, binding, JIT, cache and execution times on standard error.
 Some phases overlap. See the [benchmark guide](ci.md#toolchain-measurements).
 The key includes the checked computation, specialization, target, runtime

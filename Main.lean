@@ -146,7 +146,12 @@ def main (args : List String) : IO UInt32 := do
       let (message, ok) ← Doctor.report rest version
       printResult message
       return if ok then 0 else 1
-    let (parameters, args) := args.partition (fun arg => arg == "--llvos-arg" || arg.startsWith "--llvos-arg=")
+    if args.contains "--llvos-arg" then
+      let d := diagnostic .usageError "missing value for --llvos-arg" []
+        (some "Use --llvos-arg=NAME=VALUE as one word")
+      if args.contains "--check" && args.contains "--json" then return ← report "error" [d]
+      throw <| IO.userError d.message
+    let (parameters, args) := args.partition (·.startsWith "--llvos-arg=")
     let bindings := parameters.map fun s => (s.drop "--llvos-arg=".length).toString
     let (opts, args) ← IO.ofExcept (LLO1.options args)
     if let "--check" :: rest := args then

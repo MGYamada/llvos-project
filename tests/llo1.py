@@ -29,10 +29,11 @@ def test(tools, llvm, work, mpi=None):
     image = work / "step.image"
     invoke(cli, "--check", source)
     assert invoke(cli, "--run-ref", source, 3) == "4"
+    entry = json.loads(invoke(cli, "--inspect", source, 3, 0, "--json"))["symbol"]
     for rank in (0, 1, 2):
         rank_ir = invoke(cli, "--emit-llvm", source, 3, rank)
         assert f"call ptr %alloc(i64 2, i64 {rank}, i64 3, i64 4" in rank_ir
-        assert "@llvos_entry_v1_1" in rank_ir and "@llvos.launch" not in rank_ir
+        assert "@" + entry in rank_ir and "@llvos.launch" not in rank_ir
         invoke(llvm / "opt", "-passes=verify", "-disable-output", "-", stdin=rank_ir)
     invoke(cli, "--emit-llvm", source, 3, 3, error="rank outside MPI world")
     ir = invoke(cli, "--emit-llo-ir", source)

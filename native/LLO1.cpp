@@ -129,12 +129,15 @@ struct Options {
     void parse(int argc, char **argv, const char *embedded, size_t length) {
         placement = std::getenv("LLVOS_PLACEMENT");
         const int first = embedded ? 1 : 2;
+        if (!embedded && argc > 1 && std::string_view(argv[1]) == "--llvos-arg")
+            throw std::runtime_error(argumentHint);
         if (argc < first)
             throw std::runtime_error("usage: llvos-image IMAGE [-O0|-O2] [--llvos-arg=NAME=VALUE]...");
         bool hasLimit = false;
         for (int i = first; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "-O0" || arg == "-O2") optimize = arg == "-O2";
+            else if (arg == "--llvos-arg") throw std::runtime_error(argumentHint);
             else if (arg.rfind("--llvos-arg=", 0) == 0) add(arg.substr(12));
             else if (arg.rfind("--llvos-part=", 0) == 0) parts.push_back(arg.substr(13));
             else if (arg == "--dump-arrays") dump = true;

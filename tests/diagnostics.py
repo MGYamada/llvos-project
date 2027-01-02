@@ -25,6 +25,13 @@ def report(status, *args):
 
 
 def exercise(path):
+    hint = "--llvos-arg=NAME=VALUE"
+    for options in [["--llvos-arg"], ["--llvos-arg", "N=512"]]:
+        d, = report("error", path, *options)["diagnostics"]
+        check(d["code"] == "usage-error" and hint in d["suggestion"], d)
+        for args in [["--check", path], ["--run-ref", path, 2]]:
+            _, err = run([CLI, *args, *options], success=False, expected_exit=1)
+            check(hint in err, err)
     for code, args in [("input-error", [path]), ("usage-error", []),
                        ("usage-error", ["--json"]), ("usage-error", [path, "extra"])]:
         error, = report("error", *args)["diagnostics"]

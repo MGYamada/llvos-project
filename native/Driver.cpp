@@ -69,7 +69,7 @@ bool information(const Args &args, const std::string &command, const std::string
 bool distributed(const Args &args) {
     for (size_t i = 1; i < args.size(); ++i) {
         const auto &arg = args[i];
-        if (arg == "--llvos-broadcast" || arg == "--llvos-per-rank") return true;
+        if (arg == "--llvos-broadcast" || arg == "--llvos-per-rank" || arg == "--llvos-arg") return true;
         if (arg == "--help" || arg == "--version" || arg == "-help" || arg == "-version" ||
             arg == "-" || arg.rfind("@", 0) == 0) return false;
         if (arg == "-load" || arg == "--load" || arg == "-entry-function" ||

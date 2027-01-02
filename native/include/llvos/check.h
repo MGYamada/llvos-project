@@ -20,6 +20,9 @@ unsigned llvos_check_api_version(void);
  *
  * An accepted, rejected or erroneous check returns an owned handle. NULL
  * indicates an API or process error (see errno), never a program rejection.
+ * SIGCHLD may be ignored. The client preserves the caller's signal policy.
+ * If the OS discards the exit status, a complete CLI v1 report is required
+ * to recover it. A missing or truncated report fails with EIO.
  * No MPI runtime or program code is started by these calls.
  */
 llvos_check_result *llvos_check_file(const char *executable, const char *path,
