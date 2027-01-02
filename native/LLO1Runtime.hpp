@@ -132,5 +132,7 @@ struct Runtime : World {
 };
 
 std::string format(unsigned type, Word bits);
+std::string compileSource(const std::string &bytes, const std::string &entry, const std::string &library);
+int runImage(Runtime &rt, int argc, char **argv, const char *image, size_t length, const char *tool);
 
 } // namespace llvos::cpu

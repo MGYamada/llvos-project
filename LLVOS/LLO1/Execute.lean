@@ -7,6 +7,22 @@ public section
 
 namespace LLVOS.LLO1
 
+def checkedSource (bytes : ByteArray) (entry : Option String) (library : String) :
+    Except Diagnostic (Image × Program) := do
+  let some text := String.fromUTF8? bytes |
+    throw <| diagnostic .syntaxError "expected UTF-8 LLO source"
+  if text.contains '\x00' then throw <| diagnostic .syntaxError "embedded zero byte in source"
+  let source ← parse text (if library.isEmpty then #[] else #[library]) entry
+  return (source.image, ← check source)
+
+/-- Direct MPI input shares the source checker with the offline compiler.
+    The resulting Image is checked again on every rank before specialization. -/
+@[export llvos_llo1_source]
+def sourceImage (bytes : ByteArray) (entry library : String) : Except String String := do
+  let choice := if entry.isEmpty then none else some entry
+  let (image, _) ← (checkedSource bytes choice library).mapError toString
+  return image.encode
+
 def formatResults (p : Program) (results : Words) : String :=
   String.intercalate " " ((p.entry.results.zipWith format results).toList)
 

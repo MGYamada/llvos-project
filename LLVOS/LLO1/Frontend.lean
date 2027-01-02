@@ -15,19 +15,16 @@ def isModule (bytes : ByteArray) : Bool := Id.run do
       return (body.toString.splitToList Char.isWhitespace).head? == some "llo"
   return false
 
-/-- Verify each auxiliary input with LLVM before importing the closed
-    arithmetic subset. No embedded programs or distributed declarations. -/
-private def library (path : String) : IO (Except Diagnostic String) := do
-  let bytes ← IO.FS.readBinFile path
-  let input ← if path.endsWith ".bc" then Reader.disassemble bytes
-    else if path.endsWith ".ll" then pure (.ok bytes)
-    else return .error <| diagnostic .inputError "expected a .ll or .bc calculation library"
-  match input with
-  | .error d => return .error d
-  | .ok ir =>
-    let some text := String.fromUTF8? ir |
-      return .error <| diagnostic .inputError s!"invalid LLVM text in {path}"
-    Reader.canonical text
+/-- LLVM checks each input before linking and the combined module afterwards.
+    The same importer is linked into the direct MPI runner. -/
+private def libraries (paths : Array String) : IO (Except Diagnostic String) := do
+  if paths.isEmpty then return .ok ""
+  let tool := ((← Reader.linkConfig).parent.getD ".") / "bin" / "llvos-import"
+  unless ← tool.pathExists do
+    return .error <| diagnostic .inputError "LLVM library importer missing. Build the native tools first."
+  let r ← IO.Process.output {cmd := tool.toString, args := paths}
+  if r.exitCode != 0 then return .error <| diagnostic .inputError r.stderr.trimAscii.toString
+  return .ok r.stdout
 
 structure Options where
   entry : Option String := none
@@ -61,20 +58,10 @@ def compile (path : String) (bytes : ByteArray) (opts : Options) :
     IO (Except Diagnostic (Image × Program)) := do
   unless path == "-" || path.endsWith ".llo" do
     return .error <| diagnostic .inputError "a distributed source must be a .llo file"
-  let some src := String.fromUTF8? bytes |
-    return .error <| diagnostic .syntaxError "expected UTF-8 LLO source"
-  let mut libs := #[]
-  for path in opts.libraries do
-    match ← library path with
-    | .ok lib => libs := libs.push lib
-    | .error d => return .error d
-  match parse src libs opts.entry with
+  match (← libraries opts.libraries).bind (checkedSource bytes opts.entry) with
   | .error d => return .error d
-  | .ok source =>
-    match check source with
-    | .error d => return .error d
-    | .ok program =>
-      let valid ← Reader.check (emit program).toUTF8
-      return valid.map fun _ => (source.image, program)
+  | .ok (im, program) =>
+    let valid ← Reader.check (emit program).toUTF8
+    return valid.map fun _ => (im, program)
 
 end LLVOS.LLO1

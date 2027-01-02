@@ -15,7 +15,8 @@ def failAt (n : Nat) (msg : String) : Diagnostic :=
 
 private def symbol (name : String) : Except Diagnostic Unit := do
   Parser.name '@' name
-  if name.startsWith "@llvos." || name.startsWith "@llvos_" || name.startsWith "@llvm." then
+  if name.startsWith "@llvos." || name.startsWith "@llvos_" ||
+      name.startsWith "@__llvos" || name.startsWith "@llvm." then
     throw <| diagnostic .invalidIdentifier s!"reserved symbol {name}"
 
 /-- The library path only receives LLVM-verified, disassembled IR. Reject
@@ -27,6 +28,8 @@ private def definitions (lines : List Line) (library : Bool) :
   let mut body := #[]
   let mut locs := #[]
   for line in lines do
+    if !library && line.words.any (·.startsWith "@llo.private.") then
+      throw <| failAt line.number "reserved private LLVM library name"
     if let some h := head then
       if line.words == ["}"] then
         out := out.push (⟨h.words, body⟩, ⟨h.number, locs⟩)
@@ -42,7 +45,15 @@ private def definitions (lines : List Line) (library : Bool) :
         throw <| failAt line.number "expected a function definition with an opening brace"
       if library && ["kernel", "llo"].contains (line.words[1]?.getD "") then
         throw <| failAt line.number "expected an ordinary calculation function"
-      head := some line
+      -- All scalar definitions in a source module are private to its
+      -- Image. LLVM-only visibility does not affect the scalar call ABI.
+      let header := match line.words with
+        | "define" :: linkage :: t :: args =>
+          if ["internal", "private", "external"].contains linkage && !["llo", "kernel"].contains t then
+            "define" :: t :: args
+          else line.words
+        | _ => line.words
+      head := some {line with words := header}
   if let some h := head then throw <| failAt h.number "unterminated function"
   return out
 

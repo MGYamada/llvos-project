@@ -18,6 +18,7 @@
 
 extern "C" {
 lean_object *runtime_initialize_llvos_LLVOS_LLO1_Execute(uint8_t);
+lean_object *llvos_llo1_source(lean_object *, lean_object *, lean_object *);
 lean_object *llvos_llo1_prepare(lean_object *, uint32_t, uint32_t, uint32_t, uint32_t, lean_object *);
 }
 
@@ -41,6 +42,22 @@ void verify(LLVMModuleRef module) {
     LLVMDisposeMessage(why);
 }
 
+using Module = std::unique_ptr<LLVMOpaqueModule, decltype(&LLVMDisposeModule)>;
+
+Module parseModule(LLVMContextRef ctx, const std::string &ir) {
+    auto buf = LLVMCreateMemoryBufferWithMemoryRange(ir.c_str(), ir.size(), "LLO1", 1);
+    char *why = nullptr;
+    LLVMModuleRef raw = nullptr;
+    bool failed = LLVMParseIRInContext2(ctx, buf, &raw, &why);
+    LLVMDisposeMemoryBuffer(buf);
+    if (failed) {
+        std::string message(why);
+        LLVMDisposeMessage(why);
+        throw std::runtime_error(message);
+    }
+    return Module(raw, LLVMDisposeModule);
+}
+
 struct Jit {
     ObjectCache cache;
     LLVMOrcLLJITRef engine = nullptr;
@@ -55,17 +72,11 @@ struct Jit {
         check(LLVMOrcCreateLLJIT(&engine, nullptr));
         std::unique_ptr<LLVMOpaqueContext, decltype(&LLVMContextDispose)>
             ctx(LLVMContextCreate(), LLVMContextDispose);
-        auto buf = LLVMCreateMemoryBufferWithMemoryRange(ir.c_str(), ir.size(), "LLO1", 1);
-        char *why = nullptr;
-        LLVMModuleRef raw = nullptr;
-        bool failed = LLVMParseIRInContext2(ctx.get(), buf, &raw, &why);
-        LLVMDisposeMemoryBuffer(buf);
-        if (failed) {
-            std::string message(why);
-            LLVMDisposeMessage(why);
-            throw std::runtime_error(message);
-        }
-        std::unique_ptr<LLVMOpaqueModule, decltype(&LLVMDisposeModule)> mod(raw, LLVMDisposeModule);
+        // All routes, including direct MPI input and cache hits, must also
+        // produce a valid LLVM module before LLVOS specialization.
+        verify(parseModule(ctx.get(), logicalIR).get());
+        auto mod = parseModule(ctx.get(), ir);
+        auto raw = mod.get();
         LLVMSetTarget(raw, LLVMOrcLLJITGetTripleString(engine));
         LLVMSetDataLayout(raw, LLVMOrcLLJITGetDataLayoutStr(engine));
         verify(raw);
@@ -93,7 +104,6 @@ struct Jit {
         return reinterpret_cast<Entry>(address);
     }
 };
-
 
 struct Options {
     std::string image, arguments, trace;
@@ -268,6 +278,18 @@ int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) 
 
 } // namespace
 
+std::string compileSource(const std::string &bytes, const std::string &entry, const std::string &library) {
+    initialize();
+    auto input = lean_alloc_sarray(1, bytes.size(), bytes.size());
+    std::memcpy(lean_sarray_cptr(input), bytes.data(), bytes.size());
+    auto r = llvos_llo1_source(input, lean_mk_string(entry.c_str()), lean_mk_string(library.c_str()));
+    std::string result(lean_string_cstr(lean_ctor_get(r, 0)));
+    bool ok = lean_obj_tag(r);
+    lean_dec_ref(r);
+    if (!ok) throw std::runtime_error(result);
+    return result;
+}
+
 extern "C" int llvos_run_image(MPI_Comm comm, const llvos_call *call, char *error, size_t capacity) {
     Runtime rt(comm);
     Options opts;
@@ -281,18 +303,25 @@ extern "C" int llvos_run_image(MPI_Comm comm, const llvos_call *call, char *erro
     return status;
 }
 
-extern "C" int LLVOS_IMAGE_MAIN(int argc, char **argv, const char *image, size_t length) {
-    MPI_Init(&argc, &argv);
-    Runtime rt(MPI_COMM_WORLD);
+int runImage(Runtime &rt, int argc, char **argv, const char *image, size_t length, const char *tool) {
     Options opts;
     std::string error;
     try { opts.parse(argc, argv, image, length); }
     catch (const std::exception &e) { error = e.what(); }
     int status = run(rt, opts, nullptr, error);
     if (status == 1)
-        std::fprintf(stderr, "llvos-image rank %d: %s\n", rt.rank, error.c_str());
+        std::fprintf(stderr, "%s rank %d: %s\n", tool, rt.rank, error.c_str());
     else if (status && !rt.rank)
-        std::fprintf(stderr, "llvos-image: %s\n", error.c_str());
+        std::fprintf(stderr, "%s: %s\n", tool, error.c_str());
+    return status;
+}
+
+extern "C" int LLVOS_IMAGE_MAIN(int argc, char **argv, const char *image, size_t length) {
+    MPI_Init(&argc, &argv);
+    Runtime rt(MPI_COMM_WORLD);
+    int status = 1;
+    if (rt.same("image")) status = runImage(rt, argc, argv, image, length, "llvos-image");
+    else if (!rt.rank) std::fputs("llvos-image: inconsistent input modes across ranks\n", stderr);
     MPI_Finalize();
     return status;
 }
