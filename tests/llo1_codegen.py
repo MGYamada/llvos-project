@@ -22,6 +22,9 @@ def outline(t):
     # Both the handle and the length of data are live. Pass the ticket
     # over the first cut and a narrow integer and a NaN over the second.
     src = """llo 1
+define double @identity(double %x) {
+  ret double %x
+}
 define kernel @put(&mut [i64] %out, i64 %v) {
   ret i64 %v
 }
@@ -35,7 +38,7 @@ define llo @run(&mut [i64] %data, i64 %pos, i64 %divisor, double %x, i8 %a) syst
 """ + loads(253, "before", "data") + """  %job = launch @read(%data, %pos)
   wait %job
   %small = add i8 %a, 2
-  %copy = select i1 1, double %x, double 0.0
+  %copy = call double @identity(double %x)
   %quotient = udiv i64 %data.len, %divisor
 """ + loads(252, "after", "data") + """  %sum = add i64 %before0, %quotient
   %last = launch @put(%data, 99)
@@ -79,8 +82,102 @@ define llo @run(&mut [i64] %data, i64 %pos, i64 %divisor, double %x, i8 %a) syst
     assert blocks == [0, 1, 2, 1, 2, 1, 2, 1, 3], blocks
 
 
+DOT = """llo 1
+define kernel @gemm(&[double] %x, &[double] %y, &mut [double] %z) {
+entry:
+  br label %body
+body:
+  %i = phi i64 [ 0, %entry ], [ %j, %body ]
+  %acc = phi double [ 0.0, %entry ], [ %next, %body ]
+  %a = load double %x, %i
+  %b = load double %y, %i
+  %prod = fmul double %a, %b
+  %next = fadd double %acc, %prod
+  %j = add i64 %i, 1
+  %again = icmp ult i64 %j, %x.len
+  br i1 %again, label %body, label %done
+done:
+  ret double %next
+}
+define llo @run(&[double] %x, &[double] %y, &mut [double] %z) system %size {
+  %t = launch @gemm(%x, %y, %z)
+  wait %t
+  ret void
+}
+"""
+
+
+def floating(t):
+    # Neither a direct product nor a scalar helper in the loop should
+    # test for NaN. There is one normalization at the kernel return.
+    helper = """define double @mul(double %a, double %b) {
+  %p = fmul double %a, %b
+  ret double %p
+}
+"""
+    called = DOT.replace("llo 1\n", "llo 1\n" + helper).replace(
+        "fmul double %a, %b\n  %next", "call double @mul(double %a, double %b)\n  %next")
+    for src in [DOT, called]:
+        t.compile(src)
+        args = ["x=[1,2,3]", "y=[1,2,3]", "z=[0]"]
+        ir = specialize(t, args)
+        assert ir.count("fcmp uno") == 1 and ir.index("fcmp uno") > ir.index("b2:\n")
+        t.compare("z=[f0x402c000000000000]", args)
+        t.compare("z=[f0x7ff8000000000000]", ["x=[f0xfff0000000000042]", "y=[1]", "z=[0]"])
+        # (1 + 2^-27) * (1 - 2^-27) rounds to 1 before addition.
+        # Fusing the operations with the preceding -1 would give -2^-54.
+        t.compare("z=[f0x0000000000000000]",
+                  ["x=[-1,f0x3ff0000002000000]", "y=[1,f0x3feffffffc000000]", "z=[0]"])
+
+    # Lane 0 copies the load. Lane 1 selects a computed result in a
+    # helper. Lane 2 carries a computed result through the back edge.
+    mixed = """llo 1
+define T @pick(i1 %use, T %x, T %y) {
+  %r = select i1 %use, T %x, T %y
+  ret T %r
+}
+define T @math(T %v) {
+  %p = fmul T %v, 1.0
+  %r = call T @pick(i1 1, T %p, T %v)
+  ret T %r
+}
+define kernel @choose(&[T] %src, &mut [T] %out, &mut [T] %copy) {
+entry:
+  %v = load T %src, %index
+  %p = call T @math(T %v)
+  %first = icmp ult i64 %index, 2
+  %second = icmp eq i64 %index, 1
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %a = phi T [ %v, %entry ], [ %b, %loop ]
+  %b = select i1 %first, T %a, T %p
+  %j = add i64 %i, 1
+  %again = icmp ult i64 %j, 2
+  br i1 %again, label %loop, label %done
+done:
+  %r = call T @pick(i1 %second, T %p, T %a)
+  ret T %r, T %v
+}
+define llo @run(&[T] %src, &mut [T] %out, &mut [T] %copy, T %x) system 4 {
+  %t = launch @choose(%src, %out, %copy)
+  wait %t
+  %a = call T @math(T %x)
+  %b = call T @pick(i1 0, T %a, T %x)
+  ret T %a, T %b
+}
+"""
+    for ty, raw, nan in [("float", "f0xff800042", "f0x7fc00000"),
+                         ("double", "f0xfff0000000000042", "f0x7ff8000000000000")]:
+        t.compile(mixed.replace("T", ty))
+        values = f"[{raw},{raw},{raw}]"
+        t.compare(f"out=[{raw},{nan},{nan}]\ncopy={values}\n{nan} {raw}",
+                  [f"src={values}", "out=[0,0,0]", "copy=[0,0,0]", f"x={raw}"], placement="1,2,0,1")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         runner = Runner(sys.argv, work)
         outline(runner)
-    print("Specialized entry checks passed")
+        floating(runner)
+    print("Specialized entry and floating-point kernel checks passed")

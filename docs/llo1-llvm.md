@@ -257,6 +257,10 @@ has a single return signature. Calls between scalar helpers must be acyclic.
 - Floating arithmetic, square root and precision conversions canonicalize
   NaNs. Copies, branches, argument passing, `phi` and `select` preserve
   every bit. Arithmetic uses the natural precision of each operation.
+  The JIT tracks whether a floating result came from arithmetic or a
+  copy, including across helper calls and loop edges. It normalizes
+  computed NaNs when a kernel returns or a helper returns to the entry.
+  The inner arithmetic loop needs no NaN checks for normalization.
 - Each kernel output position gets 1,000,000 basic block entries by default.
   Override this for a run with `--kernel-limit=N`. This counts the initial
   block, repeated entries and blocks entered by callees before LLVM

@@ -48,11 +48,15 @@ def Expr.llvm : Expr → String
   | .fcmp op t x y => s!"fcmp {op.mnemonic} {t.llvm} {x.typed t}, {y.typed t}"
   | .fpSelect t c x y => s!"select i1 {c.llvm}, {t.llvm} {x.typed t}, {t.llvm} {y.typed t}"
 
-def fpResult (i : Nat) (ty : ScalarType) (rhs : String) : String :=
+def normalizeFP (name : String) (ty : ScalarType) (x dst computed : String) : String :=
   let t := ty.llvm
   let nan := if ty == .f32 then "f0x7fc00000" else "f0x7ff8000000000000"
-  s!"  %raw{i} = {rhs}\n  %nan{i} = fcmp uno {t} %raw{i}, %raw{i}\n" ++
-  s!"  %v{i} = select i1 %nan{i}, {t} {nan}, {t} %raw{i}\n"
+  let check := if computed == "true" then s!"  %nan{name} = fcmp uno {t} {x}, {x}\n"
+    else s!"  %uno{name} = fcmp uno {t} {x}, {x}\n  %nan{name} = and i1 %uno{name}, {computed}\n"
+  check ++ s!"  {dst} = select i1 %nan{name}, {t} {nan}, {t} {x}\n"
+
+def fpResult (i : Nat) (ty : ScalarType) (rhs : String) : String :=
+  s!"  %raw{i} = {rhs}\n" ++ normalizeFP (toString i) ty s!"%raw{i}" s!"%v{i}" "true"
 
 /-- A control or slice register can be observed independently. Normalize
     arithmetic and conversions, preserving copied or selected payloads. -/
