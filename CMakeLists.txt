@@ -306,7 +306,7 @@ if(BUILD_TESTING)
   add_test(NAME llo1 COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/llo1.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
   set_tests_properties(llo1 PROPERTIES TIMEOUT 180)
-  foreach(client api wire)
+  foreach(client api wire broadcasts)
     add_library(llo1_${client}_client OBJECT tests/llo1_${client}.c)
     if(client STREQUAL "api")
       target_sources(llo1_api_client PRIVATE tests/llo1_allocation.cpp)
@@ -321,7 +321,8 @@ if(BUILD_TESTING)
       COMMAND_EXPAND_LISTS VERBATIM)
     add_custom_target(llo1_${client}_test ALL DEPENDS "${tool_bin}/llo1-${client}-test")
   endforeach()
-  foreach(suite llo1_ownership llo1_numeric llo1_reduce llo1_distribution llo1_source llo1_helpers llo1_codegen)
+  foreach(suite llo1_ownership llo1_numeric llo1_reduce llo1_distribution llo1_source llo1_helpers
+                llo1_codegen llo1_transfer)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
     set_tests_properties(${suite} PROPERTIES TIMEOUT 240)

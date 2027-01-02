@@ -226,6 +226,13 @@ def rank_object(cwd, prefix, invoke):
             invoke("cc", "-std=c11", "-I", prefix / "include", Path(__file__).with_name("llo1_object.c"),
                    obj, "-o", exe)
             invoke(exe)
+            indexed = cwd / "indexed.llo"
+            indexed.write_text(sample.read_text().replace(
+                "%v = add i64 %index, 1", "%old = load i64 %dst, %index\n  %v = add i64 %old, 1"))
+            invoke("llvos", "--emit-object", indexed, 3, 1, "--target", triple, "-o", obj)
+            invoke("cc", "-std=c11", "-DTEST_INDEX_READ", "-I", prefix / "include",
+                   Path(__file__).with_name("llo1_object.c"), obj, "-o", exe)
+            invoke(exe)
 
 
 def exercise(cmake, cwd, prefix, llvm, mpi, env, invoke):

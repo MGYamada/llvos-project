@@ -14,7 +14,9 @@ def parameterInfo (p : Param) (extra : List (String × Json) := []) : Json :=
 
 private def describe (kernel : Bool) (f : Function) : Json :=
   let parameters := f.params.mapIdx fun i p =>
-    parameterInfo p (if kernel then [("snapshot", toJson (f.needsSnapshot i))] else [])
+    if !kernel then parameterInfo p else
+    let read := f.readMode i
+    parameterInfo p [("snapshot", toJson (read != .unused)), ("indexOnly", toJson (read == .index))]
   Json.mkObj [("name", .str f.name), ("parameters", .arr parameters),
     ("results", toJson (f.results.map toString)), ("blocks", toJson f.blocks.size)]
 

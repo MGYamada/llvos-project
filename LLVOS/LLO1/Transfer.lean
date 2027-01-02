@@ -6,9 +6,8 @@ public import LLVOS.LLO1.Program
 
 namespace LLVOS.LLO1
 
-/-- The code generator records this bit once per argument at the launch
-    site. It depends on the whole kernel, including conditionally executed
-    blocks, and never on a lane's branch decisions or the executing rank. -/
+/-- The logical old value is required if any block loads the argument,
+    independently of a lane's branch decisions or the executing rank. -/
 def Function.needsSnapshot (f : Function) (i : Nat) : Bool :=
   f.blocks.any fun b => b.body.any fun op =>
     match op with | .load _ _ x _ => x == i | _ => false
@@ -24,6 +23,37 @@ theorem snapshot_iff {f : Function} {i : Nat} :
     exact ⟨b, hb, _, _, _, hop⟩
   · rintro ⟨b, hb, d, ty, index, h⟩
     exact ⟨b, hb, .load d ty i index, h, by simp⟩
+
+/-- Only direct uses of the kernel's built-in index qualify. A computed
+    index, even in a conditional block, requires a complete snapshot. -/
+def Function.readMode (f : Function) (i : Nat) : ABI.Read :=
+  if !f.needsSnapshot i then .unused
+  else if f.blocks.all (fun b => b.body.all fun a => match a with
+      | .load _ _ x n => x != i || n == .reg f.params.size
+      | _ => true) then .index
+  else .snapshot
+
+theorem index_reads_iff {f : Function} {i : Nat} :
+    f.readMode i = .index ↔ f.needsSnapshot i = true ∧
+      ∀ b ∈ f.blocks, ∀ d ty n, Action.load d ty i n ∈ b.body → n = .reg f.params.size := by
+  unfold Function.readMode
+  by_cases used : f.needsSnapshot i = true
+  · have decision (b : Bool) :
+        (if b then ABI.Read.index else .snapshot) = .index ↔ b = true := by cases b <;> simp
+    simp only [used, Bool.not_true, Bool.false_eq_true, ↓reduceIte, decision, true_and]
+    simp only [Array.all_eq_true']
+    constructor
+    · intro h b hb d ty n hn
+      simpa using h b hb (.load d ty i n) hn
+    · intro h b hb a ha
+      cases a with
+      | load d ty x n =>
+        by_cases eq : x = i
+        · subst x
+          simp [h b hb d ty n ha]
+        · simp [eq]
+      | _ => rfl
+  · simp [used]
 
 /- The native CPU runner implements this arithmetic in LLO1Runtime.cpp.
    The model below works in element coordinates for all supported widths. -/
@@ -132,6 +162,20 @@ theorem snapshot_source {n count start len offset ranks : Nat} (host : Fin count
   · rintro ⟨rfl, _⟩
     simp only
     omega
+
+/-- An aligned input and the first output share a root length and a
+    slice interval. Within their common chunk, subtracting the first
+    relative lane is in bounds and recovers the same global element. -/
+theorem local_offset {n count p start len lane : Nat}
+    (inside : lane < len)
+    (lo : cut n count p ≤ start + lane)
+    (hi : start + lane < cut n count (p + 1)) :
+    let first := max start (cut n count p)
+    let last := min (start + len) (cut n count (p + 1))
+    let offset := lane - (first - start)
+    offset < last - first ∧ first + offset = start + lane := by
+  dsimp
+  omega
 
 end Partition
 end LLVOS.LLO1
