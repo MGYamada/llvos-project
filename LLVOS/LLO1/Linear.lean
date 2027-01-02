@@ -88,7 +88,7 @@ def State.wait (s : State) (t : Nat) : State :=
 
 def step (s : State) (a : Action) : Except Diagnostic State := do
   match a with
-  | .calc .. => return s
+  | .calc .. | .intrinsic .. => return s
   | .alloc dst ty n _ =>
     return s.put dst {root := dst, ty, privateLength := some n, writable := true}
   | .load _ ty x i =>

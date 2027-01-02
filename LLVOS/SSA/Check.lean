@@ -93,7 +93,7 @@ def use (defs : Defs) (idx : Index) (block pos : Nat) (ty : Ty) (v : Value) :
 
 def legal : Expr → Bool
   | .cast op b d _ => if op == .trunc then d < b else b < d
-  | .fp _ ty .. | .sqrt ty .. | .fcmp _ ty .. | .fpSelect ty .. => ty.isFloat
+  | .fp _ ty .. | .fcmp _ ty .. | .fpSelect ty .. => ty.isFloat
   | .fpCast src dst _ => dst.isFloat && src != dst
   | _ => true
 

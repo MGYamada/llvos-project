@@ -39,6 +39,7 @@ private def reads (a : Action) : List Slot :=
 
 private def writes : Action → List Slot
   | .calc d e => [.value d e.ty]
+  | .intrinsic d fn => (fn.results.mapIdx fun i t => Slot.value (d+i) t).toList
   | .load d t .. => [.value d t]
   | .alloc d .. | .merge d .. | .launch d .. => [.handle d]
   | .split l r .. => [.handle l, .handle r]

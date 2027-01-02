@@ -129,6 +129,8 @@ body. The entry passes the output and a uniform factor with
 and uses `select` to suppress results below 0.25. Use `float` and `double`
 as the operand and result types. The suffixes `.f32` and `.f64` belong
 to intrinsic names such as `@llvm.sqrt.f64`.
+See [checked LLVM intrinsics](llo1-intrinsics.md) for all supported
+overloads, pair results, immediate arguments and error handling.
 
 ```sh
 mpiexec -n 3 llvos-lli examples/llo1-scale.llo '--llvos-arg=out=[0,0,0,0,0]' --dump-arrays
@@ -281,13 +283,14 @@ has a single return signature. Calls between scalar helpers must be acyclic.
 - Use `trunc`, `sext` and `zext` for width changes. `sitofp` and `uitofp`
   round directly to the destination type. See the [quotient, remainder
   and conversion example](../examples/llo1-parts.llo).
-- Floating arithmetic, square root and precision conversions canonicalize
+- Floating arithmetic and precision conversions canonicalize
   NaNs. Copies, branches, argument passing, `phi` and `select` preserve
   every bit. Arithmetic uses the natural precision of each operation.
   The JIT tracks whether a floating result came from arithmetic or a
   copy, including across helper calls and loop edges. It normalizes
-  computed NaNs when a kernel returns or a helper returns to the entry.
-  The inner arithmetic loop needs no NaN checks for normalization.
+  computed NaNs when a kernel returns, a helper returns to the entry
+  or an intrinsic can observe the original bits. Plain arithmetic loops
+  can still defer normalization until the result is visible.
 - Each kernel output position gets 1,000,000 basic block entries by default.
   Override this for a run with `--kernel-limit=N`. This counts the initial
   block, repeated entries and blocks entered by callees before LLVM

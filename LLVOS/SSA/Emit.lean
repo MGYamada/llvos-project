@@ -41,7 +41,6 @@ def Expr.llvm : Expr → String
   | .cast op src dst x => s!"{op.mnemonic} i{src} {x.llvm} to i{dst}"
   | .select b c x y => s!"select i1 {c.llvm}, i{b} {x.llvm}, i{b} {y.llvm}"
   | .fp op t x y => s!"{op.mnemonic} {t.llvm} {x.typed t}, {y.typed t}"
-  | .sqrt t x => s!"call {t.llvm} @llvm.sqrt.{t}({t.llvm} {x.typed t})"
   | .fpCast s t x =>
     let op := if s == .i64 then "uitofp" else if s == .f32 then "fpext" else "fptrunc"
     s!"{op} {s.llvm} {x.typed s} to {t.llvm}"
@@ -62,7 +61,7 @@ def fpResult (i : Nat) (ty : ScalarType) (rhs : String) : String :=
     arithmetic and conversions, preserving copied or selected payloads. -/
 def Expr.emit (e : Expr) (i : Nat) : String :=
   match e with
-  | .fp _ ty .. | .sqrt ty _ | .fpCast _ ty _ => fpResult i ty e.llvm
+  | .fp _ ty .. | .fpCast _ ty _ => fpResult i ty e.llvm
   | _ => s!"  %v{i} = {e.llvm}\n"
 
 def Phi.llvm (p : Phi) (label : Nat → String) : String :=

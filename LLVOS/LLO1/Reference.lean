@@ -2,6 +2,7 @@ module
 
 public import LLVOS.LLO1.Check
 public import LLVOS.LLO1.Numeric
+public import LLVOS.LLO1.IntrinsicEval
 
 @[expose] public section
 
@@ -56,6 +57,7 @@ def calculate (f : Function) (args : Words) (views : Array View) (mem : Array Wo
     regs ← (SSA.enter b.phis pred regs).mapError fun _ => Fault.bounds
     for a in b.body do
       match a with
+      | .intrinsic dst fn => regs ← fn.run dst regs
       | .calc dst e =>
         let (v, remaining) ← e.eval regs left call
         regs := regs.set! dst v
@@ -167,6 +169,9 @@ def State.wait (s : State) (id : Nat) : Except String State := do
 
 def State.step (s : State) (p : Program) (limit : Nat) (a : Action) : Except String State := do
   match a with
+  | .intrinsic dst fn =>
+    let regs ← (fn.run dst s.regs).mapError fun fault => s!"entry {fault.message}"
+    return {s with regs}
   | .calc dst e =>
     let (w, _) ← (e.eval s.regs (2^64-1) (caller p.functions p.functions.size)).mapError
       fun fault => s!"entry {fault.message}"

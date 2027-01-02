@@ -151,7 +151,14 @@ add_custom_command(OUTPUT "${llo1_header}"
   COMMAND "${LAKE}" env lean --run scripts/EmitABI.lean "${llo1_header}"
   WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
   DEPENDS llvos LLVOS/ABI.lean scripts/EmitABI.lean VERBATIM)
-add_library(llo1_library OBJECT native/LLO1Library.cpp)
+set(intrinsic_names "${CMAKE_BINARY_DIR}/generated/LLO1Intrinsics.inc")
+add_custom_command(OUTPUT "${intrinsic_names}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/generated"
+  COMMAND "${LAKE}" env lean --run scripts/EmitIntrinsics.lean "${intrinsic_names}"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  DEPENDS llvos LLVOS/LLO1/Intrinsic.lean scripts/EmitIntrinsics.lean VERBATIM)
+add_library(llo1_library OBJECT native/LLO1Library.cpp "${intrinsic_names}")
+target_include_directories(llo1_library PRIVATE "${CMAKE_BINARY_DIR}/generated")
 target_compile_features(llo1_library PRIVATE cxx_std_17)
 target_compile_options(llo1_library PRIVATE -Wall -Wextra -fno-rtti)
 target_include_directories(llo1_library SYSTEM PRIVATE "${LLVM_INCLUDES}")
@@ -167,7 +174,8 @@ add_library(llo1_cpu STATIC native/LLO1.cpp native/LLO1Arrays.cpp native/LLO1Run
   native/LLO1Trace.cpp native/ObjectCache.cpp "${llo1_header}")
 set(generator_inputs "${PROJECT_VERSION}")
 foreach(file native/LLO1.cpp native/LLO1Runtime.hpp native/LLO1Runtime.cpp
-             native/ObjectCache.cpp LLVOS/ABI.lean LLVOS/LLO1/Emit.lean)
+             native/ObjectCache.cpp LLVOS/ABI.lean LLVOS/LLO1/Emit.lean
+             LLVOS/LLO1/Intrinsic.lean LLVOS/LLO1/IntrinsicIR.lean LLVOS/LLO1/IntrinsicFormat.lean)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/${file}")
   file(SHA256 "${CMAKE_SOURCE_DIR}/${file}" checksum)
   string(APPEND generator_inputs ":${checksum}")
@@ -322,7 +330,7 @@ if(BUILD_TESTING)
     add_custom_target(llo1_${client}_test ALL DEPENDS "${tool_bin}/llo1-${client}-test")
   endforeach()
   foreach(suite llo1_ownership llo1_numeric llo1_reduce llo1_distribution llo1_source llo1_helpers
-                llo1_codegen llo1_transfer)
+                llo1_codegen llo1_transfer llo1_intrinsics)
     add_test(NAME ${suite} COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_SOURCE_DIR}/tests/${suite}.py" "${tool_bin}" "${LLVM_BINDIR}" "${MPIEXEC_EXECUTABLE}")
     set_tests_properties(${suite} PROPERTIES TIMEOUT 240)

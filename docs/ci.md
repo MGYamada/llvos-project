@@ -55,6 +55,7 @@ MPI_ROOT="$src/build/deps/mpi" INCOMPATIBLE_MPICC=/opt/homebrew/bin/mpicc \
   [reductions](../tests/llo1_reduce.py), [Images, Trace and cache](../tests/llo1_distribution.py),
   [direct MPI input and LLVM libraries](../tests/llo1_source.py),
   [Clang helpers and scalar calls](../tests/llo1_helpers.py),
+  [checked LLVM intrinsics and numeric encodings](../tests/llo1_intrinsics.py),
   [specialized LLVM code generation](../tests/llo1_codegen.py),
   [kernel input broadcasts and local reads](../tests/llo1_transfer.py),
   [LLVM reader and host parity](../tests/llvm_input.py), [command identity and PATH isolation](../tests/llvm_cli.py),

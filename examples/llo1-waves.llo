@@ -1,0 +1,42 @@
+llo 1
+
+; Two coherent point sources, 10 cells below the observation plane.
+; The caller supplies four zero-filled arrays of size width * height.
+; We keep both quadratures of the sum and difference to play any phase.
+
+define kernel @point(i64 %width, i64 %cx, i64 %cy, double %k, double %sign, &reduce(add) [double] %plusC, &reduce(add) [double] %plusS, &reduce(add) [double] %minusC, &reduce(add) [double] %minusS) {
+entry:
+  %x = urem i64 %index, %width
+  %y = udiv i64 %index, %width
+  %dx = sub i64 %x, %cx
+  %dy = sub i64 %y, %cy
+  %xx = mul i64 %dx, %dx
+  %yy = mul i64 %dy, %dy
+  %xy = add i64 %xx, %yy
+  %rr = add i64 %xy, 100
+  %r2 = uitofp i64 %rr to double
+  %r = call double @llvm.sqrt.f64(double %r2)
+  %angle = fmul double %k, %r
+  %cn = call double @llvm.cos.f64(double %angle)
+  %sn = call double @llvm.sin.f64(double %angle)
+  %amp = fdiv double 10.0, %r
+  %real = fmul double %cn, %amp
+  %imag = fmul double %sn, %amp
+  %signedC = fmul double %sign, %real
+  %signedS = fmul double %sign, %imag
+  ret double %real, double %imag, double %signedC, double %signedS
+}
+
+define llo @waves(i64 %width, i64 %offset, double %wavelength, &mut [double] %plusC, &mut [double] %plusS, &mut [double] %minusC, &mut [double] %minusS) system 7 {
+  %height = udiv i64 %plusC.len, %width
+  %cx = udiv i64 %width, 2
+  %cy = udiv i64 %height, 2
+  %left = sub i64 %cx, %offset
+  %right = add i64 %cx, %offset
+  %k = fdiv double 6.283185307179586, %wavelength
+  %a = launch @point(%width, %left, %cy, %k, 1.0, %plusC, %plusS, %minusC, %minusS)
+  %b = launch @point(%width, %right, %cy, %k, -1.0, %plusC, %plusS, %minusC, %minusS)
+  wait %b
+  wait %a
+  ret void
+}
