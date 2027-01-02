@@ -5,7 +5,7 @@ public import LLVOS.LLO1.Program
 public section
 
 namespace LLVOS.LLO1
-open SSA.Text (Names lookup value)
+open SSA.Text (Names lookup value tyOf)
 open SSA (Ty Value)
 open ABI (Access)
 open Parser (Line)
@@ -85,12 +85,6 @@ def parse (text : String) (libraries : Array String := #[]) (selected : Option S
   let remapped := locations.filterMap fun (n, loc) =>
     if n.startsWith "@llo.private." then (names.lookup n).map (·, loc) else some (n, loc)
   return ⟨image, remapped⟩
-
-private def tyOf (s : String) : Except Diagnostic Ty := do
-  match s with
-  | "float" => return .fp .f32
-  | "double" => return .fp .f64
-  | _ => return .int (← SSA.Text.width s)
 
 private def element (s : String) : Except Diagnostic Ty := do
   let ty ← tyOf s
@@ -198,11 +192,14 @@ private def expression (regs : Names) (functions : Array Signature) (rhs : List 
   match rhs with
   | "call" :: t :: name :: "(" :: args =>
     let ty ← tyOf t
-    let vals ← typedValues regs (← stripParen args)
+    let operands ← stripParen args
+    let vals ← typedValues regs operands
     if name == "@llvm.sqrt.f32" || name == "@llvm.sqrt.f64" then
       let expected := if name == "@llvm.sqrt.f32" then ScalarType.f32 else .f64
       unless ty == .fp expected && vals.map Prod.fst == #[ty] do
-        throw <| diagnostic .typeMismatch "wrong square root signature"
+        let arg := match operands with | [_, x] => x | _ => "%x"
+        throw <| diagnostic .typeMismatch "wrong square root signature" []
+          (some s!"Use call {expected.llvm} {name}({expected.llvm} {arg})")
       return .pureOp (.sqrt expected vals[0]!.2)
     let some id := functions.findIdx? (·.name == name) |
       throw <| diagnostic .unknownWorker s!"unresolved {ty} function {name}"
@@ -308,6 +305,9 @@ private def action (s : Scope) (kind : Kind) (functions kernels : Array Signatur
     return .split (← handle left) (← handle right) (← handle x) (← value regs 64 k)
   | [dst, "=", "merge", l, ",", r] => return .merge (← handle dst) (← handle l) (← handle r)
   | dst :: "=" :: "launch" :: name :: "(" :: args =>
+    if args.contains "%index" then
+      throw <| diagnostic .invalidArgument "%index is local to a kernel" []
+        (some "Read %index inside define kernel. Pass slices and uniform values to launch, for example launch @scale(%out, 0.125)")
     let some k := kernels.findIdx? (·.name == name) |
       throw <| diagnostic .unknownWorker s!"unknown kernel {name}"
     let params := kernels[k]!.params
