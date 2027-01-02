@@ -34,6 +34,18 @@ def cache_test(t, executable):
     run("miss", t.runner, t.image)
     entries = list(cache.glob("*.llvos-obj"))
     assert len(entries) == 3
+    # Exec preserves the writer PID. Leave a file under each exact name
+    # used by the previous cache implementation, then require a warm hit.
+    for file in entries:
+        file.unlink()
+    wrapper = t.work / "stale-cache"
+    wrapper.write_text("#!/bin/sh\nset -eu\n" + "".join(
+        f'echo stale >"$LLVOS_JIT_CACHE/{file.name}.tmp.$$"\n' for file in entries) +
+        'exec "$@"\n')
+    wrapper.chmod(0o700)
+    run("miss", wrapper, t.runner, t.image)
+    leftovers = list(cache.glob("*.tmp.*"))
+    assert len(leftovers) == 9 and all(p.read_text() == "stale\n" for p in leftovers)
     run("hit", executable)
     for file in entries:
         file.write_bytes(b"incomplete")
@@ -55,6 +67,8 @@ def test(t):
     trace = t.work / "record.json"
     alt = t.work / "replay.json"
     invoke(t.cli, "--embed-image", image, "-o", exe)
+    for command in [[exe], [t.runner, image]]:
+        invoke(t.mpi, "-n", 2, *command, "--llvos-arg", "data=1", error="--llvos-arg=NAME=VALUE")
     assert image.read_bytes() in exe.read_bytes()
     invoke(t.cli, "--embed-image", image, "-o", image, error="overwrite")
     invoke(t.cli, t.file, "-o", t.file, error="overwrite")

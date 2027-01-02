@@ -12,12 +12,12 @@ import Lean.Data.Json.Printer
 
 namespace LLVOS.Doctor
 open Lean System
+open Reader (llvmVersion)
 
-private def llvmVersion := "23.1.7"
 private def reinstall := "Install the Runtime component from the same LLVOS build."
 private def sdk := "Install the SDK component alongside Runtime with cmake --install."
-private def llvmFix := "Use a complete LLVM 23.1.7 installation. Reconfigure LLVOS if its location changed."
-private def runtimeFix := "Check the MPI 5.0 and LLVM 23.1.7 libraries available to llvos-run."
+private def llvmFix := s!"Use a complete LLVM {llvmVersion} installation. Reconfigure LLVOS if its location changed."
+private def runtimeFix := s!"Check the MPI 5.0 and LLVM {llvmVersion} libraries available to llvos-run."
 
 private structure Check where
   name : String
@@ -49,18 +49,27 @@ private def probe (exe : FilePath) (args : Array String) : IO (List String) := d
     throw <| IO.userError s!"exit {r.exitCode} {reason}"
   return (r.stdout.trimAscii.toString.splitOn "\n").map (·.trimAscii.toString)
 
-private def linked (dir : FilePath) : IO (Array Check) := do
+-- Compare product families, never the MPI standard with a product version.
+private def family (banner : String) : Option String :=
+  if banner.startsWith "MPICH " || banner.startsWith "HYDRA build details:" then some "MPICH/Hydra"
+  else if banner.startsWith "Open MPI " || banner.startsWith "Open MPI," ||
+      ["mpiexec", "mpirun", "orterun"].any (fun cmd =>
+        banner.startsWith (cmd ++ " (Open MPI)") || banner.startsWith (cmd ++ " (OpenRTE)")) then
+    some "Open MPI"
+  else none
+
+private def linked (dir : FilePath) : IO (Array Check × Option String) := do
   let runner := dir / "llvos-run"
   try
     let [abi, llvm, llvmPath, mpi, mpiPath, library] ← probe runner #["--llvos-probe"]
       | throw <| IO.userError "incompatible runtime probe"
     let versions := s!"{ABI.generation} {ABI.runtime} {ABI.image} {ABI.trace}"
-    return #[
+    return (#[
       check "LLO versions" runner (abi == versions) s!"Generation Runtime Image Trace = {abi}" reinstall,
       check "LLVM library" llvmPath (llvm == llvmVersion) llvm runtimeFix,
-      check "MPI library" mpiPath (mpi == "5.0") s!"MPI {mpi}, {library}" runtimeFix]
+      check "MPI library" mpiPath (mpi == "5.0") s!"MPI {mpi}, {library}" runtimeFix], family library)
   catch e =>
-    return #[check "llvos-run" runner false e.toString (reinstall ++ " " ++ runtimeFix)]
+    return (#[check "llvos-run" runner false e.toString (reinstall ++ " " ++ runtimeFix)], none)
 
 private def executable (name : String) (path : FilePath) (fix : String)
     (verify : String → Bool := fun s => !s.isEmpty)
@@ -72,6 +81,17 @@ private def executable (name : String) (path : FilePath) (fix : String)
     let detail := if first == "HYDRA build details:" then first ++ " " ++ (lines[1]?.getD "") else first
     return check name path (verify first) detail fix
   catch e => return check name path false e.toString fix
+
+private def launcherCheck (launcher : FilePath) (library : Option String) : IO Check := do
+  let result ← executable "mpiexec" launcher "Install the configured MPI launcher on the submit host."
+  if result.status != "ok" then return result
+  match library, family result.detail with
+  | some lib, some exe =>
+    if lib != exe then
+      return check result.name result.path false s!"{exe} launcher does not match the {lib} library"
+        s!"Reconfigure with -DMPIEXEC_EXECUTABLE=/path/to/mpiexec from the {lib} installation."
+    return { result with detail := s!"{result.detail} (matches {lib} family)" }
+  | _, _ => return { result with detail := s!"{result.detail} (available, MPI compatibility unverified)" }
 
 -- Upstream prints a project banner before the version. Some packages
 -- instead prefix the version line with the distributor's name.
@@ -122,7 +142,7 @@ private def linkChecks (config : FilePath) : IO (Array Check) := do
     return result
   catch e => return #[check "link configuration" config false e.toString sdk]
 
-private def toolChecks (config : FilePath) (profile : String) : IO (Array Check) := do
+private def toolChecks (config : FilePath) (profile : String) (mpi : Option String) : IO (Array Check) := do
   let root := config.parent.getD "."
   let bin := root / "bin"
   let driver := bin / "llvos-driver"
@@ -168,7 +188,7 @@ private def toolChecks (config : FilePath) (profile : String) : IO (Array Check)
     try
       let _ :: _ :: launcher :: llvm :: _ := (← IO.FS.readFile file).splitOn "\n"
         | throw <| IO.userError "incomplete tool configuration"
-      items := items.push (← executable "mpiexec" launcher "Install the configured MPI launcher on the submit host.")
+      items := items.push (← launcherCheck launcher mpi)
       items := items.push (← executable "llvm-config" llvm llvmFix (· == llvmVersion))
     catch e => items := items.push (check "tool configuration" file false e.toString sdk)
     items := items ++ (← linkChecks config)
@@ -182,7 +202,7 @@ private def toolChecks (config : FilePath) (profile : String) : IO (Array Check)
   catch e =>
     let path := (← IO.getEnv "LLVM_CONFIG").getD (config.withExtension "llvm").toString
     items := items.push (check "source reader" path false e.toString
-      "Set LLVM_CONFIG to llvm-config from LLVM 23.1.7 or unset it to use the configured tools.")
+      s!"Set LLVM_CONFIG to llvm-config from LLVM {llvmVersion} or unset it to use the configured tools.")
   return items
 
 public def usage := "llvos doctor [--profile sdk|runtime|source|application] [--json]"
@@ -200,8 +220,9 @@ public def report (args : List String) (version : String) : IO (String × Bool) 
     | _ => throw <| IO.userError usage
   unless ["sdk", "runtime", "source", "application"].contains profile do throw <| IO.userError usage
   let config ← Reader.linkConfig
-  let mut items ← linked ((config.parent.getD ".") / "bin")
-  if profile != "application" then items := items ++ (← toolChecks config profile)
+  let (libraries, mpi) ← linked ((config.parent.getD ".") / "bin")
+  let items ← if profile == "application" then pure libraries
+    else do pure (libraries ++ (← toolChecks config profile mpi))
   let ok := items.all (·.status == "ok")
   let status := if ok then "ok" else "error"
   if json then

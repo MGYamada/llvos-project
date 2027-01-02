@@ -34,6 +34,13 @@ def send(**message):
 
 
 def diagnostic(item, lines):
+    if (not isinstance(item, dict) or not isinstance(item.get("code"), str) or
+            not isinstance(item.get("message"), str) or
+            (item.get("line") is not None and type(item["line"]) is not int) or
+            not isinstance(item.get("names", []), list) or
+            not all(isinstance(name, str) for name in item.get("names", [])) or
+            not isinstance(item.get("suggestion", ""), str)):
+        raise ValueError("malformed checker diagnostic")
     row = max(0, min((item.get("line") or 1) - 1, len(lines) - 1))
     line = lines[row].rstrip("\r")
     start = len(line) - len(line.lstrip())
@@ -56,17 +63,18 @@ def diagnostic(item, lines):
 
 
 def check(tool, text):
+    lines = text.split("\n")
     try:
         proc = subprocess.run([tool, "--check", "-", "--json"], input=text.encode(),
                               capture_output=True, timeout=60)
         report = json.loads(proc.stdout)
-        if proc.returncode not in (0, 1) or report.get("version") != 1:
+        if (proc.returncode not in (0, 1) or not isinstance(report, dict) or
+                report.get("version") != 1 or not isinstance(report.get("diagnostics"), list)):
             raise ValueError("unsupported checker or diagnostic version")
-        items = report["diagnostics"]
-    except (OSError, ValueError, subprocess.TimeoutExpired, KeyError) as error:
-        items = [dict(code="checker-error", message=f"Cannot check with {tool}. {error}")]
-    lines = text.split("\n")
-    return [diagnostic(item, lines) for item in items]
+        return [diagnostic(item, lines) for item in report["diagnostics"]]
+    except (OSError, ValueError, subprocess.TimeoutExpired, RecursionError) as error:
+        item = dict(code="checker-error", message=f"Cannot check with {tool}. {error}")
+        return [diagnostic(item, lines)]
 
 
 def serve(tool):

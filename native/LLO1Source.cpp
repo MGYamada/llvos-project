@@ -87,8 +87,10 @@ struct Source {
             std::string opt = argv[i];
             if (!positional && opt == "--") { positional = true; continue; }
             if (positional || opt == "-" || opt.empty() || opt[0] != '-') {
-                if (!path.empty() || opt.empty()) throw std::runtime_error("expected one .llo source");
+                if (!path.empty() || opt.empty()) throw std::runtime_error("unexpected argument '" + opt + "'. Expected one .llo source");
                 path = opt;
+            } else if (opt == "--llvos-arg") {
+                throw std::runtime_error(argumentHint);
             } else if (opt == "--llvos-broadcast" || opt == "--llvos-per-rank") {
                 if (mode) throw std::runtime_error("choose one MPI input mode");
                 mode = true;

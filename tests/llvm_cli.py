@@ -12,6 +12,7 @@ from support import check
 
 
 def main(tools, stock):
+    version = subprocess.check_output([stock / "llvm-config", "--version"]).strip()
     compat = tools.parent / "compat/bin"
     names = {"llvm-as": "llvos-as", "llvm-dis": "llvos-dis", "opt": "llvos-opt", "lli": "llvos-lli"}
     with tempfile.TemporaryDirectory() as tmp:
@@ -44,7 +45,7 @@ def main(tools, stock):
                 compare(name, flag)
                 status, out, err = invoke(tools, [command, flag], b"")
                 check(status == 0 and not err and out.startswith(b"LLVOS ") and
-                      command.encode() in out and b"LLVM 23.1.7" in out, (command, flag, out, err))
+                      command.encode() in out and b"LLVM " + version in out, (command, flag, out, err))
                 if flag == "--help" and name == "lli":
                     check(b"--llvos-broadcast" in out and b"--llvos-per-rank" in out, out)
                     check(b"--llvos-arg" in out, out)
@@ -133,6 +134,7 @@ def main(tools, stock):
         compare("lli", "host.bc", "--version", success=False)
         compare("lli", "host.bc", "-x", "--llvos-broadcast", success=False)
         compare("lli", "host.bc", "--llvos-arg=N=512", success=False)
+        compare("lli", "host.bc", "--llvos-arg", "N=512", success=False)
         compare("lli", "--llvos-arg=N=512", "host.bc", success=False)
         compare("lli", "missing.bc", success=False)
         compare("opt", "-passes=unknown-pass", "host.bc", success=False)

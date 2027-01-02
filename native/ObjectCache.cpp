@@ -4,6 +4,7 @@
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Support/SHA256.h>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -136,9 +137,17 @@ void ObjectCache::load(LLVMOrcLLJITRef jit) {
 bool ObjectCache::publish() {
     if (object.empty()) return false;
     std::string header = std::string(magic) + digest({name, object});
-    auto temp = name + ".tmp." + std::to_string(getpid());
-    File file{openat(directory, temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
-    if (file.fd < 0) return false;
+    // A previous job may have died with the same PID. Never unlink another
+    // writer's file, even when multiple ranks share this directory.
+    const auto prefix = name + ".tmp." + std::to_string(getpid()) + ".";
+    auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    std::string temp;
+    File file{-1};
+    do {
+        temp = prefix + std::to_string(nonce++);
+        file.fd = openat(directory, temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (file.fd < 0 && errno != EEXIST) return false;
+    } while (file.fd < 0);
     bool ok = transfer(file.fd, header.data(), header.size(), true) &&
               transfer(file.fd, object.data(), object.size(), true);
     if (close(file.fd)) ok = false;

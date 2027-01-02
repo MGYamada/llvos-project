@@ -12,6 +12,8 @@
 
 namespace llvos::cpu {
 
+inline constexpr auto argumentHint = "missing value for --llvos-arg. Use --llvos-arg=NAME=VALUE as one word";
+
 using Word = uint64_t;
 using Byte = unsigned char;
 using Bytes = std::vector<Byte>;

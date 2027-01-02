@@ -9,6 +9,9 @@ public section
 namespace LLVOS.Reader
 open System
 
+-- CMake also reads this pin when checking the native LLVM toolchain.
+def llvmVersion := "23.1.7"
+
 def linkConfig : IO FilePath := do
   if let some config ← IO.getEnv "LLVOS_LINK_CONFIG" then return config
   let bin := (← IO.appPath).parent.getD "."
@@ -62,15 +65,15 @@ def tools : IO Tools := do
       if let bin :: compiler :: _ := (← IO.FS.readFile config).splitOn "\n" then
         return ⟨bin, compiler⟩
   let candidates := override.map (fun x => [x]) |>.getD
-    ["llvm-config-23", "llvm-config", "/opt/homebrew/opt/llvm/bin/llvm-config"]
+    ["llvm-config-" ++ (llvmVersion.splitOn ".").headD "", "llvm-config", "/opt/homebrew/opt/llvm/bin/llvm-config"]
   for cmd in candidates do
     try
       let result ← IO.Process.output { cmd, args := #["--version", "--bindir"] }
       if result.exitCode == 0 then
-        if let "23.1.7" :: bin :: _ := result.stdout.splitOn "\n" then
-          return ⟨bin, cc⟩
+        if let version :: bin :: _ := result.stdout.splitOn "\n" then
+          if version == llvmVersion then return ⟨bin, cc⟩
     catch _ => pure ()
-  throw <| IO.userError "LLVM 23.1.7 tools missing. Set LLVM_CONFIG to the matching llvm-config"
+  throw <| IO.userError s!"LLVM {llvmVersion} tools missing. Set LLVM_CONFIG to the matching llvm-config"
 
 private def invoke (exe : FilePath) (args : Array String) (cwd : Option FilePath := none) :
     IO IO.Process.Output := do

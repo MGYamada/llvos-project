@@ -28,7 +28,8 @@ struct Kernels : PassInfoMixin<Kernels> {
         const auto *entry = m.getFunction(LLVOS_ENTRY_NAME);
         if (!entry || entry->isDeclaration() || !entry->hasFnAttribute("llvos.lowered") ||
             entry->getFunctionType()->getNumParams() != 3 || !entry->getReturnType()->isIntegerTy(32))
-            return reject(m, "llvos-kernels requires specialized rank IR from llvos --emit-llvm");
+            return reject(m, "llvos-kernels requires specialized rank IR from llvos --emit-llvm "
+                             "(expected " LLVOS_ENTRY_NAME ", LLVM " LLVM_VERSION_STRING ")");
         for (auto &f : m) {
             if (!isKernel(f)) continue;
             for (auto &b : f) for (auto &i : b) {

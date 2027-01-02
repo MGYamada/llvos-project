@@ -65,8 +65,39 @@ def main(cmake, build, llvm, mpi):
         text, _ = invoke("llvos", "doctor", "--help")
         check("--profile" in text and "application" in text, text)
         invoke("llvos", "doctor", "--profile", "unknown", success=False, expected_exit=1)
-        check(report["LLO versions"]["detail"] == "Generation Runtime Image Trace = 1 1 1 1" and report["LLVM library"]["detail"] == "23.1.7"
-              and report["MPI library"]["detail"].startswith("MPI 5.0"), report)
+        version = report["LLVM library"]["detail"]
+        check(report["MPI library"]["detail"].startswith("MPI 5.0") and
+              report["llvm-config"]["detail"] == version, report)
+        # Exercise implementation detection independently of the host MPI.
+        # The wrapper rejects any attempt to run an actual job.
+        cfg = lib / "llvos.llvm"
+        original = cfg.read_text()
+        probe = lib / "bin/llvos-run"
+        lines = invoke(probe, "--llvos-probe")[0].splitlines()
+        check(report["LLO versions"]["detail"].endswith("= " + lines[0]), report)
+        launcher = cwd / "site launcher"
+        cfg.write_text(original.replace(original.splitlines()[2] + "\n", str(launcher) + "\n"))
+        probe.rename(cwd / "real-runner")
+        try:
+            for library, banner, match in [
+                ("MPICH Version: 5.0.3", "HYDRA build details:", "matches"),
+                ("MPICH Version: 5.0.3", "mpiexec (Open MPI) 5.0.7", "does not match"),
+                ("Open MPI v5.0.7", "mpiexec (OpenRTE) 4.1.0", "matches"),
+                ("Open MPI v5.0.7", "HYDRA build details:", "does not match"),
+                ("MPICH Version: 5.0.3", "site launcher", "unverified"),
+                ("unknown MPI", "HYDRA build details:", "unverified"),
+            ]:
+                probe.write_text('#!/bin/sh\n[ "$*" = --llvos-probe ] || exit 2\n' +
+                                 "cat <<'DATA'\n" + "\n".join(lines[:-1] + [library]) + "\nDATA\n")
+                probe.chmod(0o700)
+                launcher.write_text(f'#!/bin/sh\n[ "$*" = --version ] || exit 2\necho "{banner}"\n')
+                launcher.chmod(0o700)
+                failure = "mpiexec" if match == "does not match" else None
+                item = doctor("sdk", failure=failure)["mpiexec"]
+                check(match in item["detail"] and (not failure or "MPIEXEC_EXECUTABLE" in item["fix"]), item)
+        finally:
+            cfg.write_text(original)
+            (cwd / "real-runner").replace(probe)
         check(all(Path(report[name]["path"]).is_relative_to(prefix)
                   for name in ("llvos", "llvos-lli", "llvos-as", "llvos-link", "llvos-import", "llvos-image", "libllo1_cpu.a")), report)
         sdk_clients.exercise(cmake, cwd, prefix, llvm, mpi, clean, invoke)
@@ -79,6 +110,9 @@ def main(cmake, build, llvm, mpi):
         for program in [[tools / "llvos-image", image], [embedded]]:
             out, _ = invoke(mpi, "-n", 3, *program)
             check(out == "4\n", out)
+            for extra in ["input.dat", "--verbose"]:
+                _, err = invoke(mpi, "-n", 2, *program, extra, success=False)
+                check(extra in err and "--llvos-arg" not in err, err)
         text, err = invoke("llvos", "doctor", "--profile", "runtime")
         check(not err and "runtime  ok" in text and "5.0" in text, text)
         doctor("source")
@@ -89,17 +123,17 @@ def main(cmake, build, llvm, mpi):
         override = cwd / "other tools"
         override.mkdir()
         config_tool = override / "llvm-config"
-        config_tool.write_text("#!/bin/sh\nprintf '23.1.7\\n%s\\n' \"${0%/*}\"\n")
+        config_tool.write_text("#!/bin/sh\nprintf '" + version + "\\n%s\\n' \"${0%/*}\"\n")
         config_tool.chmod(0o700)
         source_env = dict(clean, LLVM_CONFIG=str(config_tool))
-        for name, banner in [("llvm-as", "Homebrew LLVM version 23.1.7"),
-                             ("llvm-dis", "LLVM (http://llvm.org/):\\n  LLVM version 23.1.7")]:
+        for name, banner in [("llvm-as", f"Homebrew LLVM version {version}"),
+                             ("llvm-dis", f"LLVM (http://llvm.org/):\\n  LLVM version {version}")]:
             path = override / name
             path.write_text(f"#!/bin/sh\nprintf '{banner}\\n'\n")
             path.chmod(0o700)
         checks = doctor("source", env=source_env)
-        check(checks["llvm-dis"]["detail"] == "LLVM version 23.1.7", checks)
-        (override / "llvm-dis").write_text("#!/bin/sh\nprintf 'LLVM version 23.1.70\\n'\n")
+        check(checks["llvm-dis"]["detail"] == f"LLVM version {version}", checks)
+        (override / "llvm-dis").write_text(f"#!/bin/sh\nprintf 'LLVM version {version}0\\n'\n")
         doctor("source", env=source_env, failure="llvm-dis")
 
         check({p.name for p in lib.glob("*.a")} == {"libllo1_cpu.a", "libllvos_LLVOS.a"}, lib)
@@ -127,7 +161,7 @@ def main(cmake, build, llvm, mpi):
         report, _ = invoke("llvos", "--inspect", job, 3, 1, "--jit-dump", capture, "--json")
         doc = json.loads(report)
         check(doc["functions"][0]["name"] == "@twice" and doc["processes"] == 2 and
-              doc["rank"] == 1 and doc["symbol"] == "llvos_entry_v1_1", report)
+              doc["rank"] == 1 and doc["symbol"] == f'llvos_entry_v{doc["generation"]}_{doc["runtime"]}', report)
         for file in ["source.ll", "rank.ll", "rank-O2.ll"]:
             invoke(llvm / "opt", "-passes=verify", "-disable-output", capture / file)
         invoke("llvos", "--embed-image", job, "-o", exe, limit=90)
