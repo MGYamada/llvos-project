@@ -126,11 +126,16 @@ def test(tools, llvm, work, mpi=None):
         assert run(3, image, policy, placement=layout) == "4"
     assert run(3, linked, "--llvos-arg=P=8") == "6"
     assert run(3, extra, placement="2,0") == "13"
-    run(2, image, placement="0,2", error="invalid LLVOS_PLACEMENT")
+    for rank in ["2", "-1", "x", "", "2147483648"]:
+        run(2, image, placement="0," + rank, error=f"PID 1: rank '{rank}' outside MPI world of size 2")
     run(2, damaged, error="already waited")
     run(2, broken_utf8, error="invalid UTF-8 in Image")
     run(2, linked, "--llvos-arg=P=2", error="entry load out of bounds")
-    run(2, image, placement="0", error="placement length differs")
+    for layout, count in [("", 0), ("0", 1), ("0,1,0", 3)]:
+        unit = "entry" if count == 1 else "entries"
+        run(2, image, placement=layout, error=f"each of 2 logical PIDs, got {count} {unit}")
+    run(4, linked, "--llvos-arg=P=5", placement="0,1,2,3", error="each of 5 logical PIDs, got 4 entries")
+    run(4, linked, "--llvos-arg=P=5", placement="0,1,2,4,0", error="PID 3: rank '4' outside MPI world of size 4")
     runner = tools / "llvos-image"
     # A rank with no work still votes on the input and on JIT readiness.
     invoke(mpi, "-n", 1, runner, image, ":", "-n", 2, runner, extra,

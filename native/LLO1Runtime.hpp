@@ -79,7 +79,7 @@ struct Slice {
 };
 
 struct Ticket {
-    Word id;
+    Word id, kernel;
     std::vector<Slice *> targets;
     Word index = UINT64_MAX;
     uint32_t fault = 0;
@@ -119,6 +119,7 @@ struct Runtime : World {
     using World::World;
     Timing timing;
     std::string entryName;
+    std::vector<std::string> kernelNames;
     Trace *trace = nullptr;
     Word processes = 0, limit = LLVOS_DEFAULT_LIMIT;
     Word nextTicket = 0, nextRegion = 0;
@@ -129,7 +130,14 @@ struct Runtime : World {
     std::unordered_map<Slice *, std::unique_ptr<Slice>> slices;
     std::unordered_map<Ticket *, std::unique_ptr<Ticket>> tickets;
     const char *error = nullptr;
+    struct {
+        int rank = -1;
+        Word region = 0, bytes = 0, chunk = 0;
+    } allocation;
+    std::vector<std::vector<Word>> splitLines;
+    Word currentBlock = 0, splitNumber = 0, badOffset = 0, badLength = UINT64_MAX;
     Word failedIndex = UINT64_MAX;
+    Word failedKernel = UINT64_MAX;
     uint32_t fault = 0;
 
     void event(const char *name, std::initializer_list<Word> args) noexcept;
@@ -140,14 +148,30 @@ struct Runtime : World {
     void transfer(Parameter &p, bool importing);
     void exportArrays();
     int execute(Entry entry);
-    std::string message() const;
+    std::string message(bool detailed = true) const;
 
     int host(Word pid) const {
         return placement.empty() ? static_cast<int>(pid % ranks) : placement[pid];
     }
     int owner(Word length, Word index) const;
     Slice *view(std::shared_ptr<Storage> root, Word start, Word length);
-    Slice *create(Word length, unsigned type, Word initial);
+    Slice *create(Word length, unsigned type, Word initial, Word *request = nullptr);
+    // Elect the lowest failed rank in the same collective used for
+    // readiness. Format the diagnostic only after returning from JIT code.
+    template<class Allocate> Slice *allocateRegion(Word bytes, Allocate &&make) {
+        const Word region = nextRegion;
+        Word chunk = 0;
+        Slice *s = nullptr;
+        int failed = ranks;
+        try { s = make(chunk); }
+        catch (...) { failed = rank; }
+        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MIN, comm);
+        if (failed == ranks) return s;
+        MPI_Bcast(&chunk, 1, MPI_UINT64_T, failed, comm);
+        allocation = {failed, region, bytes, chunk};
+        error = "allocation failed";
+        return nullptr;
+    }
     void gather(Slice &slice, Bytes &out, bool fromMemory);
     static Word partition(Word length, Word count, Word index);
 
@@ -167,7 +191,7 @@ struct Runtime : World {
 };
 
 std::string format(unsigned type, Word bits);
-std::string compileSource(const std::string &bytes, const std::string &entry, const std::string &library);
+std::string compileSource(Runtime &rt, const std::string &bytes, const std::string &entry, const std::string &library);
 int runImage(Runtime &rt, int argc, char **argv, const char *image, size_t length, const char *tool);
 
 } // namespace llvos::cpu

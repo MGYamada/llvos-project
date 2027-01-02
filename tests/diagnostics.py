@@ -25,6 +25,36 @@ def report(status, *args):
 
 
 def exercise(path):
+    shifts = """llo 1
+define i64 @halve(i64 %v, i64 %n) {
+  %a = lshr i64 %v, %n
+  ret i64 %a
+}
+define kernel @update(&mut [i64] %data, i64 %n) {
+  %b = shl i64 %index, %n
+  %z = call i64 @halve(i64 %b, i64 %n)
+  ret i64 %z
+}
+define llo @run(i64 %n, &mut [i64] %data) system %size {
+  %c = ashr i64 %n, %n
+  %t = launch @update(%data, %n)
+  wait %t
+  ret i64 %c
+}
+"""
+    path.write_text(shifts)
+    report("accepted", path)
+    for op, src in [("lshr", "%v"), ("shl", "%index"), ("ashr", "%n")]:
+        line = next(i for i, s in enumerate(shifts.splitlines(), 1) if f"= {op} " in s)
+        path.write_text(shifts.replace(f"{op} i64 {src}, %n", f"{op} i64 {src}, 64"))
+        d, = report("rejected", path)["diagnostics"]
+        check(d["line"] == line and src in d["names"] and op in d["message"] and
+              "LLVOS.SSA." not in d["message"] and "0 through 63" in d["suggestion"], d)
+    path.write_text(shifts.replace("i64 @halve(i64 %v, i64 %n)", "i64 @halve(i64 %v, i32 %n)"))
+    d, = report("rejected", path)["diagnostics"]
+    check(d["line"] == 3 and "%n" in d["names"] and "lshr" in d["message"] and
+          "LLVOS.SSA." not in d["message"] and "i64 shift count" in d["suggestion"], d)
+    path.unlink()
     hint = "--llvos-arg=NAME=VALUE"
     for options in [["--llvos-arg"], ["--llvos-arg", "N=512"]]:
         d, = report("error", path, *options)["diagnostics"]

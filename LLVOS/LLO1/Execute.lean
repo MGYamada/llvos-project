@@ -32,10 +32,12 @@ def checkedSource (bytes : ByteArray) (entry : Option String) (library : String)
 /-- Direct MPI input shares the source checker with the offline compiler.
     The resulting Image is checked again on every rank before specialization. -/
 @[export llvos_llo1_source]
-def sourceImage (bytes : ByteArray) (entry library : String) : Except String String := do
+def sourceImage (bytes : ByteArray) (entry library : String) : Except String (String × Array (Array Nat)) := do
   let choice := if entry.isEmpty then none else some entry
-  let (image, _) ← (checkedSource bytes choice library).mapError toString
-  return image.encode
+  let (image, p) ← (checkedSource bytes choice library).mapError toString
+  let splits := p.entry.blocks.map fun b => (b.body.zip b.lines).filterMap fun (a, line) =>
+    if a matches .split .. then some line else none
+  return (image.encode, splits)
 
 def formatResults (p : Program) (results : Words) : String :=
   String.intercalate " " ((p.entry.results.zipWith format results).toList)
@@ -66,6 +68,8 @@ private def layout (p : Program) (inputs : Inputs) : String := Id.run do
     text := text ++ desc ++ match inputs.arrays[i]! with
       | some data => s!" 1 {words data}\n"
       | none => " 0\n"
+  text := text ++ s!"{p.kernels.size}\n"
+  for k in p.kernels do text := text ++ k.name ++ "\n"
   return text
 
 /-- Decode and check afresh, including on ranks with no output. Never accept

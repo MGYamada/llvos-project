@@ -33,6 +33,8 @@ into a four-element slice. The entry reads its last element, so each run
 prints `4` once. `system 2` fixes the logical process count at two. Placement
 `2,0` assigns those processes to ranks 2 and 0. Rank 1 participates in
 collectives even though it owns no elements. The default mapping is cyclic.
+Supply one comma-separated rank per logical PID, starting at PID 0.
+Several PIDs may share a rank. Each rank must be in the MPI world.
 
 Each `define llo` entry declares `system N`, `system %size` (MPI size), or
 `system %P` for one of its own `i64` parameters. The count must be in
@@ -191,10 +193,22 @@ retains ownership and receives committed updates in the original buffers.
 - `alloc T n [init v]` creates an internal array of positive length. The
   length must be computable from startup values. The initial value defaults
   to zero. A dynamic length violation fails when the instruction runs.
+  If the runtime cannot allocate a chunk, it reports the first failing
+  MPI rank, the zero-based region ID, the total bytes and the requested
+  chunk size. Reduce the length or distribute ownership across more ranks.
+  The old `LLVOS_ARENA_LIMIT_BYTES` and `LLVOS_HOST_LIMIT_BYTES` controls
+  belonged to the retired runtime and have no effect in LLO 1. Account for
+  staging and input snapshots when sizing the job.
 - `%l, %r = split %x at k` consumes the parent. The cut must lie strictly
   inside the slice. `%x2 = merge %l, %r` consumes adjacent pieces of the
   same root in ascending order. Release each whole internal allocation
   exactly once. External arrays may remain split on return.
+  The [history example](../examples/llo1-history.llo) splits at a uniform
+  loop index, updates a single cell, then merges the pieces for the next
+  iteration. With `'--llvos-arg=data=[0,0,0,0,0]'` and `--dump-arrays` it
+  prints `data=[1,2,3,4,5]`. A bad split reports the offset and length.
+  Direct source execution also gives the source line. A saved Image uses
+  the block and split number because it carries no source locations.
 - A kernel declares each parameter as a scalar, a shared `&[T]` input, an
   exclusive `&mut [T]` output or a `&reduce(op) [T]` contribution. The
   kernel returns one scalar per output in declaration order. Output lengths
@@ -242,6 +256,9 @@ has a single return signature. Calls between scalar helpers must be acyclic.
   block, repeated entries and blocks entered by callees before LLVM
   optimization. A return in block N succeeds. Entering N+1 fails at
   the corresponding `wait`. Generated checks do not consume the budget.
+  The same kernel limit applies to `--run-ref` and MPI. The reference
+  interpreter has a separate fixed entry limit of 2⁶⁴−1 basic block
+  visits. MPI does not apply that entry limit.
 
 ## Reductions and dynamic reads
 

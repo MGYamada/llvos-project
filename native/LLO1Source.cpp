@@ -107,7 +107,7 @@ struct Source {
             throw std::runtime_error("a distributed source must be a .llo file");
     }
 
-    std::string compile() const {
+    std::string compile(Runtime &rt) const {
         std::ifstream file;
         if (path != "-") {
             file.open(path, std::ios::binary);
@@ -116,7 +116,7 @@ struct Source {
         std::istream &in = path == "-" ? std::cin : file;
         const std::string bytes(std::istreambuf_iterator<char>(in), {});
         if (in.bad()) throw std::runtime_error("cannot read .llo source " + path);
-        return compileSource(bytes, entry, linkLibraries(libraries));
+        return compileSource(rt, bytes, entry, linkLibraries(libraries));
     }
 };
 
@@ -141,7 +141,7 @@ int execute(Runtime &rt, int argc, char **argv, bool broadcast, bool invalidTime
     }
     if (!broadcast || !rt.rank) {
         auto start = Clock::now();
-        try { image = source.compile(); }
+        try { image = source.compile(rt); }
         catch (const std::exception &e) { error = e.what(); }
         rt.timing.read = elapsed(start);
     }

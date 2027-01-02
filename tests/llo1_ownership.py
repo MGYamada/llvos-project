@@ -1,4 +1,5 @@
 """Admission, simultaneous phi moves, caller-owned arrays and wait failures."""
+import json
 import sys
 import tempfile
 
@@ -74,7 +75,43 @@ def example(name):
     return (ROOT / "examples" / f"llo1-{name}.llo").read_text()
 
 
+def history(t):
+    src = (ROOT / "examples/llo1-history.llo").read_text()
+    for op in ["&mut", "&reduce(add)"]:
+        t.compile(src.replace("&reduce(add)", op), "history")
+        for n in [0, 1, 2, 7]:
+            args = ["data=[" + ",".join(["5"] * n) + "]"]
+            first = 1 if op == "&mut" else 6
+            values = ",".join(str(x) for x in range(first, first + n))
+            t.compare(f"data=[{values}]", args, placement="2,2,0")
+    trace = t.work / "history.json"
+    cmd = [t.mpi, "-n", 3, t.runner, t.image, "--llvos-arg=data=[0,0,0,0,0]", "--dump-arrays"]
+    assert invoke(*cmd, f"--trace={trace}") == "data=[1,2,3,4,5]"
+    assert invoke(*cmd, f"--replay={trace}") == "data=[1,2,3,4,5]"
+    record = json.loads(trace.read_text())
+    commits = [e for e in record["events"] if e[0] == "commit"]
+    assert [e[2:] for e in commits] == [[i, 1] for i in range(5)], commits
+    next(e for e in record["events"] if e[0] == "split" and e[-1] == 3)[-1] = 2
+    trace.write_text(json.dumps(record))
+    invoke(*cmd, f"--replay={trace}", error="Trace execution mismatch")
+
+    bad = src.replace("split %all at %i", "split %all at %data.len")
+    line = next(i for i, s in enumerate(bad.splitlines(), 1) if "split %all" in s)
+    t.compile(bad, "bad-cut")
+    args = ["--llvos-arg=data=[0,0,0,0,0]", "--dump-arrays"]
+    hint = f"offset 5, length 5) at line {line}"
+    assert invoke(t.cli, "--run-ref", t.file, 3, *args, error=hint) == "data=[1,0,0,0,0]"
+    failure = t.work / "bad-cut.json"
+    for mode in ["--llvos-broadcast", "--llvos-per-rank"]:
+        options = [f"--trace={failure}"] if mode == "--llvos-broadcast" else []
+        assert invoke(t.mpi, "-n", 3, t.tools / "llvos-lli", mode, t.file, *args,
+                      *options, error=hint) == "data=[1,0,0,0,0]"
+    assert invoke(t.mpi, "-n", 3, t.runner, t.image, *args, f"--replay={failure}",
+                  error="offset 5, length 5) in @history block") == "data=[1,0,0,0,0]"
+
+
 def test(t):
+    history(t)
     reverse = t.compile(example("reverse"), "reverse")
     t.compare("data=[4,3,2,1]", ["data=[1,2,3,4]"], placement="2,2,0")
     t.compare("data=[]", ["data=[]"])

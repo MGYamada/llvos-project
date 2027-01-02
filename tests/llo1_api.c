@@ -6,6 +6,7 @@
 #include <string.h>
 
 static int rank;
+int allocation_failure_test(void);
 
 static void require(int condition, const char *what) {
     int ok = 0;
@@ -35,6 +36,7 @@ int main(int argc, char **argv) {
     int size = 0;
     MPI_Comm_size(MPI_COMM_WORLD, &size);
     require(argc == 4 && size == 3, "expected three ranks and three images");
+    require(allocation_failure_test(), "collective allocation failure diagnostic");
     char error[256];
     uint64_t data[2] = {rank ? 2 : 1, rank ? 3 : 4};
     llvos_part endpoints[] = {{3, 1, data+1}, {0, 1, data}};

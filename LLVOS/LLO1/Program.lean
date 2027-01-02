@@ -188,6 +188,8 @@ structure Block where
   body : Array Action
   exit : SSA.Exit
   returns : Array (Ty × Value)
+  /-- Diagnostic locations only. Images omit source positions. -/
+  lines : Array Nat := #[]
   deriving Inhabited
 
 /-- Formal i is a scalar register or the length of slice i. Slice and

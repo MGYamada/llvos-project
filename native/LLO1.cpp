@@ -309,14 +309,22 @@ int run(Runtime &rt, Options &opts, const llvos_call *call, std::string &error) 
 
 } // namespace
 
-std::string compileSource(const std::string &bytes, const std::string &entry, const std::string &library) {
+std::string compileSource(Runtime &rt, const std::string &bytes, const std::string &entry, const std::string &library) {
     initialize();
     auto r = llvos_llo1_source(byteArray(bytes), lean_mk_string(entry.c_str()), lean_mk_string(library.c_str()));
-    std::string result(lean_string_cstr(lean_ctor_get(r, 0)));
-    bool ok = lean_obj_tag(r);
-    lean_dec_ref(r);
-    if (!ok) throw std::runtime_error(result);
-    return result;
+    std::unique_ptr<lean_object, decltype(&lean_dec_ref)> owned(r, lean_dec_ref);
+    auto value = lean_ctor_get(r, 0);
+    if (!lean_obj_tag(r)) throw std::runtime_error(lean_string_cstr(value));
+    // File positions belong only to this reader. They never change Image
+    // identity, the cross-rank agreement check or replay.
+    auto splits = lean_ctor_get(value, 1);
+    rt.splitLines.resize(lean_array_size(splits));
+    for (size_t i = 0; i < rt.splitLines.size(); ++i) {
+        auto lines = lean_array_get_core(splits, i);
+        for (size_t j = 0; j < lean_array_size(lines); ++j)
+            rt.splitLines[i].push_back(lean_unbox(lean_array_get_core(lines, j)));
+    }
+    return lean_string_cstr(lean_ctor_get(value, 0));
 }
 
 extern "C" int llvos_run_image(MPI_Comm comm, const llvos_call *call, char *error, size_t capacity) {

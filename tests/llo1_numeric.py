@@ -153,7 +153,9 @@ other:
     t.compile(COLUMN)
     args = ["result=[9]", "cols=3"]
     t.compare("result=[1]", args, flags=["--kernel-limit=2"])
-    t.compare("result=[9]", args, flags=["--kernel-limit=1"], error="kernel execution limit exceeded")
+    t.compare("result=[9]", args, flags=["--kernel-limit=1"],
+              error="kernel execution limit exceeded in @calculate (basic block entries per output index "
+                    "limited to 1, set --kernel-limit=N)")
     t.compare("result=[9]", ["result=[9]", "cols=0"], error="invalid integer division")
     invoke(t.cli, "--run-ref", t.file, 2, "--kernel-limit=0", error="invalid kernel execution limit")
     invoke(t.mpi, "-n", 2, t.runner, t.image, "--kernel-limit=-1", error="invalid kernel execution limit")
