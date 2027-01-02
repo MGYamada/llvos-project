@@ -35,11 +35,13 @@ import LLVOS.LLO1.Transfer
 #print axioms LLVOS.SSA.predecessor
 #print axioms LLVOS.SSA.phi_input
 #print axioms LLVOS.LLO1.snapshot_iff
+#print axioms LLVOS.LLO1.index_reads_iff
 #print axioms LLVOS.LLO1.Partition.cut_mono
 #print axioms LLVOS.LLO1.Partition.cut_end
 #print axioms LLVOS.LLO1.Partition.owner_bounds
 #print axioms LLVOS.LLO1.Partition.owner_unique
 #print axioms LLVOS.LLO1.Partition.snapshot_source
+#print axioms LLVOS.LLO1.Partition.local_offset
 #print axioms LLVOS.LLO1.Linear.exclusive
 #print axioms LLVOS.LLO1.Linear.sameReduction
 #print axioms LLVOS.LLO1.Linear.wait_consumes

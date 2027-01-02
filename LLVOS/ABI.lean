@@ -34,6 +34,18 @@ def Access.name (a : Access) : String := Access.names[a.code]!
 def Access.output (a : Access) : Bool := a != .scalar && a != .read
 def Access.reducing (a : Access) : Bool := a.output && a != .mut
 
+/-- Per-formal launch hints. Nonzero always permits a whole snapshot.
+    With the index hint the entry also provides an initially zero
+    view offset in args[argc + i], in elements relative to the slice. -/
+inductive Read where
+  | unused | snapshot | index
+  deriving DecidableEq, Repr, Inhabited
+
+def Read.code : Read → Nat
+  | .unused => 0
+  | .snapshot => 1
+  | .index => 2
+
 inductive Fault where
   | bounds | division | shift | limit
   deriving DecidableEq, Repr, Inhabited
@@ -56,7 +68,9 @@ def header : String := Id.run do
     s!"#define LLVOS_IMAGE_MAIN {imageMain}\n#define LLVOS_EMBEDDED_IMAGE {imageSymbol}\n" ++
     s!"#define LLVOS_IMAGE_FORMAT {reprStr imageFormat}\n#define LLVOS_TRACE_FORMAT {reprStr traceFormat}\n" ++
     s!"#define LLVOS_ENTRY_NAME {reprStr entry}\n#define LLVOS_DEFAULT_LIMIT {defaultLimit}\n" ++
-    s!"#define LLVOS_FLOAT {floatTag}\n#define LLVOS_DOUBLE {doubleTag}\n"
+    s!"#define LLVOS_FLOAT {floatTag}\n#define LLVOS_DOUBLE {doubleTag}\n" ++
+    s!"#define LLVOS_READ_UNUSED {Read.unused.code}\n#define LLVOS_READ_SNAPSHOT {Read.snapshot.code}\n" ++
+    s!"#define LLVOS_READ_INDEX {Read.index.code}\n"
   h := h ++ s!"#define LLVOS_CALLBACK_COUNT {callbacks.size}\n"
   for name in callbacks, i in [:callbacks.size] do
     h := h ++ s!"#define LLVOS_OP_{name.toUpper} {i}\n"

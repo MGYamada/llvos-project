@@ -132,10 +132,12 @@ llvos --emit-object examples/llo1-step.llo 3 2 \
 ```
 
 The first command reports the entry, kernels, functions and four version
-numbers. Each kernel parameter has a `snapshot` flag. A load in any
-block sets the flag, even if only some lanes execute the block. Adding
-a size and a rank resolves the process count and entry symbol. Supply a
-new directory for `--jit-dump`. It contains the checked
+numbers. For each kernel parameter, `snapshot` indicates whether any
+block loads its old value, even if only some lanes execute that block.
+`indexOnly` is true if the kernel reads that parameter and every load
+uses `%index` directly. The runtime checks the actual layout at each
+launch. Adding a size and a rank resolves the process count and entry
+symbol. Supply a new directory for `--jit-dump`. It contains the checked
 logical module (`source.ll`), the lowered module (`rank.ll`) and its
 verified optimization with `opt` (`rank-O2.ll`). The installed
 `LLVOSPass.so` also provides `llvos-kernels` to optimize only marked
@@ -146,10 +148,21 @@ with the callback order, target and ABI. It also supports
 `x86_64-unknown-linux-gnu` and `arm64-apple-macosx`. A rank object needs
 matching runtime callbacks. Use an Image or an embedded executable to
 launch a complete program.
+
 An update removes the previous manifest from view first and publishes the
 new manifest last. A failed rename restores the old pair. If restoration
 itself fails, the diagnostic identifies the directory with recovery files.
 Use one writer per path and treat a missing manifest as incomplete output.
+
+The generated header defines the launch callback's per-argument read
+hints. `LLVOS_READ_UNUSED` needs no data. A callback can supply a complete
+view for any nonzero hint by passing the entry's `args` buffer through
+to the kernel with the slice lengths in `args[i]`. For `LLVOS_READ_INDEX`
+the entry also initializes `args[argc + i]` to zero. A callback that
+supplies a local chunk puts its first slice-relative index there and
+sets `views[i]` to the first element of that chunk. Only the index hint
+provides this extra slot. The length in `args[i]` always covers the
+entire slice.
 
 ## External arrays
 
@@ -284,19 +297,28 @@ Integer extrema use `smax`, `smin`, `umax` or `umin`. Floating `min` and
 `max` propagate canonical NaNs and choose −0 and +0 respectively when
 the operands are zeros with opposite signs.
 
-[The gather example](../examples/llo1-gather.llo) branches around an invalid
-index. The CPU runner snapshots each slice that a kernel reads before running
-the lanes. This allows different numbers of loads on each rank. Snapshot
-memory scales with the length of the borrowed input slices. Aligned outputs
-use only local staging. Outputs with different partitions are redistributed
-before any of them can be published.
+[The gather example](../examples/llo1-gather.llo) reads `%indices` at
+`%index` and uses the result to look up `%src`. The CPU runner makes a
+separate transfer decision for each argument before running any lanes.
+When an `indexOnly` slice and the first output have the same allocation
+length, slice start and slice length, their chunks match. The kernel
+reads those committed values locally, with no input broadcast or copy.
+This also works for `&mut` because writes remain staged until `wait`.
+
+An indirect or computed index anywhere in the kernel, or a different
+layout, requires a full snapshot of that input. Those broadcasts occur
+before lane execution, so individual lanes can still skip loads. A
+short input fails only if a lane actually reads past its end. Aligned
+outputs use local staging. Outputs with different partitions are
+redistributed before any of them can be published.
 
 For length `n` and process count `p`, each process owns `n / p` elements
 and the first `n % p` processes own one extra. The [Lean transfer
-model](../LLVOS/LLO1/Transfer.lean) proves that the generated read flags
-cover exactly the kernel loads and that each element of a valid slice
-has a unique source process. The model assumes an agreed placement.
-The MPI implementation uses contiguous broadcasts for these transfers.
+model](../LLVOS/LLO1/Transfer.lean) proves that the read flags cover
+exactly the kernel loads, that every index-only load uses the lane index,
+and that the local offset addresses the same global element inside the
+chunk. Each element of a valid slice has a unique source process. The
+model assumes an agreed placement.
 
 ## Distribution and replay
 

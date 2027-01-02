@@ -25,10 +25,23 @@ static void *allocate(word processes, word rank, word size, word n, word init, w
 static void *launch(void *ctx, kernel_fn kernel, word id, word count, void *const *handles,
                     word *args, const word *modes, const unsigned char *reads) {
     assert(ctx == &context && id == 0 && count == 1 && handles[0] == &region);
-    assert(modes[0] == LLVOS_ACCESS_MUT && !reads[0]);
+    assert(modes[0] == LLVOS_ACCESS_MUT);
     const unsigned char *views[1] = {0};
     args[0] = 4;
     word budget = 1;
+#ifdef TEST_INDEX_READ
+    /* A full-snapshot callback can pass the entry's args through unchanged.
+     * A local callback may instead supply only the chunk for lane 3. */
+    word data[] = {10, 20, 30, 3};
+    assert(reads[0] == LLVOS_READ_INDEX && args[count] == 0);
+    views[0] = (const unsigned char *)data;
+    assert(kernel(3, args, views, &staged, &budget) == 0 && budget == 0 && staged == 4);
+    budget = 1;
+    views[0] = (const unsigned char *)(data + 3);
+    args[count] = 3;
+#else
+    assert(reads[0] == LLVOS_READ_UNUSED);
+#endif
     assert(kernel(3, args, views, &staged, &budget) == 0 && budget == 0 && staged == 4);
     assert(kernel(3, args, views, &staged, &budget) == LLVOS_FAULT_LIMIT);
     return &ticket;

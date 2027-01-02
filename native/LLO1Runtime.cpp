@@ -224,6 +224,7 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word kernelID, Word argc,
     Ticket *job = nullptr;
     std::vector<Bytes> snapshots, outputs;
     std::vector<const Byte *> views;
+    std::vector<size_t> localInputs;
     std::vector<Word> row, operations;
     // Complete all potentially throwing allocations on all ranks before
     // entering a data collective. No exception may unwind through JIT code.
@@ -240,7 +241,11 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word kernelID, Word argc,
             if (mode == LLVOS_ACCESS_SCALAR) continue;
             auto *s = handles[i];
             const auto bytes = s->length * width(s->root->type);
-            if (n && reads[i]) {
+            // The decision uses only metadata shared by every rank. A
+            // shorter input still needs ordinary conditional bounds checks.
+            if (reads[i] == LLVOS_READ_INDEX && s->length == n && aligned(s)) {
+                localInputs.push_back(i);
+            } else if (n && reads[i] != LLVOS_READ_UNUSED) {
                 snapshots[i].resize(bytes);
                 views[i] = snapshots[i].data();
             }
@@ -269,9 +274,16 @@ Ticket *launch(Runtime *rt, Kernel kernel, Word kernelID, Word argc,
     }
 
     // Each lane is evaluated once, by the owner of the first output.
-    // All loads, including nonlocal indirect loads, use the old snapshot.
+    // The matching chunk holds the old values until wait, even for a
+    // mutable input. Supply its actual first element and relative lane
+    // instead of forming a pointer before the start of its storage.
     localPieces(*primary, [&](Byte *, Word first, Word local, Word count) {
         if (job->fault) return;
+        for (size_t j : localInputs) {
+            const auto *s = handles[j];
+            views[j] = s->root->at(s->start + first);
+            args[argc + j] = first;
+        }
         for (Word i = 0; i < count; ++i) {
             const Word lane = first + i;
             Word budget = rt->limit;

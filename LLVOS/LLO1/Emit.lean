@@ -17,6 +17,10 @@ namespace IR
 open SSA (Ty Value)
 open ABI (Access Fault)
 
+-- Generate the launch hint and the kernel offset from a single analysis.
+private structure Specialization extends Binding where
+  reads : Array (Array ABI.Read)
+
 private def joined (xs : Array String) := String.intercalate ", " xs.toList
 
 private def val (ty : Ty) (v : Value) : String := match v with
@@ -132,7 +136,7 @@ private def tick (i : Nat) : String :=
 private def entryStorage (p : Program) : String := Id.run do
   let width := p.kernels.foldl (fun n k => max n k.params.size) 1
   let mut ir := "  %second = alloca ptr\n" ++
-    s!"  %handles = alloca ptr, i64 {width}\n  %args = alloca i64, i64 {width}\n" ++
+    s!"  %handles = alloca ptr, i64 {width}\n  %args = alloca i64, i64 {2 * width}\n" ++
     s!"  %modes = alloca i64, i64 {width}\n  %reads = alloca i8, i64 {width}\n"
   for name in ABI.callbacks, slot in [:ABI.callbacks.size] do ir := ir ++ get "ops" "ptr" slot name
   return ir
@@ -169,7 +173,8 @@ private def scratch (p : Program) : String :=
       "  %scratchFlag = alloca i1\n"
     else ""
 
-private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Function) : String := Id.run do
+private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Function)
+    (reads : Array ABI.Read) : String := Id.run do
   let mut ir := ""
   match kind with
   | .entry =>
@@ -188,6 +193,9 @@ private def nativeHeader (p : Program) (bind : Binding) (kind : Kind) (f : Funct
       ir := ir ++ get "args" "i64" i s!"arg{i}"
       if a.access == .scalar then ir := ir ++ unpack i a.ty s!"%arg{i}"
       else ir := ir ++ unpack i (.int 64) s!"%arg{i}" ++ get "views" "ptr" i s!"view{i}"
+      if reads[i]! == .index then
+        ir := ir ++ get "args" "i64" (f.params.size + i) s!"base{i}" ++
+          s!"  %local{i} = sub i64 %v{f.params.size}, %base{i}\n"
   | .helper =>
     let mut args := #["ptr %budget", "ptr %out"] ++ f.params.mapIdx formal
     for a in f.params, i in [:f.params.size] do
@@ -242,7 +250,7 @@ private def emitCalc (p : Program) (d : Nat) (e : Expr) (native : Bool)
           SSA.normalizeFP (toString d) t s!"%raw{d}" s!"%v{d}" s!"%computed{d}"
     return ir ++ s!"  %v{d} = load {ty}, ptr %scratch\n"
 
-private def nativeAction (p : Program) (b : Binding) (site : String) (a : Action) : String := Id.run do
+private def nativeAction (p : Program) (b : Specialization) (site : String) (a : Action) : String := Id.run do
   let mut ir := ""
   match a with
   | .alloc d t n x =>
@@ -261,8 +269,11 @@ private def nativeAction (p : Program) (b : Binding) (site : String) (a : Action
         | .scalar ty v =>
           let (code, x) := pack ("pack" ++ name) ty v
           (code, x, "null", Access.scalar)
-      let reads := p.kernels[k]!.needsSnapshot i
-      ir := ir ++ put "reads" "i8" i ("read" ++ name) (if reads then "1" else "0")
+      let read := b.reads[k]![i]!
+      ir := ir ++ put "reads" "i8" i ("read" ++ name) (toString read.code)
+      -- Reinitialize per launch, including when the previous invocation
+      -- used a local chunk but this one needs the whole snapshot.
+      if read == .index then ir := ir ++ put "args" "i64" (args.size + i) ("offset" ++ name) "0"
       ir := ir ++ setup ++ put "args" "i64" i ("s" ++ name) scalar ++
         put "handles" "ptr" i ("a" ++ name) handle ++
         put "modes" "i64" i ("m" ++ name) (toString mode.code)
@@ -310,7 +321,7 @@ private def frameIO (slots : Array Outline.Slot) (name : String) (read : Bool) :
       else s!"  store {ty} {reg}, ptr {addr}\n"
   return ir
 
-private def emitPart (p : Program) (b : Binding) (part : Outline.Part) (id : String) :
+private def emitPart (p : Program) (b : Specialization) (part : Outline.Part) (id : String) :
     String × String := Id.run do
   let args := "ptr %ctx, ptr %ops, ptr %frame, ptr %budget"
   let sym := "@llvos.part." ++ id
@@ -329,14 +340,15 @@ private def emitPart (p : Program) (b : Binding) (part : Outline.Part) (id : Str
     guardIR ("part." ++ id) ("%ok." ++ id) code ++ frameIO part.outputs (id ++ ".out") true
   return (body, call)
 
-private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : Option Binding) :
+private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : Option Specialization)
+    (reads : Array ABI.Read := #[]) :
     String := Id.run do
   let (plan, width) := if binding.isSome && kind == .entry then Outline.plan f else (#[], 0)
   let flags := if binding.isSome && kind != .entry then origins kind f else #[]
   let mut helpers := ""
   let mut ir := match binding with
     | none => sourceHeader p kind f
-    | some b => nativeHeader p b kind f
+    | some b => nativeHeader p b.toBinding kind f reads
   if width > 0 then ir := ir ++ s!"  %frame = alloca i64, i64 {width}\n"
   ir := ir ++ "  br label %b0\n"
   for block in f.blocks, i in [:f.blocks.size] do
@@ -366,9 +378,12 @@ private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : O
       | .calc dst e => ir := ir ++ emitCalc p dst e binding.isSome flags
       | .load dst ty x n =>
         if binding.isSome && kind == .kernel then
+          -- Check the original index against the full slice. Only the
+          -- final address calculation is relative to the current view.
+          let offset := if reads[x]! == .index then s!"%local{x}" else n.llvm
           ir := ir ++ s!"  %inside{dst} = icmp ult i64 {n.llvm}, %v{x}\n" ++
             guardIR s!"read{dst}" s!"%inside{dst}" (toString Fault.bounds.code) ++
-            s!"  %element{dst} = getelementptr {ty}, ptr %view{x}, i64 {n.llvm}\n" ++
+            s!"  %element{dst} = getelementptr {ty}, ptr %view{x}, i64 {offset}\n" ++
             s!"  %v{dst} = load {ty}, ptr %element{dst}, align 1\n"
           continue
         ir := ir ++ match binding with
@@ -386,9 +401,13 @@ private def emitFunction (p : Program) (kind : Kind) (f : Function) (binding : O
 
 def emit (p : Program) (binding : Option Binding) : String := Id.run do
   let mut ir := if binding.isSome then "" else declarations
+  let binding := binding.map fun b =>
+    Specialization.mk b (p.kernels.map fun k => k.params.mapIdx fun i _ => k.readMode i)
   ir := ir ++ "declare float @llvm.sqrt.f32(float)\ndeclare double @llvm.sqrt.f64(double)\n"
   for f in p.functions do ir := ir ++ emitFunction p .helper f binding
-  for f in p.kernels do ir := ir ++ emitFunction p .kernel f binding
+  for f in p.kernels, i in [:p.kernels.size] do
+    let reads := (binding.map fun b => b.reads[i]!).getD #[]
+    ir := ir ++ emitFunction p .kernel f binding reads
   return ir ++ emitFunction p .entry p.entry binding
 
 end IR
